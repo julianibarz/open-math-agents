@@ -2,9 +2,30 @@
 # Offline BUILD 6: file-backed curl, local Git only; no sockets or GitHub access.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
-python3 -I "$here/tests/test_batch_map_rest_main_backoff.py"
-bash "$here/tests/test_batch_map_kept.sh"
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d)
+# Preserve standalone BUILD 6 coverage while overlapping the independent
+# fixtures. Start before this suite installs its curl/git wrappers or exports.
+nested_pids=()
+wait_nested() {
+  local pid log rc=0
+  for pid in "${nested_pids[@]}"; do wait "$pid" || rc=1; done
+  nested_pids=()
+  for log in "$T"/nested-*.log; do cat "$log"; done
+  return "$rc"
+}
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  # Reap the siblings even when this suite fails early, letting their own EXIT
+  # traps clean their fixtures before removing the captured output.
+  if (( ${#nested_pids[@]} )); then wait_nested || rc=1; fi
+  rm -rf "$T"
+  exit "$rc"
+}
+trap cleanup EXIT
+python3 -I "$here/tests/test_batch_map_rest_main_backoff.py" > "$T/nested-backoff.log" 2>&1 & nested_pids+=("$!")
+bash "$here/tests/test_batch_map_kept.sh" > "$T/nested-kept.log" 2>&1 & nested_pids+=("$!")
+bash "$here/tests/test_batch_map_rest_main_stale.sh" > "$T/nested-stale.log" 2>&1 & nested_pids+=("$!")
 export REPO=o/r GITHUB_TOKEN=ghs_job_fixture GH_TOKEN=ghp_personal_fixture
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
@@ -780,7 +801,14 @@ new catchup
 "$REST_REAL_GIT" -C "$T/catchup" fetch -q origin "$main"
 "$REST_REAL_GIT" -C "$T/catchup" update-ref refs/remotes/origin/main "$main"
 g checkout -qb long "$main"
-for (( i=0; i<611; i++ )); do g commit --allow-empty -qm "history $i"; done
+python3 - "$main" <<'PYHISTORY' | g fast-import --quiet
+import sys
+for i in range(611):
+    message = f"history {i}\n"
+    print(f"commit refs/heads/long\nmark :{i + 1}\nauthor t <t@t> 1796083200 +0000\ncommitter t <t@t> 1796083200 +0000\ndata {len(message)}\n{message}", end="")
+    print(f"from {sys.argv[1] if i == 0 else ':' + str(i)}\n")
+print("done")
+PYHISTORY
 long=$(g rev-parse HEAD); g update-ref refs/heads/main "$long"; g checkout -q main
 rm -rf "$T/budget"; before=$(calls)
 reader catchup || fail "611-behind reader: $(cat "$T/reader.err")"
@@ -1039,7 +1067,5 @@ WS=$T/mergegit _open_blocker_has "$gm" 104 files/old || fail 'Git/REST union dis
 g update-ref refs/heads/main "$main"; g update-ref refs/pull/104/head "$h104"; g reset -q --hard "$main"
 echo 'REST history unions: missing trees rebuilt; incomplete history holds; last-known-main holds; ours merge agrees with Git'
 
+wait_nested || fail 'nested BUILD 6 suite failed'
 echo 'batch map REST main: all checks passed'
-
-# Stale-main and main-keyed cache regressions use their own independent fixture.
-bash "$here/tests/test_batch_map_rest_main_stale.sh"

@@ -58,7 +58,7 @@ log() { echo "$(date -u +%H:%M:%S) $*" >&2; }
 # the trees alone (git ls-tree). Never `cat-file -e <commit>:<path>` here: in the batch job's blob-less clone that
 # fetches the blob from GitHub, and a failed fetch would read as "not there" (a replaced proof credited as a new solve,
 # a filed-early proof let through, a prerequisite taken as missing); an unreadable tree is "unknown", never "absent".
-on_tree() { local o; o=$("${G[@]}" ls-tree "$1" -- "$2" 2>/dev/null) || return 2; [[ -n $o ]]; }
+on_tree() { local o; o=$(site_claim_probe "${G[@]}" ls-tree "$1" -- "$2" 2>/dev/null) || return 2; [[ -n $o ]]; }
 die() { log "$1"; exit "${2:-1}"; }
 # tree_ready <commit>: 0 when <commit>'s whole tree (every directory; files not needed) can be read here without a lazy
 # fetch; fetches it once (one request: the root tree by id, blob-less, every directory under it) when it cannot. The
@@ -71,7 +71,7 @@ die() { log "$1"; exit "${2:-1}"; }
 # when it fails: the reader that follows says "unreadable" as before (a deferral, never "absent")
 tree_ready() {
   local c t k s=120
-  c=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse -q --verify "$1^{commit}" 2>/dev/null) || return 1
+  c=$(GIT_NO_LAZY_FETCH=1 site_claim_probe "${G[@]}" rev-parse -q --verify "$1^{commit}" 2>/dev/null) || return 1
   k="$BC/tree-ready.$(printf '%s' "${G[*]}" | cksum | cut -d' ' -f1).$c"
   [[ -e $k.ok ]] && return 0
   [[ -e $k.bad ]] && return 1
@@ -81,6 +81,7 @@ tree_ready() {
     if (( ${deadline:-0} > 0 )); then s=$(( deadline - $(date +%s) )); (( s <= 120 )) || s=120; fi
     # (and, while tools/site_batch_remote.sh waits for verdicts, at the end of that wait, r_until: never a fetch past it)
     if (( ${r_until:-0} > 0 && r_until - $(date +%s) < s )); then s=$(( r_until - $(date +%s) )); fi
+    [[ ${SITE_CLAIM_REST_ACTIVE:-0} != 1 ]] || s=$(site_claim_seconds "$s") || return 1
     (( s >= 1 )) || return 1
     # (noop negotiation: no "have" walk over every commit of the clone)
     # (--recurse-submodules=no: no read of HEAD's .gitmodules first, itself a lazy fetch of HEAD's whole tree)
@@ -278,7 +279,7 @@ recheck_post() {
 recheck_outbox_file() {
   local g
   if [[ -n ${SITE_RECHECK_OUTBOX:-} ]]; then printf '%s\n' "$SITE_RECHECK_OUTBOX"; return 0; fi
-  g=$("${G[@]}" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  g=$(site_claim_probe "${G[@]}" rev-parse --absolute-git-dir 2>/dev/null) || return 1
   printf '%s\n' "$g/oma-recheck-outbox.jsonl"
 }
 recheck_outbox_add() {  # <result JSON>: 0 once it is in the outbox (a seq already there: kept as it is)
@@ -463,10 +464,11 @@ accept_index_commit() {
     curl -sS -m "$1" -H 'Content-Type: application/json' --data-binary @- "$SITE/api/queue" 2>/dev/null |
     jq -r 'select(.ok == true and .state.pending == null) | .state.commit // empty | strings | select(test("^[0-9a-f]{40}$"))' 2>/dev/null) || return 1
   [[ -n $c ]] || return 1
-  if ! GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$c^{commit}" 2>/dev/null < /dev/null; then
+  if ! GIT_NO_LAZY_FETCH=1 site_claim_probe "${G[@]}" cat-file -e "$c^{commit}" 2>/dev/null < /dev/null; then
     w=${SITE_ACCEPT_FETCH_SECONDS:-20}; [[ $w =~ ^[0-9]{1,3}$ ]] || w=20; w=$(lu_cap "$(( 10#$w ))")
+    [[ ${SITE_CLAIM_REST_ACTIVE:-0} != 1 ]] || w=$(site_claim_seconds "$w") || return 1
     (( w >= 1 )) && timeout -k 2 "$w" "${G[@]}" fetch -q --no-tags --refmap= origin "+refs/heads/main:refs/batch/accept-main" 2>/dev/null < /dev/null || return 1
-    GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$c^{commit}" 2>/dev/null < /dev/null || return 1
+    GIT_NO_LAZY_FETCH=1 site_claim_probe "${G[@]}" cat-file -e "$c^{commit}" 2>/dev/null < /dev/null || return 1
   fi
   printf '%s' "$c"
 }
@@ -749,7 +751,7 @@ MAIN_REF=${BATCH_MAIN_REF:-refs/batch/main}; fetch_t=(); GD=$WS
 if [[ ${1:-} == --main-sync ]]; then
   [[ ${SITE_MAIN_SYNC:-1} != 0 ]] || exit 0
   MAIN_REF=refs/batch/main-full
-  wsg=$("${G[@]}" rev-parse --absolute-git-dir 2>/dev/null) || die "main index: no git dir"
+  wsg=$(site_claim_probe "${G[@]}" rev-parse --absolute-git-dir 2>/dev/null) || die "main index: no git dir"
   exec 9> "$wsg/oma-main-sync.flock" || die "main index: cannot open its lock"
   flock -n 9 || { log "main index: another --main-sync runs on this checkout: left to it"; exit 0; }
   ms_gitdir "$wsg" "$wsg/oma-main-sync" $(( $(date +%s) + 60 )) || die "main index: its own git dir could not be set up"
@@ -781,6 +783,9 @@ else
   # where a claim reads main to check and to land: only the ref named is written. The lane's overlap runs two claims in one checkout, and
   # each fetch also moved refs/remotes/origin/main: two at once, and one of them failed on its lock with main already in
   # its own ref (22 Dec, run 51136812018: 5 times, three claims of 53 to 60 files given up))
+  if site_claim_rest_on; then
+    site_claim_main_fetch || die "cannot fetch main"
+  else
   for (( t = 1; ; t++ )); do
     # (each try is cut after SITE_MAIN_FETCH_SECONDS (300): a refused read can hold for 20 minutes)
     w=${SITE_MAIN_FETCH_SECONDS:-300}; [[ $w =~ ^[1-9][0-9]{0,3}$ ]] || w=300
@@ -788,6 +793,7 @@ else
     (( t < 3 )) || die "cannot fetch main"
     w=${SITE_MAIN_RETRY_SECONDS:-10}; [[ $w =~ ^[0-9]{1,3}$ ]] || w=10; sleep $(( 10#$w * t ))
   done
+  fi
 fi
 
 # --- the first addition of each statement and reduction on main ------------------------------------------------------
@@ -808,6 +814,10 @@ added_index() {
   [[ $at =~ ^[0-9a-f]{40}$ ]] || return 1
   if [[ -z $end ]] && [[ -e $BC/added.failed ]]; then return 1; fi
   ai_t() {   # (every git call within <end>, each given the time then left)
+    if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+      [[ -n $end ]] || { site_claim_probe "$@"; return; }
+      local -x GIT_NO_LAZY_FETCH=1
+    fi
     local s; [[ -n $end ]] || { "$@"; return; }
     s=$(( end - $(date +%s) )); (( s >= 2 )) || return 124; run_grp "$s" 2 "$@"
   }
@@ -921,7 +931,7 @@ main_relation() {
   elif (( rc == 1 )); then
     mgit merge-base --is-ancestor "$C" "$R" 2> /dev/null; rc=$?
     if (( rc == 0 )); then echo newer
-    elif (( rc == 1 )) && [[ $("${G[@]}" rev-parse --is-shallow-repository 2> /dev/null) == false ]]; then echo diverged
+    elif (( rc == 1 )) && [[ $(site_claim_probe "${G[@]}" rev-parse --is-shallow-repository 2> /dev/null) == false ]]; then echo diverged
     else echo unknown; fi   # (a shallow clone cannot prove that neither is the other's ancestor)
   else echo unknown; fi
 }
@@ -937,7 +947,7 @@ ms_refetch() {
     while (( $(date -u +%s) <= t )); do command sleep 0.1; done
   fi
   s=$(date -u +%s)
-  mgit "${SYNC_FETCH[@]}" origin "+refs/heads/main:$MAIN_REF-sync" 2> /dev/null && C=$("${G[@]}" rev-parse --verify -q "$MAIN_REF-sync") || return 1
+  mgit "${SYNC_FETCH[@]}" origin "+refs/heads/main:$MAIN_REF-sync" 2> /dev/null && C=$(site_claim_probe "${G[@]}" rev-parse --verify -q "$MAIN_REF-sync") || return 1
   obs=$s
 }
 # ms_after <the record's observedAt> <its observedCommit>: 0 when this job's observation of main (obs, of C) is after
@@ -972,7 +982,7 @@ main_sync() {  # $1: delta (a claim run: never a full load) | full (--main-sync)
   local mode=$1 round st R P PA OBS OC GEN SID SSEQ pa C obs rel base expect esync eseq n k ans res sid s fetched=0 f full_min idx bf m rc
   full_min=${SITE_MAIN_SYNC_FULL_MIN:-300}; [[ $full_min =~ ^[0-9]+$ ]] || full_min=300; full_min=$(( 10#$full_min ))
   rm -rf "${MS_DIR:?}"; mkdir -p "$MS_DIR" || return 1
-  C=$("${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1; obs=$MAIN_OBSERVED
+  C=$(site_claim_probe "${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1; obs=$MAIN_OBSERVED
   printf '{"action":"main_state"}' > "$MS_DIR/state.json"
   for round in 1 2 3; do
     # (each round reads the record again, and a state it finds diverged, or a stale sync to take over, is judged against
@@ -1221,7 +1231,7 @@ purge_run() {
   local -a P=()
   local -A on=()
   rm -rf "${PG_DIR:?}"; mkdir -p "$PG_DIR" "$MS_DIR" || return 1
-  C0=$("${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1
+  C0=$(site_claim_probe "${G[@]}" rev-parse --verify -q "$MAIN_REF") || return 1
   [[ $GD != "$WS" && -d $GD ]] || return 1   # (--main-sync only: its own git dir, never the checkout's)
   lastf="$GD/oma-purge-last"
   h=$(sha256sum "$ROOT/tools/prooflen.py" | cut -c1-12) && [[ $h =~ ^[0-9a-f]{12}$ ]] || return 1
@@ -1258,7 +1268,7 @@ purge_run() {
         for (( k = 0; ; k++ )); do
           pobs=$(date -u +%s)
           mgit "${SYNC_FETCH[@]}" origin "+refs/heads/main:refs/batch/main-purge" 2> /dev/null &&
-            PC=$("${G[@]}" rev-parse --verify -q refs/batch/main-purge) && [[ $PC =~ ^[0-9a-f]{40}$ ]] && break
+            PC=$(site_claim_probe "${G[@]}" rev-parse --verify -q refs/batch/main-purge) && [[ $PC =~ ^[0-9a-f]{40}$ ]] && break
           PC=""; pg_pause "$k" "main" || break
         done
         [[ -n $PC ]] ||
@@ -1403,7 +1413,7 @@ ms_observe() {  # $1: its budget (s)
   MS_LEFT_FILE="$BC/main-observe.left"; m=${MS_MAX_CALLS:-5}; [[ $m =~ ^[1-9]$ ]] || m=5
   [[ $(cat "$MS_LEFT_FILE" 2> /dev/null) != "$R $T $m" ]] || return 0
   rm -f "$MS_LEFT_FILE"
-  wsg=$("${G[@]}" rev-parse --absolute-git-dir 2> /dev/null) || { log "main observe: no git dir"; return 1; }
+  wsg=$(site_claim_probe "${G[@]}" rev-parse --absolute-git-dir 2> /dev/null) || { log "main observe: no git dir"; return 1; }
   exec 9> "$wsg/oma-main-sync.flock" || { log "main observe: cannot open --main-sync's lock"; return 1; }
   flock -n 9 || { log "main observe: main moved (${R:0:12} -> ${T:0:12}); a --main-sync (or another observation) runs on this checkout: left to it"; return 0; }
   t=$(( ms_end - $(date +%s) )); (( t <= 30 )) || t=30
@@ -1929,7 +1939,7 @@ LAND_AUDIT_ON=0; ! land_audit_switch || LAND_AUDIT_ON=1
 land_stop_at() {  # $1 a commit of main: 0 when the stop is on it (or, the auditor on, its tree cannot be read), 1 when not
   local o
   [[ -n ${LAND_STOP_SEEN[$1]:-} ]] && return "${LAND_STOP_SEEN[$1]}"
-  if o=$("${G[@]}" ls-tree "$1" -- "$LAND_STOP_FILE" 2>/dev/null); then
+  if o=$(site_claim_probe "${G[@]}" ls-tree "$1" -- "$LAND_STOP_FILE" 2>/dev/null); then
     if [[ -z $o ]]; then LAND_STOP_SEEN[$1]=1; return 1; fi
   elif (( ! LAND_AUDIT_ON )); then return 1; fi   # (the auditor off: an unreadable tree is no stop, as on main)
   LAND_STOP_SEEN[$1]=0; return 0
@@ -1937,10 +1947,15 @@ land_stop_at() {  # $1 a commit of main: 0 when the stop is on it (or, the audit
 if [[ $SPLIT != work && ${SITE_REMOTE_ACCEPT:-check} == land ]]; then
   am=""
   if (( LAND_AUDIT_ON )); then
-    timeout -k 2 60 "${G[@]}" fetch -q --no-tags --refmap= origin "+refs/heads/main:refs/batch/audit-main" 2>/dev/null &&
-      am=$("${G[@]}" rev-parse -q --verify refs/batch/audit-main 2>/dev/null)
+    if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+      site_claim_fetch_bounded 60 "${G[@]}" fetch -q --no-tags --refmap= --recurse-submodules=no origin "+refs/heads/main:refs/batch/audit-main" 2>/dev/null &&
+        am=$(site_claim_probe "${G[@]}" rev-parse -q --verify refs/batch/audit-main 2>/dev/null)
+    else
+      timeout -k 2 60 "${G[@]}" fetch -q --no-tags --refmap= origin "+refs/heads/main:refs/batch/audit-main" 2>/dev/null &&
+        am=$(site_claim_probe "${G[@]}" rev-parse -q --verify refs/batch/audit-main 2>/dev/null)
+    fi
   fi
-  [[ -n $am ]] || am=$("${G[@]}" rev-parse -q --verify ${BATCH_MAIN_REF:-refs/batch/main} 2>/dev/null) || am=""
+  [[ -n $am ]] || am=$(site_claim_probe "${G[@]}" rev-parse -q --verify ${BATCH_MAIN_REF:-refs/batch/main} 2>/dev/null) || am=""
   co_stop=0; [[ -z $am && -e $ROOT/$LAND_STOP_FILE ]] && co_stop=1   # (no main read: the stop in this checkout)
   if [[ -z $am ]] && (( ! LAND_AUDIT_ON && ! co_stop )); then :   # (the auditor off, no main, no stop: as on main)
   elif [[ -z $am ]] || land_stop_at "$am"; then
@@ -2063,7 +2078,7 @@ fi
 # exactly that commit: lib/submitstore.ts PREREQ_HOLD_MAX_HOURS)
 # (SITE_SPLIT=work and land: the claim job's claim, as the site answered it, from claim.json)
 if [[ $SPLIT == work || $SPLIT == land ]]; then ans=$SPLIT_ANS; else
-MAIN_AT=$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main} 2>/dev/null) || MAIN_AT=""
+MAIN_AT=$(site_claim_probe "${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main} 2>/dev/null) || MAIN_AT=""
 # (SITE_NO_LOCAL_LEAN=1: noLocal, so the site leaves out the submissions with a file reported needsLocal)
 # (the checking server down or full, on a runner with Lean: needsLocalOnly, only the submissions with such a file)
 # (SITE_SPLIT=claim: the claim id written before the request, its receipts as soon as the answer comes (SITE_SPLIT_ACQUIRED):
@@ -2263,7 +2278,7 @@ while IFS= read -r row; do
 done < <(jq -c '.files[]' <<< "$ans")
 log "claim $CLAIM: $N files (receipts ${SEQ[0]}..${SEQ[N-1]})"
 SPLIT_TAKEN=1   # (SITE_SPLIT=claim: claimed, so a failure from here gives the files back, split_claim_exit)
-START=$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
+START=$(site_claim_probe "${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
 [[ $SPLIT != work && $SPLIT != land ]] || START=$SPLIT_START   # (the main the claim job claimed on, as every decision of it)
 results() {  # the report: landed / defer / rejected / fault for every file (not reported in a wave already); $1 "wave":
   # only the files landed or rejected so far
@@ -2344,8 +2359,13 @@ site_commits() {
 }
 changed_in() {  # <commit> <path>: 0 when the commit holds the file and changed it against its first parent (round 12)
   local at pa
-  at=$("${G[@]}" rev-parse -q --verify "$1:$2" 2>/dev/null) || return 1
-  pa=$("${G[@]}" rev-parse -q --verify "$1^1:$2" 2>/dev/null) || pa=""
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+    at=$(site_claim_probe "${G[@]}" ls-tree "$1" -- "$2" 2>/dev/null) || return 1
+    pa=$(site_claim_probe "${G[@]}" ls-tree "$1^1" -- "$2" 2>/dev/null) || return 1
+    [[ -n $at && $pa != "$at" ]]; return
+  fi
+  at=$(site_claim_probe "${G[@]}" rev-parse -q --verify "$1:$2" 2>/dev/null) || return 1
+  pa=$(site_claim_probe "${G[@]}" rev-parse -q --verify "$1^1:$2" 2>/dev/null) || pa=""
   [[ $pa != "$at" ]]
 }
 claim_held() {  # <index> <claims, comma-joined>: 0 when one of them held that receipt, as the site recorded it
@@ -2367,7 +2387,7 @@ done < "$BC/site-commits"
 # the path, the author and the bytes at that path in that commit.
 same_receipt() {
   local i=$1 lp=$2 lh=$3 lx=$4 lc=$5
-  [[ $lp == "${PATHS[$i]}" && $("${G[@]}" rev-parse -q --verify "$lc:$lp" 2>/dev/null) == "${BLOB[$i]}" ]] || return 1
+  [[ $lp == "${PATHS[$i]}" && $(site_claim_probe "${G[@]}" rev-parse -q --verify "$lc:$lp" 2>/dev/null) == "${BLOB[$i]}" ]] || return 1
   if [[ $lx != - && -n ${ENTRY[$i]} ]]; then [[ $lx == "${ENTRY[$i]}" ]]; else [[ ${lh,,} == "${HANDLE[$i],,}" ]]; fi
 }
 # Receipt numbers: a number that already landed on main must be the same receipt (above). The site assigns them in its
@@ -2430,7 +2450,7 @@ reached_main() {
   fi
   read -r c t <<< "$line"
   [[ $c =~ ^[0-9a-f]{40}$ && $t =~ ^[0-9]+$ ]] || return 2
-  shallow=$("${G[@]}" rev-parse --git-path shallow)
+  shallow=$(site_claim_probe "${G[@]}" rev-parse --git-path shallow)
   [[ $shallow == /* ]] || shallow="$WS/$shallow"
   if [[ -f $shallow ]] && grep -qx "$c" "$shallow"; then return 2; fi   # where the history begins: maybe earlier than that
   printf '%s %s\n' "$t" "$c"
@@ -2447,7 +2467,12 @@ replace_len() {
   local i=$1 w res a b rc=0
   [[ -f $ROOT/tools/prooflen.py ]] || return 2
   w=${SITE_REPLACE_READ_SECONDS:-30}; [[ $w =~ ^[0-9]{1,3}$ ]] || w=30; w=$(( 10#$w )); (( w >= 1 )) || return 2
-  timeout -k 2 "$w" "${G[@]}" cat-file blob "$2" > "$BC/len.main" 2> /dev/null < /dev/null &&
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+    site_claim_read_blob "$w" "$WS" "$2" > "$BC/len.main" 2> /dev/null < /dev/null || rc=2
+  else
+    timeout -k 2 "$w" "${G[@]}" cat-file blob "$2" > "$BC/len.main" 2> /dev/null < /dev/null || rc=2
+  fi
+  (( rc == 0 )) &&
     GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file blob "${BLOB[$i]}" > "$BC/len.new" 2> /dev/null < /dev/null &&
     res=$(python3 -I "$ROOT/tools/prooflen.py" "$BC/len.main" "$BC/len.new" 2> /dev/null) || rc=2
   rm -f "$BC/len.main" "$BC/len.new"
@@ -2469,7 +2494,7 @@ for (( i = 0; i < N; i++ )); do
   for (( j = 0; j < i; j++ )); do
     if [[ ${PATHS[$j]} == "$p" ]]; then VERDICT[$i]=rejected; REASON[$i]="an earlier receipt (${SEQ[$j]}) has this file"; continue 2; fi
   done
-  if on=$("${G[@]}" rev-parse -q --verify "$START:$p" 2>/dev/null); then
+  if on=$(site_claim_probe "${G[@]}" rev-parse -q --verify "$START:$p" 2>/dev/null); then
     if [[ $on == "${BLOB[$i]}" ]]; then VERDICT[$i]=rejected; REASON[$i]="already on main"; continue; fi
     if [[ $p != proofs/* ]]; then VERDICT[$i]=rejected; REASON[$i]="already on main (a different version)"; continue; fi
     STATUS[$i]=M   # a shorter version of a proof on main: the checker applies the shortest-proof rule
@@ -2784,7 +2809,7 @@ with_files() {  # a tree of commit $1 plus the files whose indexes follow
   # GitHub then refused with a 429, in four of five lane runs, one claim's accepted files lost with it. The tree is the same; what a
   # check or a checkout then needs is fetched by it, that alone. Every other blob of the index is main's own, which GitHub
   # has; the files added here are looked for first (one not here is fetched))
-  mok=(--missing-ok); for i in "$@"; do "${G[@]}" cat-file -e "${BLOB[$i]}" || { rm -f "$idx"; return 1; }; done
+  mok=(--missing-ok); for i in "$@"; do site_claim_probe "${G[@]}" cat-file -e "${BLOB[$i]}" || { rm -f "$idx"; return 1; }; done
   until tree=$(GIT_INDEX_FILE=$idx "${G[@]}" write-tree "${mok[@]}"); do
     (( k < tries )) || { rm -f "$idx"; return 1; }
     log "the tree on ${base:0:12} could not be written (main's files not fetched?): try $(( k + 1 )) of $tries in $(( 10#$p * k )) s"
@@ -3042,11 +3067,15 @@ headers_reason() { printf 'replacement proof for %s must preserve existing -- Cr
 headers_kept() {
   local i=$1 o b w rc
   [[ -f $ROOT/tools/prooflen.py ]] || return 0
-  o=$("${G[@]}" ls-tree "$2" -- "${PATHS[$i]}" 2>/dev/null) || return 2
+  o=$(site_claim_probe "${G[@]}" ls-tree "$2" -- "${PATHS[$i]}" 2>/dev/null) || return 2
   [[ -n $o ]] || return 0
   b=${o#* blob }; b=${b%%$'\t'*}
   w=$(lu_cap 60); (( w >= 1 )) || return 2
-  timeout -k 2 "$w" "${G[@]}" cat-file blob "$b" > "$BC/headers.main" 2> /dev/null < /dev/null || return 2
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+    site_claim_read_blob "$w" "$WS" "$b" > "$BC/headers.main" 2> /dev/null < /dev/null || return 2
+  else
+    timeout -k 2 "$w" "${G[@]}" cat-file blob "$b" > "$BC/headers.main" 2> /dev/null < /dev/null || return 2
+  fi
   GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file blob "${BLOB[$i]}" > "$BC/headers.new" 2> /dev/null < /dev/null || return 2
   rc=0; python3 -I "$ROOT/tools/prooflen.py" --check-headers "$BC/headers.main" "$BC/headers.new" > /dev/null 2>&1 || rc=$?
   rm -f "$BC/headers.main" "$BC/headers.new"
@@ -3062,11 +3091,11 @@ plan() {  # $1 main as fetched: LANDED (indexes; only those in ONLY when it is s
   # other than the one it was checked against)
   # (no renames: a path moved away on main is listed under its own name too; a diff that fails is no "nothing changed")
   local dn
-  dn=$("${G[@]}" diff --no-renames --name-only "$START" "$live") || { log "what changed on main since the claim began could not be read: again"; FLAGS_UNKNOWN=1; LANDED=(); return 0; }
+  dn=$(site_claim_probe "${G[@]}" diff --no-renames --name-only "$START" "$live") || { log "what changed on main since the claim began could not be read: again"; FLAGS_UNKNOWN=1; LANDED=(); return 0; }
   changed=$(printf '%s\n' "$dn" | while IFS= read -r q; do
       [[ -n $q ]] || continue
       if grep -qxF -- "$q" "$BC/own-landed" && j=$(index_of "$q") &&
-         [[ $("${G[@]}" rev-parse -q --verify "$live:$q" 2>/dev/null) == "${BLOB[$j]}" ]]; then continue; fi
+         [[ $(site_claim_probe "${G[@]}" rev-parse -q --verify "$live:$q" 2>/dev/null) == "${BLOB[$j]}" ]]; then continue; fi
       printf '%s\n' "$q"
     done); LANDED=(); LAND=(); UNK=(); FLAGS_UNKNOWN=0; POSTPONED=(); POSTPONE_S=0
   # Local checks use START's tools. Reuse the diff above for that commit.
@@ -3324,6 +3353,11 @@ yield_stamp() { (( ${yield_t0:-0} > 0 )) || yield_t0=$(date +%s); }   # (the lan
 lu_fetch() {  # main fetched into refs/batch/main (BATCH_MAIN_REF), cut at land_until (none set: as before, no limit of its own)
   local w
   main_tips
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+    merger_t0=$(date +%s)
+    site_claim_fetch_bounded 120 "${G[@]}" fetch -q --no-tags --refmap= --recurse-submodules=no "${MAIN_TIPS[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}"
+    return
+  fi
   merger_t0=$(date +%s)   # (the look's start: tools/batch_lib.sh merger_yield_for)
   if (( land_until > 0 )); then w=$(lu_cap 120); (( w >= 1 )) || return 1
     timeout -k 2 "$w" "${G[@]}" fetch -q --no-tags --refmap= "${MAIN_TIPS[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}"
@@ -3342,10 +3376,12 @@ lu_fetch() {  # main fetched into refs/batch/main (BATCH_MAIN_REF), cut at land_
 retip() {
   local new ch i p pre watch=$'content/open_review.json\ncontent/community_review.json' t c rc w
   main_tips
-  if (( land_until > 0 )); then lu_fetch 2> "${OVL_GE:-/dev/null}" || { { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }; return 1; }
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]] && (( land_until == 0 )); then
+    site_claim_fetch_bounded 30 "${G[@]}" fetch -q --no-tags --refmap= --recurse-submodules=no "${MAIN_TIPS[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" 2> "${OVL_GE:-/dev/null}" || { { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }; return 1; }
+  elif (( land_until > 0 )); then lu_fetch 2> "${OVL_GE:-/dev/null}" || { { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }; return 1; }
   else timeout -k 2 30 "${G[@]}" fetch -q --no-tags --refmap= "${MAIN_TIPS[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" 2> "${OVL_GE:-/dev/null}" || { { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }; return 1; }; fi
   { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }
-  new=$("${G[@]}" rev-parse -q --verify ${BATCH_MAIN_REF:-refs/batch/main}) || return 1
+  new=$(site_claim_probe "${G[@]}" rev-parse -q --verify ${BATCH_MAIN_REF:-refs/batch/main}) || return 1
   [[ $new != "$LIVE" ]] || return 0
   if ! GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$LIVE" "$new" 2> /dev/null; then
     log "main went back (or was rewritten) since the plan: planned again"; return 2
@@ -3380,7 +3416,7 @@ lu_flags() {  # under land_until: the review flags at $1 read (and cached: flags
   # 1 when they are not (the read cut at land_until or at 60 s, or failed): the wave then does not reach plan()
   local w p k c
   (( land_until > 0 )) || return 0
-  c=$("${G[@]}" rev-parse -q --verify "$1^{commit}") || return 1
+  c=$(site_claim_probe "${G[@]}" rev-parse -q --verify "$1^{commit}") || return 1
   [[ -f $BC/flags.$c ]] && return 0
   w=$(lu_cap 60); (( w >= 1 )) || return 1
   ( flags_of "$1" > /dev/null 2>&1 ) & p=$!
@@ -3430,11 +3466,16 @@ lane_stopped() {  # $1 why: a wave (land_until, not SITE_SPLIT=land) returns cut
 # each cut at land_until); 1 when it still is not (the fetch failed or was cut: nothing about it can be read)
 lane_commit_readable() {
   local w
-  "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  site_claim_probe "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && return 0
   lu_fetch 2> "${OVL_GE:-/dev/null}"; { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }
-  "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && return 0
-  w=$(lu_cap 60); (( w >= 1 )) && timeout -k 2 "$w" "${G[@]}" fetch -q --no-tags --no-write-fetch-head origin "$1" 2> "${OVL_GE:-/dev/null}"; { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }
-  "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null
+  site_claim_probe "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+    site_claim_fetch_bounded 60 "${G[@]}" fetch -q --no-tags --no-write-fetch-head --recurse-submodules=no origin "$1" 2> "${OVL_GE:-/dev/null}"
+  else
+    w=$(lu_cap 60); (( w >= 1 )) && timeout -k 2 "$w" "${G[@]}" fetch -q --no-tags --no-write-fetch-head origin "$1" 2> "${OVL_GE:-/dev/null}"
+  fi
+  { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }
+  site_claim_probe "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null
 }
 lane_site_merged() {  # "<seq>=<commit>|<seq>=returned:<reason> ..." (the store's answer for the set, round 12: each
   # receipt with its own row's decision) <key> then the row's indexes. A receipt is landed only when the store says its
@@ -3599,7 +3640,7 @@ lane_restore_pending() {
 lane_proof_rules() {
   local p b out='{}'
   for p in "${proof_rules[@]}"; do
-    b=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse -q --verify "$1:$p" 2>/dev/null) || b=""
+    b=$(GIT_NO_LAZY_FETCH=1 site_claim_probe "${G[@]}" rev-parse -q --verify "$1:$p" 2>/dev/null) || b=""
     out=$(jq -c --arg p "$p" --arg b "$b" '. + {($p): $b}' <<< "$out") || return 1
   done
   printf '%s\n' "$out"
@@ -3623,7 +3664,7 @@ lane_land_site() {
     lane_pending_site || return
     [[ -z $stop ]] || return 0
     lu_fetch || { lane_stopped "main could not be fetched"; return; }
-    LIVE=$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
+    LIVE=$(site_claim_probe "${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
     plo=0; publisher_lanes_on "$LIVE" || plo=$?
     if (( plo == 2 )); then lane_stopped "the lanes' switch on main could not be read"; return; fi
     if (( plo )); then log "the lanes' switch went off: $(lane_off_next)"; return 3; fi
@@ -3631,7 +3672,7 @@ lane_land_site() {
   while (( tries < 10#$max )); do
     if (( tries > 0 || again )); then
       lu_fetch || { lu_over && { lu_stop "the fetch of main cut"; return 1; }; sleep 5; tries=$(( tries + 1 )); continue; }
-      LIVE=$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
+      LIVE=$(site_claim_probe "${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
       # (the switch again at every retry, on the main just fetched: the row offered before is decided (returned), so
       # once the lanes are off this landing goes back to pushing itself, as the push loop's own read would decide)
       plo=0; publisher_lanes_on "$LIVE" || plo=$?
@@ -3807,7 +3848,7 @@ if (( has_accepted )); then
     fi
     ONLY=(); for i in ${Q[0]}; do ONLY[$i]=1; done
     if ! lu_fetch; then lu_over && { lu_stop "the fetch of main cut"; return 0; }; pushes=$(( pushes + 1 )); lu_sleep 5; continue; fi
-    LIVE=$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
+    LIVE=$(site_claim_probe "${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
     if (( ${#TRIED_C[@]} )) && took_late "$LIVE"; then continue; fi   # a push whose answer was lost, on main after all
     # (a row this run offered and that was not decided then: its decision before anything else, whatever the switch
     # says now: 9702379 read it only through the publisher, so with the switch off it was never waited for, and its
@@ -3941,7 +3982,7 @@ if (( has_accepted )); then
     pushes=$(( pushes + 1 ))
     # A plain fast-forward could restore discarded commits if main rewound after retip.
     # Require the remote tip to equal the landing commit's sole parent.
-    [[ $(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse "$C^") == "$LIVE" ]] || die "unexpected landing parent"
+    [[ $(GIT_NO_LAZY_FETCH=1 site_claim_probe "${G[@]}" rev-parse "$C^") == "$LIVE" ]] || die "unexpected landing parent"
     out=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push -q origin --force-with-lease="refs/heads/main:$LIVE" "$C:refs/heads/main" 2>&1); rc=$?
     if (( rc == 0 )) || { w=$(lu_cap 15); (( w >= 1 )) && [[ $(timeout "$w" "${G[@]}" ls-remote --refs --heads origin refs/heads/main 2>/dev/null | cut -f1) == "$C" ]]; }; then
       MERGED=$C; any_landed=1; github_up=1; OWN_PUSH[$C]=1
@@ -4018,7 +4059,7 @@ land_finish() {
   (( has_accepted )) || return 0
   # the last pushes may have landed with their answers lost, and no fetch since: main once more
   if (( ${#TRIED_C[@]} )) && lu_fetch 2>/dev/null; then
-    took_late "$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})" || true
+    took_late "$(site_claim_probe "${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})" || true
   fi
   # failed ALONE: the keep, now that the run shows whether main took other files' pushes
   for i in "${!ALONE[@]}"; do
