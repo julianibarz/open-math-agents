@@ -122,7 +122,9 @@ if args and args[-1] == 'https://mirror.site.test/api/queue':
         with (site / 'mirrored.done').open('a') as f: f.write(' '.join(map(str, body['seqs'])) + '\n')
         response = dict(ok=True, updated=len(body['seqs']))
     elif action == 'mirror_requeue':
-        if (site / 'mirror_requeue_fail').exists():
+        if (site / 'mirror_requeue_kill').exists():
+            status, response = '409', dict(error='accept_killed')
+        elif (site / 'mirror_requeue_fail').exists():
             status, response = '503', dict(error='unavailable')
         else:
             current = json.loads((site / 'mirror_pending.json').read_text())
@@ -275,7 +277,9 @@ compare_tests() {
           else [[ ${#HELD[@]} == 0 && ! -s $BC/mirror.skip ]] || return 1; fi
         else
           [[ ${HELD[*]} == '0 1' && ! -s $BC/mirror.skip && ${#BASIS_TREE[@]} == 0 ]] || return 1
-          [[ ${COMPARE_FAILED[$env]:-} == 1 && $(cat "$BC/mirror.compare-failed") == "$env" ]] || return 1
+          if [[ $mode == 403 || $mode == 429 ]]; then
+            [[ -z ${COMPARE_FAILED[$env]:-} && ! -s $BC/mirror.compare-failed ]] || return 1
+          else [[ ${COMPARE_FAILED[$env]:-} == 1 && $(cat "$BC/mirror.compare-failed") == "$env" ]] || return 1; fi
         fi
         HELD=(); BASIS_LEFT=0; BASIS_COMPARE_LEFT=0
         basis_on_live > /dev/null || return 1  # same-process cache, even with no budget
@@ -338,7 +342,7 @@ compare_tests() {
   # of the same job. The expired retry time permits exactly the deferred requests.
   local rate header until
   for rate in 403 429; do
-    for header in retry reset both; do
+    for header in retry reset both secondary; do
       setup; envs=()
       for i in 1 2 3; do envs+=("$(omain)"); advance_main 1; done
       live=$(omain); reclone; echo 1800000000 > "$fx/compare-clock"
@@ -346,8 +350,9 @@ compare_tests() {
       until=1800000120
       case $header in
         retry) printf 'Retry-After: 120\r\n' > "$fx/compare-headers" ;;
-        reset) printf 'x-ratelimit-reset: 1800000120\r\n' > "$fx/compare-headers" ;;
-        both) printf 'Retry-After: 30\r\nX-RateLimit-Reset: 1800000120\r\n' > "$fx/compare-headers" ;;
+        reset) printf 'x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1800000120\r\n' > "$fx/compare-headers" ;;
+        both) printf 'Retry-After: 30\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1800000120\r\n' > "$fx/compare-headers" ;;
+        secondary) until=1800000030; printf 'Retry-After: 30\r\nX-RateLimit-Remaining: 4999\r\nX-RateLimit-Reset: 1800003600\r\n' > "$fx/compare-headers" ;;
       esac
       rate_probe() {
         date() { if [[ $* == +%s ]]; then cat "$fx/compare-clock"; else command date "$@"; fi; }
@@ -639,10 +644,13 @@ EOF_GIT
     setup; row 1 proofs/history.lean history; publish
     printf '%s\n' "$mode" > "$fx/history-mode"
     printf 'Retry-After: 600\r\n' > "$fx/compare-headers"
-    run
+    BATCH_PUSH_GAP=1 ACCEPT_MIRROR_ROUNDS=20 ACCEPT_MIRROR_MAX=1 run
     [[ $RC == 0 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log && ! -s $fx/bc/mirror.skip ]] ||
       fail "history $mode: unavailable/incomplete history did not hold ($RC)"
-    [[ $(wc -l < "$fx/history-calls") == 1 && ! -s $fx/compare-calls ]] || fail "history $mode: unnecessary API calls after hold"
+    [[ $(wc -l < "$fx/history-calls") == 1 ]] || fail "history $mode: repeated history calls after hold"
+    if [[ $mode == incomplete || $mode == 503 ]]; then
+      [[ $(calls mirror_pending) == 1 && $(wc -l < "$fx/compare-calls") == 1 ]] || fail "history $mode: no recheck or repeated deferred rounds"
+    fi
     if [[ $mode == 403 || $mode == 429 ]]; then
       run
       [[ $RC == 0 && $(wc -l < "$fx/history-calls") == 1 && ! -s $fx/compare-calls ]] ||
@@ -714,9 +722,79 @@ EOF_GIT
   grep -q 'already-proved recheck unavailable' "$fx/err" || fail "recheck unavailable: not logged"
   echo "already-proved hook tests finished ($FAILS failures)"
 }
+batch_recheck_flow_tests() {
+  local -x OMA_SITE=https://mirror.site.test
+  local kind first second winner loser landed
+  for kind in twins reduction target_first same_proof step twin_reduction; do
+    setup; winner=2; loser=1
+    case $kind in
+      twins) first=proofs/alpha.lean; second=proofs/beta.lean; winner=1; loser=2 ;;
+      reduction) first=reductions/demo.R1.lean; second=proofs/demo.lean ;;
+      target_first) first=proofs/demo.lean; second=reductions/demo.R1.lean; winner=1; loser=2 ;;
+      same_proof) first=proofs/demo.lean; second=$first; winner=1; loser=2 ;;
+      step) first=proofs/alpha.R1.H1.R2.H2.lean; second=proofs/beta.lean ;;
+      twin_reduction) first=reductions/alpha.R1.H1.R2.lean; second=proofs/beta.lean ;;
+    esac
+    row 1 "$first" 'candidate one'; row 2 "$second" 'candidate two'; publish
+    run; landed=$(omain)
+    [[ $RC == 0 && $landed != "$main0" && $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == "[$winner]" &&
+       ! -s $MOCK_SITE/mirror_requeued.log && ! -s $fx/bc/mirror.skip && ! -s $fx/bc/mirror.already-proved.jsonl ]] ||
+      fail "batch $kind: loser not held before landing ($RC): $(tail -5 "$fx/err")"
+    [[ $(git --git-dir="$fx/origin.git" show -s --format=%B main | grep -c '^Mirrored:') == 1 ]] ||
+      fail "batch $kind: loser in landing trailers"
+    grep -q "receipt $loser .*batch already-proved conflict" "$fx/err" || fail "batch $kind: hold not logged"
+    run
+    [[ $RC == 0 && $(omain) == "$landed" && $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == "[$winner]" &&
+       $(jq -c '.seqs' "$MOCK_SITE/mirror_requeued.log") == "[$loser]" ]] ||
+      fail "batch $kind: loser not requeued on next exact parent ($RC): $(tail -5 "$fx/err")"
+    jq -e --arg main "$landed" '.main == $main and (.reason | startswith("already_proved:"))' \
+      "$fx/bc/mirror.already-proved.jsonl" >/dev/null || fail "batch $kind: requeue lacks landed-parent evidence"
+  done
+  # No push, no rejection: a failed winner must not create a durable loser skip.
+  setup; row 1 proofs/alpha.lean alpha; row 2 proofs/beta.lean beta; publish; mkdir -p "$fx/bin"
+  cat > "$fx/bin/git" <<EOF_GIT
+#!/usr/bin/env bash
+if [[ " \$* " == *" push "* && " \$* " == *":refs/heads/main "* ]]; then
+  echo 'fatal: permission to fixture denied' >&2; exit 1
+fi
+exec "$REALGIT" "\$@"
+EOF_GIT
+  chmod +x "$fx/bin/git"
+  PATH="$fx/bin:$PATH" run
+  [[ $RC == 1 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log && ! -s $MOCK_SITE/mirror_requeued.log &&
+     ! -s $fx/bc/mirror.skip && ! -s $fx/bc/mirror.already-proved.jsonl ]] || fail "batch failed winner: premature requeue/skip"
+  run
+  [[ $RC == 0 && $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[1]' && ! -s $MOCK_SITE/mirror_requeued.log ]] ||
+    fail "batch failed winner: not retryable"
+  run
+  [[ $RC == 0 && $(jq -c '.seqs' "$MOCK_SITE/mirror_requeued.log") == '[2]' ]] || fail "batch failed winner: loser not requeued after landing"
+  # A later basis_batch hold can prune the winner; its twin still cannot be requeued.
+  setup; row 1 proofs/alpha.lean alpha; row 2 proofs/beta.lean beta; row 3 statements/alpha.lean statement; publish
+  run
+  [[ $RC == 0 && $(landed_files "$main0" "$(omain)") == 'statements/alpha.lean ' &&
+     $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[3]' && ! -s $MOCK_SITE/mirror_requeued.log &&
+     ! -s $fx/bc/mirror.already-proved.jsonl ]] || fail "batch pruned winner: premature requeue or unsafe landing"
+  # A kill during the first requeue must prevent conflicts/reports for later rows.
+  setup; printf beta > "$fx/seed/proofs/beta.lean"
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm proved && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  ENV0=$(omain); row 1 proofs/alpha.lean alpha; row 2 proofs/pr.lean 'longer conflicting proof'; row 3 proofs/old.lean $'old proof\n'; publish
+  touch "$MOCK_SITE/mirror_requeue_kill"; run
+  [[ $RC == 0 && $(omain) == "$ENV0" && ! -s $MOCK_SITE/mirrored.log && $(calls mirror_requeue) == 1 ]] ||
+    fail "requeue kill: continued reporting or landing"
+  ! grep -q mirror_conflict "$fx/bc/mirror.skip" || fail "requeue kill: classified unprocessed rows as conflicts"
+  # Missing cadence must not block exact-parent rejection or already-on-main reports.
+  rm "$MOCK_SITE/mirror_requeue_kill"; : > "$fx/rows"
+  row 1 proofs/alpha.lean alpha; row 3 proofs/old.lean $'old proof\n'; row 4 proofs/new.lean new; publish
+  echo incomplete > "$fx/history-mode"; rm -rf "$fx/bc/mirror.history"
+  BATCH_PUSH_GAP=1 run
+  [[ $RC == 0 && $(omain) == "$ENV0" && $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[3]' &&
+     $(jq -c '.seqs' "$MOCK_SITE/mirror_requeued.log") == '[1]' ]] || fail "missing cadence: reports/rechecks blocked or new row landed"
+  echo "batch already-proved flow tests finished ($FAILS failures)"
+}
 compare_tests
 compare_flow_tests
 recheck_flow_tests
+batch_recheck_flow_tests
 if [[ ${1:-} == --offline ]]; then
   (( FAILS == 0 )) || exit 1
   echo 'offline accept_mirror tests passed'; exit 0

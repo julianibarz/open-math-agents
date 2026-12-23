@@ -65,8 +65,8 @@
 # OMA_ACCEPT_CREDIT off: HTTP 409 accept_credit_off; also taken: 403/423 with such an error, and any 404) stop the run at
 # once, nothing pushed; checked again right before every push.
 # Mirror lag: accepted_at (the row's acceptedAt) -> on main, logged per report (min, median, max) and sent with it.
-# Already-proved hits are never landed. This main lacks an accepted-row requeue action; such hits
-# are recorded in mirror.already-proved.jsonl and fail visibly (exit 5), pending a site-side contract.
+# Already-proved hits are never landed: mirror_requeue returns their exact acceptance to the queue.
+# Intra-batch losers stay pending until a subsequent exact-parent check sees the winner on main.
 # Exit: 0 done (or off, or nothing pending, or stopped by the kill switch); 1 an error (or no pinned keys); 3 stopped by
 # a switch on main (publisher lanes on or unreadable, land audit stop); 5 a queue report failed or is unsupported
 # (the cursor resets to 0 for retry; already-proved hits remain unlanded).
@@ -255,8 +255,14 @@ merger_group() {
     .[0] // empty | "\(.sha) \(.time)"' "$BC/mirror.history/$1.json"
 }
 merger_history_ok() {
-  # Side branches can crowd out the first parent; then no merger found is inconclusive.
-  jq -e '.complete or (.commits | length) == 100' "$HISTORY_FILE" >/dev/null ||
+  local my_y my_o my_sl my_idle my_d my_f
+  merger_params || return 0
+  yield_capped && return 0
+  # This is cadence evidence only. A cached partial walk ages out even when main
+  # stays still; it is NEVER evidence that a lost push is absent (recover_pushed).
+  [[ -f $HISTORY_FILE ]] || return 1
+  jq -e --argjson cutoff "$(( $(date +%s) - my_idle ))" \
+    '.complete or (.commits[-1].time <= $cutoff)' "$HISTORY_FILE" >/dev/null ||
     [[ -n $(merger_group "$LIVE") ]]
 }
 # A lost push is recovered only on the first-parent chain, with this mirror's
@@ -408,7 +414,6 @@ round_rows() {
   # each row against its receipt, from the bytes served (one jq for every row's fields, \x1f between them and a last
   # field END: an empty or missing field never shifts the others; the bytes, row by row)
   local skipped=0 why j row cf="$BC/mirror.content" b s r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsenv rsha rblob racc rpre rend
-  declare -A BYPATH=()
   jq -r 'def s: if . == null then "" else tostring end;
     # lib/acceptshadow.ts normPrereqs / PRE_RE (only statement/reduction inputs).
     def prereqs:
@@ -458,10 +463,6 @@ round_rows() {
     [[ $renv =~ ^[0-9a-f]{40}$ ]] || why+="no snapshot_commit / env_commit of 40 hex in the receipt (nor the row's envCommit); "
     if [[ -z $why ]] && ! sig_ok "$(jq -c '.receipt' <<< "$row")"; then why+="signature not verified under a pinned key; "; fi
     if [[ -n $why ]]; then log "receipt $rseq ($rpath): MISMATCH, never mirrored, left pending: ${why%; }"; skipped=$(( skipped + 1 )); continue; fi
-    if [[ -n ${BYPATH[$rpath]:-} ]]; then
-      j=${BYPATH[$rpath]}
-      if [[ ${BLOB[$j]} != "$b" ]]; then log "receipt $rseq ($rpath): another pending receipt (${SEQ[$j]}) of this path has other bytes: left pending"; skipped=$(( skipped + 1 )); continue; fi
-    else BYPATH[$rpath]=${#SEQ[@]}; fi
     SEQ+=("$rseq"); PATHS+=("$rpath"); BLOB+=("$b"); SHA+=("$s"); ENV+=("$renv"); SENV+=("$rsenv"); PREREQS+=("$rpre"); ACC+=("$racc"); ACCEPTANCE+=("$(jq -c '.acceptance // null' <<< "$row")")
   done 3< "$BC/mirror.fields" 4< "$BC/mirror.rows"
   rm -f "$cf"
@@ -503,6 +504,7 @@ plan_on_live() {
   while IFS=$'\t' read -r p b; do [[ -n $p ]] && MB[$p]=$b; done <<< "$onmain"
   basis_on_live || { rm -f "$idx"; return 1; }
   recheck_on_live || { rm -f "$idx"; return 1; }
+  (( ! KILL_STOP )) || { C=""; rm -f "$idx"; return 0; }
   declare -A HD=(); for i in "${HELD[@]}"; do HD[$i]=1; done
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
     [[ -z ${HD[$i]:-} ]] || continue
@@ -548,7 +550,7 @@ report_already_proved() {  # index, reason, optional retry of saved evidence
 # Same lint/length rules as the checker, staged from the exact commit-tree parent.
 # Already-present identical bytes are recovered via the existing mirrored path.
 recheck_on_live() {
-  local i reason rc=0
+  local i reason winner rc=0
   local -A held=()
   local -a candidates=()
   for i in "${HELD[@]}"; do held[$i]=1; done
@@ -557,12 +559,15 @@ recheck_on_live() {
     candidates+=("$i")
   done
   (( ${#candidates[@]} )) || return 0
-  for i in "${candidates[@]}"; do printf '%s\t%s\t%s\n' "$i" "${PATHS[$i]}" "${BLOB[$i]}"; done |
-    jq -Rn '[inputs | split("\t") | {index: (.[0] | tonumber), path: .[1], blob: .[2]}]' > "$BC/mirror.recheck-input.json" || return 1
+  for i in "${candidates[@]}"; do printf '%s\t%s\t%s\t%s\n' "$i" "${PATHS[$i]}" "${BLOB[$i]}" "${SEQ[$i]}"; done |
+    jq -Rn '[inputs | split("\t") | {index: (.[0] | tonumber), path: .[1], blob: .[2], seq: (.[3] | tonumber)}]' > "$BC/mirror.recheck-input.json" || return 1
   timeout -k 5 180 python3 -I "$ROOT/tools/landing_recheck.py" "$WS" "$LIVE" "$BC/mirror.recheck-input.json" \
     > "$BC/mirror.recheck.json" 2> "$BC/mirror.recheck.err" || rc=$?
   if (( rc )) || ! jq -es --slurpfile input "$BC/mirror.recheck-input.json" '
       length == 1 and (.[0] | type == "array" and (map(.index) == ($input[0] | map(.index))) and
+      all(.[]; has("held_by") and (.held_by == null or
+        (.held_by as $winner | .reason == null and .index != $winner and
+          any($input[0][]; .index == $winner)))) and
       all(.[]; .reason == null or (.reason | type == "string" and startswith("already_proved:") and
         length <= 240 and (test("[\u0000-\u001f\u007f]") | not))))' "$BC/mirror.recheck.json" >/dev/null; then
     HELD+=("${candidates[@]}")
@@ -570,6 +575,10 @@ recheck_on_live() {
     log "already-proved recheck unavailable on ${LIVE:0:12}: left pending"
     return 0
   fi
+  while IFS=$'\t' read -r i winner; do
+    HELD+=("$i"); basis_hold "$i"
+    log "receipt ${SEQ[$i]} (${PATHS[$i]}): batch already-proved conflict with receipt ${SEQ[$winner]} (${PATHS[$winner]}): left pending until a later exact-parent recheck"
+  done < <(jq -r '.[] | select(.held_by != null) | [.index, .held_by] | @tsv' "$BC/mirror.recheck.json")
   while IFS=$'\t' read -r i reason; do
     HELD+=("$i")
     skip_note "${SEQ[$i]}" "${BLOB[$i]}" "$reason"
@@ -586,7 +595,7 @@ declare -F catalogue_files > /dev/null || catalogue_files() {
   [[ -n $id ]] || return 1
   printf 'content/proposals/%s.json\ncontent/physics/problems/%s.json\n' "$id" "$id"
 }
-BASIS_RULES=(tools/lint.py tools/landing_recheck.py tools/prooflen.py data/twins.json data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz
+BASIS_RULES=(tools/lint.py tools/prooflen.py data/twins.json data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz
   data/placeholders.json tools/check.sh tools/oma_guard.lean tools/oma_audit.lean tools/oma_stage.lean
   tools/step-disproofs-enabled tools/proof_checkout.py)
 # Recovery never interprets absence/non-ancestry as a definitive negative. Only an ancestral watched tree diff
@@ -630,7 +639,7 @@ compare_rate_limit() {  # HTTP status, curl headers; shared by all GitHub API re
   local until
   until=$(python3 -I - "$2" "$(date +%s)" <<'PYRATE'
 import email.utils, math, pathlib, sys
-now = int(sys.argv[2]); times = []
+now = int(sys.argv[2]); times = []; reset = None; exhausted = False
 for line in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines():
     key, sep, value = line.partition(":")
     if not sep: continue
@@ -638,8 +647,10 @@ for line in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines():
         if key.lower() == "retry-after":
             value = value.strip()
             times.append(now + int(value) if value.isdecimal() else math.ceil(email.utils.parsedate_to_datetime(value).timestamp()))
-        elif key.lower() == "x-ratelimit-reset": times.append(int(value.strip()))
+        elif key.lower() == "x-ratelimit-reset": reset = int(value.strip())
+        elif key.lower() == "x-ratelimit-remaining": exhausted = value.strip() == "0"
     except (ValueError, TypeError, OverflowError): pass
+if exhausted and reset is not None: times.append(reset)
 print(max([now + 1, *times]) if times else now + 60)
 PYRATE
   ) || until=$(( $(date +%s) + 60 ))
@@ -666,8 +677,7 @@ basis_advance() {  # Transfer proven ancestry only; watched-tree checks still ru
       done
     fi
   fi
-  mkdir -p "$COMPARE_DIR" && printf '%s\n' "$LIVE" > "$COMPARE_DIR/live.tmp" &&
-    mv -f "$COMPARE_DIR/live.tmp" "$COMPARE_DIR/live"
+  return 0
 }
 basis_clear_failure() {
   [[ -n ${BASIS_FAILED[$1]:-} ]] || return 0
@@ -787,7 +797,7 @@ basis_compare() {  # $1 BASE=env, HEAD=LIVE; only a validated ahead/identical pr
     BASIS_COMPARE_LEFT=$((BASIS_COMPARE_LEFT - spent)); (( BASIS_COMPARE_LEFT >= 0 )) || BASIS_COMPARE_LEFT=0
     # Full-cap failures lower priority on later LIVEs/passes, never retry eligibility.
     # Budget skips and attempts shortened by budget/deadline cannot demote an env.
-    if [[ $result != proven && -z ${COMPARE_FAILED[$e]:-} ]] && (( BASIS_CAP >= 30 )); then
+    if [[ $result != proven && $result != rate_limited && -z ${COMPARE_FAILED[$e]:-} ]] && (( BASIS_CAP >= 30 )); then
       printf '%s\n' "$e" >> "$BC/mirror.compare-failed" || return 2
       COMPARE_FAILED[$e]=1
     fi
@@ -862,6 +872,14 @@ basis_on_live() {
     basis_compare "$e" || :
     BASIS_CHECK[$e:$LIVE]=2; BASIS_REASON[$e]=compare_$BASIS_COMPARE_RESULT
   done <<< "$order"
+  # Keep the previous transitive anchor until this page proves at least one env
+  # against LIVE (a budget/rate-limit hold or a disjoint cursor page proves none).
+  for e in "${!OLDEST[@]}"; do
+    compare_proven "$e" "$LIVE" || continue
+    printf '%s\n' "$LIVE" > "$COMPARE_DIR/live.tmp" &&
+      mv -f "$COMPARE_DIR/live.tmp" "$COMPARE_DIR/live" || return 1
+    break
+  done
   while read -r tier at e; do
     [[ -n $e ]] || continue
     key=$e:$LIVE
@@ -1092,7 +1110,7 @@ mirror() {
         PUSHED=""   # positively absent: preserve the bounded push retry
       else
         log "lost push history or blobs unconfirmed on ${LIVE:0:12}: left pending"
-        DEFERRED=1; return 0
+        MORE=0; DEFERRED=1; return 0
       fi
     fi
     # the switches on main as just fetched, before the plan, the conflicts' lookups and the reports (a lost push of
@@ -1103,11 +1121,9 @@ mirror() {
     # reported or noted, so C and ADD still hold for LIVE)
     if [[ $planned != "$LIVE" ]]; then
       # Obtain cadence evidence before failed envs consume the remaining API budget.
-      if ! mirror_history || ! merger_history_ok; then
-        log "bounded first-parent history unavailable on ${LIVE:0:12}: left pending"
-        DEFERRED=1; return 0
-      fi
+      mirror_history || :
       plan_on_live || die "cannot build the mirror commit"; planned=$LIVE
+      (( ! KILL_STOP )) || return 4
     fi
     # (a mirror_conflict: the site credited an accept for a path main has with other bytes. Left pending, the others
     # go on: one conflict never stops the fast path; not looked at again in this job (mirror.skip). Loud: a warning
@@ -1134,6 +1150,10 @@ mirror() {
     (( ! KILL_STOP )) || return 4
     (( ! REPORT_FAILED )) || { log "a report failed: nothing more pushed in this call"; return 0; }
     [[ -n $C ]] || { log "nothing to commit"; return 0; }
+    if ! merger_history_ok; then
+      log "bounded first-parent cadence history unavailable on ${LIVE:0:12}: left pending"
+      MORE=0; DEFERRED=1; return 0
+    fi
     # The merger's turn, then the push gap, as a [site] landing.
     if ! yield_capped; then
       w=$(GIT_NO_LAZY_FETCH=1 merger_yield_for "$LIVE")

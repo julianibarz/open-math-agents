@@ -51,8 +51,12 @@ class LandingRecheck(unittest.TestCase):
         return self.git("commit-tree", write(tree), *(["-p", parent] if parent else []), data=b"fixture\n")
 
     def check(self, main, path, source=b"candidate"):
+        return self.check_rows(main, [(1, path, source)])
+
+    def check_rows(self, main, candidates):
         rows = Path(self.tmp.name, "rows.json")
-        rows.write_text(json.dumps([{"index": 0, "path": path, "blob": self.blob(source)}]))
+        rows.write_text(json.dumps([{"index": i, "seq": seq, "path": path, "blob": self.blob(source)}
+                                    for i, (seq, path, source) in enumerate(candidates)]))
         return subprocess.run([sys.executable, "-I", str(ROOT / "tools/landing_recheck.py"),
                                str(self.repo), main, str(rows)], capture_output=True, text=True)
 
@@ -116,6 +120,49 @@ class LandingRecheck(unittest.TestCase):
         self.files["proofs/alpha.lean"] = b"theorem OMA.solution : True := by " + b"exact " * 20 + b"True.intro"
         live = self.commit(self.base)
         self.assertIsNone(self.reason(live, "proofs/alpha.lean", b"theorem OMA.solution : True := by trivial"))
+
+    def test_batch_winner_then_exact_parent_rejects_loser(self):
+        cases = [
+            ("proofs/alpha.lean", "proofs/beta.lean", 0),
+            ("reductions/demo.R1.lean", "proofs/demo.lean", 1),
+            ("proofs/demo.lean", "reductions/demo.R1.lean", 0),
+            ("proofs/demo.lean", "proofs/demo.lean", 0),
+            ("proofs/alpha.R1.H1.R2.H2.lean", "proofs/beta.lean", 1),
+            ("reductions/alpha.R1.H1.R2.lean", "proofs/beta.lean", 1),
+        ]
+        for first, second, winner in cases:
+            with self.subTest(first=first, second=second):
+                candidates = [(1, first, b"first candidate"), (2, second, b"second candidate")]
+                result = self.check_rows(self.base, candidates)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                checked = json.loads(result.stdout)
+                self.assertEqual([r["reason"] for r in checked], [None, None])
+                self.assertIsNone(checked[winner]["held_by"])
+                self.assertEqual(checked[1-winner]["held_by"], winner)
+                # No landed winner means no rejection, even on another check.
+                self.assertEqual(json.loads(self.check_rows(self.base, candidates).stdout), checked)
+                _, path, source = candidates[winner]
+                self.files[path] = source
+                live = self.commit(self.base)
+                self.assertTrue(self.reason(live, candidates[1-winner][1], candidates[1-winner][2])
+                                .startswith("already_proved:"))
+                del self.files[path]
+
+    def test_batch_order_is_seq_not_input_order_and_targets_precede_twin_steps(self):
+        # Even an earlier step must wait for the target; a twin tie uses seq.
+        candidates = [(1, "proofs/alpha.R1.H1.lean", b"step"),
+                      (3, "proofs/alpha.lean", b"alpha"),
+                      (2, "proofs/beta.lean", b"beta"),
+                      (4, "proofs/unrelated.lean", b"other")]
+        result = self.check_rows(self.base, candidates)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["held_by"] for r in json.loads(result.stdout)], [2, 2, None, None])
+
+    def test_identical_incoming_paths_are_held_even_with_identical_bytes(self):
+        result = self.check_rows(self.base, [(2, "proofs/demo.lean", b"same"),
+                                             (1, "proofs/demo.lean", b"same")])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["held_by"] for r in json.loads(result.stdout)], [1, None])
 
     def test_statements_and_unproved_files_are_eligible(self):
         for path in ("statements/demo.lean", "proofs/demo.lean", "reductions/demo.R1.lean"):

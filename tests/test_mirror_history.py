@@ -50,6 +50,48 @@ class MirrorHistory(unittest.TestCase):
         self.assertFalse(result["complete"])
         self.assertEqual([c["sha"] for c in result["commits"]], [LIVE])
 
+    def cadence(self, parsed, *, now=1797984000, yielding=600, waits=0):
+        history = Path(self.tmp.name, "mirror.history", LIVE + ".json")
+        history.parent.mkdir(exist_ok=True)
+        history.write_text(json.dumps(parsed))
+        script = (ROOT / "tools/accept_mirror.sh").read_text()
+        functions = script[script.index("merger_group() {"):script.index("# A lost push")]
+        cap = next(line for line in script.splitlines() if line.startswith("yield_capped()"))
+        return subprocess.run(["bash", "-c", '''
+source "$1/tools/batch_lib.sh"
+BC=$2; LIVE=$3; HISTORY_FILE=$BC/mirror.history/$LIVE.json
+BATCH_PUSH_GAP=10; BATCH_MERGER_YIELD=$5; BATCH_MERGER_IDLE=1800
+waits=$6; yield_t0=0; YCAP=600; now=$4
+date() { echo "$now"; }
+''' + cap + "\n" + functions + "\nmerger_history_ok", "cadence", str(ROOT),
+                               self.tmp.name, LIVE, str(now), str(yielding), str(waits)],
+                              capture_output=True, text=True)
+
+    def test_branch_crowded_full_page_ages_out_for_cadence_only(self):
+        # Ninety-eight side-branch commits displace main's older first parents.
+        branches = [f"{i:040x}" for i in range(1, 99)]
+        page = [commit(LIVE, [PARENT, branches[0]], "[batch] 98 files"),
+                commit(PARENT, [ROOT_SHA])]
+        page += [commit(key) for key in branches]
+        parsed = self.parsed(page)
+        self.assertEqual(len(parsed["commits"]), 2)
+        self.assertFalse(parsed["complete"])
+        self.assertEqual(self.cadence(parsed).returncode, 1)
+        self.assertEqual(self.cadence(parsed, now=1797985799).returncode, 1)
+        self.assertEqual(self.cadence(parsed, now=1797985800).returncode, 0)
+        # Cadence expiry never turns the partial walk into recovery/absence evidence.
+        self.assertFalse(parsed["complete"])
+        self.assertNotIn(ROOT_SHA, [c["sha"] for c in parsed["commits"]])
+        self.assertEqual(self.cadence(parsed, yielding=0).returncode, 0)
+        self.assertEqual(self.cadence(parsed, waits=90).returncode, 0)
+
+    def test_cadence_accepts_complete_walk_or_found_merger(self):
+        complete = self.parsed([commit(LIVE)])
+        self.assertEqual(self.cadence(complete).returncode, 0)
+        partial = self.parsed([commit(LIVE, [PARENT, BRANCH], "Prove something (#91)")])
+        self.assertFalse(partial["complete"])
+        self.assertEqual(self.cadence(partial).returncode, 0)
+
     def test_maximum_page_can_end_at_a_boundary(self):
         keys = [f"{i:040x}" for i in range(1, 102)]
         page = [commit(keys[i], [keys[i + 1]]) for i in range(100)]

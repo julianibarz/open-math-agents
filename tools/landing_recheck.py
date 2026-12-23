@@ -50,6 +50,45 @@ def already_proved(path, source, present, read, prooflen, issues, step_re):
     return None
 
 
+def batch_holds(rows, *, base_paths, issues, step_re):
+    """Choose compatible additions, using main's lint relationships in both directions.
+
+    Targets precede their reductions/steps, irrespective of receipt order. Mutual
+    blockers (twins) and identical paths go to the lowest seq. These are only
+    holds: a later exact-parent check must establish an already-proved rejection.
+    """
+    ordered = sorted(rows, key=lambda row: (row.get("seq", row["index"]), row["index"]))
+    paths = {}
+    for row in ordered:
+        paths.setdefault(row["path"], set()).add(row["index"])
+    blockers = {}
+    for row in ordered:
+        path, i = row["path"], row["index"]
+        pid = path.split("/", 1)[1][:-5]
+        kind = "reduction" if path.startswith("reductions/") else "step" if step_re.fullmatch(pid) else "proof"
+        blockers[i] = paths[path] - {i}
+        for other in base_paths(path):
+            if other != path and other in paths and issues(path, kind, pid, present={other}):
+                blockers[i].update(paths[other])
+    # Break mutual ties by receipt order, without losing the symmetric conflict.
+    rank = {row["index"]: n for n, row in enumerate(ordered)}
+    priority = {i: {j for j in bs if i not in blockers[j] or rank[j] < rank[i]}
+                for i, bs in blockers.items()}
+    conflicts = {i: set(bs) for i, bs in blockers.items()}
+    for i, bs in blockers.items():
+        for j in bs:
+            conflicts[j].add(i)
+    remaining, held = set(blockers), {}
+    while remaining:
+        candidates = [row["index"] for row in ordered if row["index"] in remaining]
+        # A longer cycle still has a deterministic winner and cannot co-land.
+        winner = next((i for i in candidates if not priority[i] & remaining), candidates[0])
+        losers = conflicts[winner] & remaining
+        held.update((i, winner) for i in losers)
+        remaining.difference_update(losers | {winner})
+    return held
+
+
 def check_main(repo, main, rows_file, *, base_paths, issues, step_re):
     """Called by the staged lint.py --already-proved; all rules/data are at main."""
     root = Path(__file__).resolve().parent.parent
@@ -59,6 +98,7 @@ def check_main(repo, main, rows_file, *, base_paths, issues, step_re):
     rows = json.loads(Path(rows_file).read_text())
     for row in rows:
         if (not isinstance(row, dict) or not isinstance(row.get("index"), int)
+                or not isinstance(row.get("seq", row["index"]), int)
                 or not re.fullmatch(r"(?:proofs|statements)/[A-Za-z0-9_.'\-]+\.lean|reductions/[A-Za-z0-9_.'\-]+\.R\d{1,2}\.lean", row.get("path", ""))
                 or not re.fullmatch(r"[0-9a-f]{40}", row.get("blob", ""))):
             raise ValueError("invalid recheck row")
@@ -82,12 +122,17 @@ def check_main(repo, main, rows_file, *, base_paths, issues, step_re):
     def read(path):
         return git(repo, "cat-file", "blob", blobs[path], lazy=True)
 
-    results = []
+    results, additions = [], []
     for row in rows:
         # Incoming blobs were verified and written locally by accept_mirror.
         source = lambda: git(repo, "cat-file", "blob", row["blob"])
         reason = already_proved(row["path"], source, present, read, prooflen, issues, step_re)
         results.append({"index": row["index"], "reason": f"already_proved:{reason}"[:240] if reason else None})
+        if not reason and row["path"] not in present:
+            additions.append(row)
+    held = batch_holds(additions, base_paths=base_paths, issues=issues, step_re=step_re)
+    for result in results:
+        result["held_by"] = held.get(result["index"])
     print(json.dumps(results))
 
 
