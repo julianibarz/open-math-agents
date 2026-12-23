@@ -681,7 +681,7 @@ class Producer:
             return None
         try:
             updated = timestamp(raw['updated_at'])
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, OverflowError):
             rows.pop(n, None)
             raise Gap('pulls page has no update boundary') from None
         previous = observations.get(n, float('-inf'))
@@ -703,38 +703,75 @@ class Producer:
             raise Gap('unknown pull request state')
         return updated
 
-    def read_page(self, rows, observations, number):
-        raw_rows, next_page = self.api.pulls(number)
-        updates = [self.apply_rest(rows, observations, raw) for raw in raw_rows]
-        if (any(value is None for value in updates)
-                or updates != sorted(updates, reverse=True)
-                or len({raw['number'] for raw in raw_rows}) != len(raw_rows)):
-            raise Gap('pulls page has no ordered update boundary')
-        return raw_rows, updates, next_page
+    def read_page(self, rows, observations, number, pass_boundary, ceiling=None):
+        # pass_boundary is the fixed start of THIS pass, already reduced by
+        # the anchor's RTT/granularity margin, not its older coverage cutoff.
+        # ceiling carries the preceding page's last in-order timestamp.
+        raw_rows = None
+        try:
+            raw_rows, next_page = self.api.pulls(number)
+            updates = [self.apply_rest(rows, observations, raw) for raw in raw_rows]
+            if (any(value is None for value in updates)
+                    or len({raw['number'] for raw in raw_rows}) != len(raw_rows)):
+                raise Gap('pulls page has no ordered update boundary')
+            ordered = []
+            for updated in updates:
+                if ceiling is None or updated <= ceiling:
+                    ordered.append(updated)
+                    ceiling = updated
+                elif updated < pass_boundary:
+                    raise Gap('pulls page has no ordered update boundary')
+                # A recent update can lag in GitHub's sort index. Apply it
+                # normally, but do not let it reset the descending boundary.
+                # Compare subsequent rows with the last IN-ORDER row as well.
+            if raw_rows and not ordered:
+                raise Gap('pulls page has no ordered update boundary')
+            return raw_rows, updates, next_page, ordered
+        except Gap:
+            # Only identifiers and timestamp-shaped scalars may reach stderr.
+            # No API bodies, URLs, credentials, or arbitrary malformed fields.
+            diagnostic = None
+            if raw_rows is not None:
+                diagnostic = []
+                for raw in raw_rows:
+                    updated = raw.get('updated_at') if isinstance(raw, dict) else None
+                    if updated is not None and (not isinstance(updated, str)
+                            or not re.fullmatch(r'[0-9TtZz:+. -]{1,64}', updated)):
+                        updated = '<invalid>'
+                    diagnostic.append((number_of(raw), updated))
+            print('pulls page diagnostic: ' + json.dumps(
+                {'page': number, 'rows': diagnostic}), file=sys.stderr)
+            raise
 
     @staticmethod
     def membership(raw_rows):
         return {(raw['number'], raw['updated_at']) for raw in raw_rows}
 
-    def scan_pass(self, rows, observations, cutoff):
+    def scan_pass(self, rows, observations, cutoff, pass_boundary):
         page, previous = 1, None
 
-        def read_page(number):
-            return self.read_page(rows, observations, number)
+        def read_page(number, ceiling):
+            return self.read_page(rows, observations, number, pass_boundary, ceiling)
 
         # An overlapping singleton can be caused by a row jumping ahead of the
         # cursor. Repeated members in a larger tie group cannot prove coverage.
-        members, repeated = {}, set()
+        members, tie_members, repeated = {}, {}, set()
         while page is not None:
-            raw_rows, updates, next_page = read_page(page)
+            ceiling = previous[4][-1] if previous is not None else None
+            raw_rows, updates, next_page, ordered = read_page(page, ceiling)
             for raw, updated in zip(raw_rows, updates):
-                group = members.setdefault(updated, set())
-                if raw['number'] in group:
-                    repeated.add(updated)
-                group.add(raw['number'])
-            if previous is not None and updates and previous[2][-1] == updates[0]:
-                prior_page, prior_rows, prior_updates, prior_next = previous
-                tied_at = updates[0]
+                n = raw['number']
+                if n in members:
+                    # A timestamp change must not disguise a repeated PR as
+                    # a new member while another row slips behind the cursor.
+                    if members[n] != updated:
+                        raise Gap('repeated pull request moved across pages')
+                    repeated.add(n)
+                members[n] = updated
+                tie_members.setdefault(updated, set()).add(n)
+            if previous is not None and ordered and previous[4][-1] == ordered[0]:
+                prior_page, prior_rows, prior_updates, prior_next, _, prior_ceiling = previous
+                tied_at = ordered[0]
 
                 def tie_ids(raw, times):
                     return {r['number'] for r, t in zip(raw, times) if t == tied_at}
@@ -742,8 +779,10 @@ class Producer:
                 before = (tie_ids(prior_rows, prior_updates), tie_ids(raw_rows, updates))
                 # Offset pagination has no number tiebreaker. Re-read BOTH
                 # sides of a split tie before certifying its membership.
-                left, left_updates, left_next = read_page(prior_page)
-                right, right_updates, right_next = read_page(page)
+                left, left_updates, left_next, left_ordered = read_page(prior_page, prior_ceiling)
+                if not left_ordered:
+                    raise Gap('unstable timestamp tie membership')
+                right, right_updates, right_next, _ = read_page(page, left_ordered[-1])
                 after = (tie_ids(left, left_updates), tie_ids(right, right_updates))
                 union = before[0] | before[1]
                 if (left_next != prior_next or right_next != next_page
@@ -751,32 +790,36 @@ class Producer:
                         or after[0] & after[1]
                         or (len(union) > 1 and before != after)):
                     raise Gap('unstable timestamp tie membership')
-            if any(len(members[t]) > 1 for t in repeated):
+            if any(len(tie_members[members[n]]) > 1 for n in repeated):
                 raise Gap('unstable timestamp tie membership')
-            if next_page is None or (updates and min(updates) < cutoff):
-                return page, raw_rows, min(updates, default=float('-inf')), next_page
-            previous = (page, raw_rows, updates, next_page)
+            oldest = ordered[-1] if ordered else float('-inf')
+            if next_page is None or oldest < cutoff:
+                return page, raw_rows, oldest, next_page
+            previous = (page, raw_rows, updates, next_page, ordered, ceiling)
             page = next_page
 
     def incremental(self, rows, cutoff, first_boundary):
         observations = {}
         if cutoff > first_boundary:
             raise Gap('pulls cutoff is in the future')
-        self.scan_pass(rows, observations, cutoff)
+        self.scan_pass(rows, observations, cutoff, first_boundary)
         # A row updated during the descending pass may move ahead of its
         # cursor, hiding even a pre-cutoff change to a cached head. Sweep from
         # the top back to the PREVIOUS pass's start, retaining current values
         # even when their updated_at is newer than the first list_started_at.
         boundary = first_boundary
         for _ in range(MAX_TAIL_PASSES):
-            tail_boundary = self.api.cutoff()
-            page, raw_rows, oldest, next_page = self.scan_pass(rows, observations, boundary)
+            # A growing RTT margin may move cutoff backwards. It must never
+            # reclassify an inversion older than an earlier pass as live.
+            tail_boundary = max(boundary, self.api.cutoff())
+            page, raw_rows, oldest, next_page = self.scan_pass(
+                rows, observations, boundary, tail_boundary)
             # Only a SINGLE page crossing the previous start (in GitHub time,
             # minus RTT/granularity margin) can cover all jumps. Immediately
             # reread that same page to verify its (number, updated_at) members.
             # Empty pages have an empty membership and a vacuous old boundary.
             if page == 1 and oldest < boundary:
-                check, _, check_next = self.read_page(rows, observations, 1)
+                check, _, check_next, _ = self.read_page(rows, observations, 1, tail_boundary)
                 if self.membership(raw_rows) == self.membership(check) and next_page == check_next:
                     return first_boundary - OVERLAP
             boundary = tail_boundary

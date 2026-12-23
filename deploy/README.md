@@ -78,6 +78,14 @@ Full-reconcile cutoffs persist in GitHub time, marked `server-monotonic`;
 older checkpoints restart safely. The monotonic anchor is never persisted:
 every process restart obtains a fresh response before taking new boundaries.
 
+A REST row newer than the last in-order row is still applied if its timestamp
+is at or after this pass's fixed, margin-adjusted start: GitHub's sort index
+can lag a live payload update. Such rows do not reset the descending page
+boundary, but remain in all membership and tie checks. Historical inversions,
+invalid timestamps, and duplicate PR numbers fail closed. A `read_page` gap
+logs only the page number and `(number, updated_at)` pairs to stderr, redacting
+malformed fields; `rows: null` means the API did not return a usable page.
+
 After the initial descending scan, at most three tail passes catch rows that
 moved ahead of the cursor. A tail certifies only if it reads **one page**, its
 oldest row is strictly older than the previous pass's GitHub-clock start minus

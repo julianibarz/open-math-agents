@@ -58,6 +58,13 @@ def pr(number, updated, **changes):
     return result
 
 
+def captured_pulls(name='page.json'):
+    rows = json.loads((ROOT / 'tests/fixtures/heads_index' / name).read_text())
+    # Captures retain only number/state/timestamps/head SHA; use synthetic
+    # normalization metadata instead of storing real user or repository data.
+    return [dict(row, base={'ref': 'main'}, user={'login': 'fixture'}) for row in rows]
+
+
 class MockGitHub:
     def __init__(self, clock):
         self.clock = clock
@@ -439,6 +446,25 @@ class ProducerTest(unittest.TestCase):
         with patch.object(self.producer, 'scan_pass', side_effect=scanning), \
                 patch.object(self.api.random, 'shuffle'):
             result = self.cycle()
+        if not result['complete']:
+            # Two jumps leave a historical overlap above the preceding
+            # page's ceiling. Failing before the tail is now required.
+            self.assertEqual(self.producer.last_error, 'pulls page has no ordered update boundary')
+            self.assertEqual(passes, [[1, 2]])
+            for field in ('watermark', 'heads_observed_at', 'prs'):
+                self.assertEqual(result[field], old[field])
+            self.assertFalse(self.loaded().usable(cached))
+            # Finish the queued change and verify recovery on stable pages.
+            self.api.after_page = None
+            self.api.rows[target].update(updated_at=github_iso(self.clock()),
+                head={'sha': 'c' * 40}, state='closed' if close else 'open')
+            self.assertTrue(self.cycle(240)['complete'], self.producer.last_error)
+            self.assertFalse(self.loaded().usable(cached))
+            if close:
+                self.assertNotIn(target, self.loaded().prs)
+            else:
+                self.assertEqual(self.loaded().prs[target]['head_sha'], 'c' * 40)
+            return
         self.assertTrue(result['complete'], self.producer.last_error)
         self.assertGreater(result['watermark'], old['watermark'])
         self.assertGreater(max(passes[1]), 1)  # First tail MUST NOT certify.
@@ -526,6 +552,24 @@ class ProducerTest(unittest.TestCase):
                 patch.object(self.producer, 'scan_pass', side_effect=scanning), \
                 patch.object(self.api.random, 'shuffle'):
             result = self.cycle()
+        if len(passes) == 1:
+            # The historical two-row overlap can fail closed before any tail.
+            self.assertFalse(result['complete'])
+            self.assertEqual(self.producer.last_error, 'pulls page has no ordered update boundary')
+            self.assertEqual(passes, [[1, 2]])
+            for field in ('watermark', 'heads_observed_at', 'prs'):
+                self.assertEqual(result[field], old[field])
+            self.assertFalse(self.loaded().usable(cached))
+            if step_at_tail:
+                # The failed pass has not reached the queued step/closure.
+                step()
+                self.api.rows[399].update(state='closed',
+                    updated_at=github_iso(self.api.server_time()))
+            self.assertEqual(self.api.rows[399]['state'], 'closed')
+            self.api.after_page = None
+            self.assertTrue(self.cycle(240)['complete'], self.producer.last_error)
+            self.assertNotIn(399, self.loaded().prs)
+            return
         self.assertEqual(self.api.rows[399]['state'], 'closed')
         # In the old implementation forward steps yielded [1,2,1,1] and
         # complete=true with the real consumer still authorizing cached A.
@@ -692,9 +736,16 @@ class ProducerTest(unittest.TestCase):
                 self.assertFalse(result['complete'])
                 self.assertEqual(result['watermark'], old['watermark'])
                 self.assertEqual(result['prs'], old['prs'])
+                self.assertFalse(self.loaded().usable(Mock(pr=399, head='%040x' % 399)))
+                if len(passes) == 1:
+                    self.assertEqual(passes, [[1, 2]])
+                    self.assertEqual(self.producer.last_error, 'pulls page has no ordered update boundary')
+                    self.api.after_page = None
+                    self.assertTrue(self.cycle(240)['complete'], self.producer.last_error)
+                    self.assertNotIn(399, self.loaded().prs)
+                    continue
                 self.assertIn(2, passes[1])  # First page is too recent to stop.
                 self.assertEqual(len(passes), 1 + heads.MAX_TAIL_PASSES)
-                self.assertFalse(self.loaded().usable(Mock(pr=399, head='%040x' % 399)))
                 self.assertEqual(self.producer.last_error, 'pulls tail did not settle')
 
     def test_single_page_membership_change_requires_another_tail(self):
@@ -1420,6 +1471,302 @@ class ProducerTest(unittest.TestCase):
         self.producer.apply_rest(rows, observations, fresh)
         self.assertNotIn(1, rows)
 
+    def test_captured_pages_preserve_payload_times_and_closed_members(self):
+        for name in ('page.json', 'p50.json', 'p1500.json'):
+            with self.subTest(capture=name):
+                raw = captured_pulls(name)
+                times = [heads.timestamp(r['updated_at']) for r in raw]
+                self.assertEqual(times, sorted(times, reverse=True))
+                rows = {r['number']: heads.normalized(pr(r['number'], times[-1] - 1))
+                        for r in raw}
+                observations = {}
+                with patch.object(self.producer.api, 'pulls', return_value=(raw, None)):
+                    page, updates, next_page, ordered = self.producer.read_page(
+                        rows, observations, 1, times[0] + 10)
+                self.assertEqual((page, updates, next_page, ordered), (raw, times, None, times))
+                self.assertEqual(observations, {r['number']: t for r, t in zip(raw, times)})
+                self.assertEqual(set(rows), {r['number'] for r in raw
+                                            if r['state'] == 'open' and r['merged_at'] is None})
+
+    def test_captured_live_inversions_apply_and_certify_single_page_tail(self):
+        self.clock.now = heads.timestamp('2026-12-23T10:11:47Z')
+        self.api.page_size = 100
+        for state in ('open', 'closed', 'merged'):
+            with self.subTest(state=state):
+                raw = captured_pulls()
+                # Payload updates at their old index positions, including the
+                # last row. The final spike must not become the oldest boundary.
+                moved = (raw[35], raw[-1])
+                for row in moved:
+                    row.update(state='closed' if state == 'closed' else 'open',
+                               updated_at=github_iso(self.clock()),
+                               merged_at=github_iso(self.clock()) if state == 'merged' else None,
+                               head={'sha': 'b' * 40})
+                self.api.rows = {r['number']: r for r in raw}
+                self.api.before = lambda req: (self.api.response(raw)
+                    if req['path'].endswith('/pulls') else None)
+                before = len(self.api.calls)
+                with patch.object(self.producer, 'scan_pass', wraps=self.producer.scan_pass) as scan:
+                    result = self.cycle()
+                self.assertTrue(result['complete'], self.producer.last_error)
+                self.assertEqual(scan.call_count, 2)
+                pulls = [c for c in self.api.calls[before:] if c['path'].endswith('/pulls')]
+                self.assertEqual([c['query']['page'] for c in pulls], [['1'], ['1'], ['1']])
+                index = self.loaded()
+                for row in moved:
+                    if state == 'open':
+                        self.assertEqual(index.prs[row['number']]['head_sha'], 'b' * 40)
+                    else:
+                        self.assertNotIn(row['number'], index.prs)
+
+    def test_recent_spikes_do_not_reset_ordered_boundary(self):
+        raw = captured_pulls()[:5]
+        boundary = heads.timestamp(raw[0]['updated_at']) + 10
+        offsets = (-20, 0, 1, -30, 2)
+        for row, offset in zip(raw, offsets):
+            row['updated_at'] = github_iso(boundary + offset)
+        rows, observations = {}, {}
+        with patch.object(self.producer.api, 'pulls', return_value=(raw, None)):
+            page, updates, _, ordered = self.producer.read_page(rows, observations, 1, boundary)
+        self.assertEqual(page, raw)
+        self.assertEqual(updates, [boundary + t for t in offsets])
+        self.assertEqual(ordered, [boundary - 20, boundary - 30])
+        self.assertEqual(set(observations), {r['number'] for r in raw})
+
+    def test_historical_inversion_behind_recent_spike_is_still_a_gap(self):
+        raw = captured_pulls()[:4]
+        boundary = heads.timestamp(raw[0]['updated_at']) + 10
+        for row, offset in zip(raw, (-20, -120, 0, -60)):
+            row['updated_at'] = github_iso(boundary + offset)
+        with patch.object(self.producer.api, 'pulls', return_value=(raw, None)), \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            with self.assertRaisesRegex(heads.Gap, 'no ordered update boundary'):
+                self.producer.read_page({}, {}, 50, boundary)
+        diagnostic = json.loads(stderr.getvalue().split(': ', 1)[1])
+        self.assertEqual(diagnostic, {'page': 50, 'rows': [[r['number'], r['updated_at']] for r in raw]})
+
+    def test_inversion_uses_current_pass_start_not_older_coverage_cutoff(self):
+        for tail in (False, True):
+            with self.subTest(tail=tail):
+                raw = captured_pulls()[:3]
+                boundary = heads.timestamp(raw[0]['updated_at']) + 10
+                for row, offset in zip(raw, (-60, -120, -30)):
+                    row['updated_at'] = github_iso(boundary + offset)
+                pages = [(raw, None)]
+                if tail:
+                    pages.insert(0, (sorted(raw, key=lambda r: r['updated_at'], reverse=True), None))
+                # The spike is newer than the coverage cutoff but older than
+                # this pass's start. Neither the initial nor tail pass accepts it.
+                first_boundary = boundary - 50 if tail else boundary
+                with patch.object(self.producer.api, 'pulls', side_effect=pages), \
+                        patch.object(self.producer.api, 'cutoff', return_value=boundary), \
+                        patch('sys.stderr', new_callable=io.StringIO):
+                    with self.assertRaisesRegex(heads.Gap, 'no ordered update boundary'):
+                        self.producer.incremental({}, boundary - 200, first_boundary)
+
+    def test_recent_last_row_does_not_hide_split_tie_rereads(self):
+        for stable in (False, True):
+            with self.subTest(stable=stable):
+                raw = captured_pulls()[:6]
+                boundary = heads.timestamp(raw[0]['updated_at']) + 10
+                for row, offset in zip(raw, (-10, -20, 0, -20, -30, -20)):
+                    row['updated_at'] = github_iso(boundary + offset)
+                left, right = raw[:3], raw[3:5]
+                reread = right if stable else [raw[5], raw[4]]
+                pages = [(left, 2), (right, None), (left, 2), (reread, None)]
+                with patch.object(self.producer.api, 'pulls', side_effect=pages) as pulls:
+                    if stable:
+                        page, _, oldest, _ = self.producer.scan_pass({}, {}, boundary - 100, boundary)
+                        self.assertEqual((page, oldest), (2, boundary - 30))
+                    else:
+                        with self.assertRaisesRegex(heads.Gap, 'unstable timestamp tie membership'):
+                            self.producer.scan_pass({}, {}, boundary - 100, boundary)
+                self.assertEqual([c.args[0] for c in pulls.call_args_list], [1, 2, 1, 2])
+
+    def leading_spike_closure_race(self, page_size, trailing_spike):
+        # Codex: boundary 100, 98 rows at 90, A at 80, R at 100.
+        # Neon: boundary 1000, page ending at 950, next begins [1005, 950].
+        self.api.page_size = page_size
+        filler_count = page_size - (2 if trailing_spike else 1)
+        a, r, d, c, older = 1001, 1002, 1003, 1004, 1005
+        numbers = list(range(1, filler_count + 1)) + [a, d, c, older]
+        if trailing_spike:
+            numbers.append(r)
+        self.api.rows = {n: pr(n, self.clock() - 1000 - n) for n in numbers}
+        before = self.cycle()
+        self.assertTrue(before['complete'], self.producer.last_error)
+        self.clock.advance(240)
+        boundary = self.clock() - heads.TIMESTAMP_MARGIN
+        tied = boundary - (20 if trailing_spike else 50)
+        fillers = [pr(n, boundary - 10) for n in range(1, filler_count + 1)]
+        first = fillers + [pr(a, tied)]
+        moved = pr(a, boundary + (1 if trailing_spike else 5))
+        tail = [moved] + fillers
+        if trailing_spike:
+            first.append(pr(r, boundary))
+            tail.insert(1, pr(r, boundary))
+        second = [moved, pr(c, tied), pr(older, tied - 10)]
+        closed = pr(d, tied, state='closed')
+        self.assertEqual(len(first), page_size)
+        self.assertEqual(len(tail), page_size)
+        calls = []
+
+        def pulls(page):
+            calls.append(page)
+            if len(calls) == 1:
+                self.assertEqual(page, 1)
+                return deepcopy(first), 2
+            if len(calls) == 2:
+                self.assertEqual(page, 2)
+                # The historical order A,[R,]D,C becomes D,[R,]A,C.
+                # D closes in the skipped offset while A's payload spikes.
+                return deepcopy(second), None
+            if page == 1:
+                # A stable one-page tail crosses the boundary above D.
+                return deepcopy(tail), 2
+            return [closed, pr(c, tied), pr(older, tied - 10)], None
+
+        with patch.object(self.producer.api, 'pulls', side_effect=pulls):
+            result = self.cycle()
+        if result['complete']:
+            self.assertNotIn(d, self.loaded().prs, 'certified a skipped historical closure')
+        else:
+            self.assertIsNotNone(self.producer.last_error)
+            self.assertEqual(result['watermark'], before['watermark'])
+            self.assertFalse(self.loaded().usable(Mock(pr=d, head='%040x' % d)))
+
+    def test_codex_100_row_leading_spike_cannot_hide_split_tie_closure(self):
+        self.leading_spike_closure_race(100, trailing_spike=True)
+
+    def test_neon_cross_page_leading_spike_cannot_hide_closure(self):
+        self.leading_spike_closure_race(3, trailing_spike=False)
+
+    def test_leading_spike_uses_first_in_order_row_for_split_tie_rereads(self):
+        for stable in (False, True):
+            with self.subTest(stable=stable):
+                first = [pr(1, 990), pr(2, 980)]
+                left = [pr(3, 1005), pr(4, 970), pr(5, 950)]
+                right = [pr(6, 1006), pr(7, 950), pr(8, 940)]
+                reread = right if stable else [pr(6, 1006), pr(9, 950), pr(8, 940)]
+                pages = [(first, 2), (left, 3), (right, None),
+                         (left, 3), (reread, None)]
+                rows = {}
+                with patch.object(self.producer.api, 'pulls', side_effect=pages) as pulls:
+                    if stable:
+                        page, _, oldest, _ = self.producer.scan_pass(rows, {}, 900, 1000)
+                        self.assertEqual((page, oldest), (3, 940))
+                        self.assertEqual(set(rows), set(range(1, 9)))
+                    else:
+                        with self.assertRaisesRegex(heads.Gap, 'unstable timestamp tie membership'):
+                            self.producer.scan_pass(rows, {}, 900, 1000)
+                self.assertEqual([c.args[0] for c in pulls.call_args_list], [1, 2, 3, 2, 3])
+
+    def test_cross_page_leading_spike_cannot_hide_historical_disorder(self):
+        pages = [([pr(1, 950)], 2), ([pr(2, 1005), pr(3, 980), pr(4, 940)], None)]
+        with patch.object(self.producer.api, 'pulls', side_effect=pages), \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            with self.assertRaisesRegex(heads.Gap, 'no ordered update boundary'):
+                self.producer.scan_pass({}, {}, 900, 1000)
+        self.assertEqual(json.loads(stderr.getvalue().split(': ', 1)[1])['page'], 2)
+
+    def test_nonempty_page_with_only_cross_page_spikes_is_a_gap(self):
+        pages = [([pr(1, 950)], 2), ([pr(2, 1005), pr(3, 1000)], None)]
+        with patch.object(self.producer.api, 'pulls', side_effect=pages), \
+                patch('sys.stderr', new_callable=io.StringIO):
+            with self.assertRaisesRegex(heads.Gap, 'no ordered update boundary'):
+                self.producer.scan_pass({}, {}, 900, 1000)
+
+    def test_repeated_pr_with_new_timestamp_is_detected_across_pages(self):
+        for later_page in (2, 3):
+            with self.subTest(later_page=later_page):
+                pages = [([pr(1, 900), pr(2, 850)], 2)]
+                if later_page == 3:
+                    pages.append(([pr(3, 800), pr(4, 750)], 3))
+                pages.append(([pr(1, 1005), pr(5, 700)], None))
+                with patch.object(self.producer.api, 'pulls', side_effect=pages):
+                    with self.assertRaises(heads.Gap):
+                        self.producer.scan_pass({}, {}, 600, 1000)
+
+    def test_growing_anchor_rtt_cannot_relax_tail_inversion_boundary(self):
+        for during_reread in (False, True):
+            with self.subTest(during_reread=during_reread):
+                self.producer.api.anchor = (1002, self.clock.monotonic())
+                self.producer.api.anchor_rtt = 0
+                boundary = self.producer.api.cutoff()
+                self.assertEqual(boundary, 1000)
+                ordered = [pr(1, 990), pr(2, 970), pr(3, 940)]
+                inverted = [pr(1, 990), pr(3, 940), pr(2, 970)]
+                calls = []
+
+                def pulls(page):
+                    calls.append(page)
+                    # The refreshed anchor's larger RTT drops cutoff to 900.
+                    self.producer.api.anchor_rtt = 100
+                    return (inverted if len(calls) >= (3 if during_reread else 2)
+                            else ordered), None
+
+                with patch.object(self.producer.api, 'pulls', side_effect=pulls), \
+                        patch('sys.stderr', new_callable=io.StringIO):
+                    with self.assertRaisesRegex(heads.Gap, 'no ordered update boundary'):
+                        self.producer.incremental({}, 800, boundary)
+                self.assertEqual(self.producer.api.cutoff(), 900)
+                self.assertEqual(calls, [1] * (3 if during_reread else 2))
+
+    def test_read_page_rejects_bad_rows_and_logs_only_safe_fields(self):
+        for change in ('historical', 'null', 'missing', 'invalid', 'duplicate',
+                       'number', 'state', 'nonobject'):
+            with self.subTest(change=change):
+                raw = captured_pulls()
+                boundary = heads.timestamp(raw[0]['updated_at']) + 10
+                if change == 'historical':
+                    raw[1], raw[-1] = raw[-1], raw[1]
+                elif change == 'null':
+                    raw[1]['updated_at'] = None
+                elif change == 'missing':
+                    del raw[1]['updated_at']
+                elif change == 'invalid':
+                    raw[1]['updated_at'] = 'offline-token\nprivate body'
+                elif change == 'duplicate':
+                    raw[-1]['number'] = raw[0]['number']
+                elif change == 'number':
+                    raw[1]['number'] = 'offline-token'
+                elif change == 'state':
+                    raw[0]['state'] = 'unknown'
+                else:
+                    raw[1] = None
+                raw[0].update(body='private body', token='offline-token')
+                with patch.object(self.producer.api, 'pulls', return_value=(raw, None)), \
+                        patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                    with self.assertRaises(heads.Gap):
+                        self.producer.read_page({}, {}, 50, boundary)
+                log = stderr.getvalue()
+                self.assertNotIn('private body', log)
+                self.assertNotIn('offline-token', log)
+                diagnostic = json.loads(log.split(': ', 1)[1])
+                self.assertEqual(diagnostic['page'], 50)
+                self.assertEqual(len(diagnostic['rows']), len(raw))
+                self.assertTrue(all(len(pair) == 2 for pair in diagnostic['rows']))
+
+    def test_read_page_request_gap_logs_unavailable_rows(self):
+        with patch.object(self.producer.api, 'pulls', side_effect=heads.Gap('API backoff active')), \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            with self.assertRaisesRegex(heads.Gap, 'API backoff active'):
+                self.producer.read_page({}, {}, 50, self.clock())
+        self.assertEqual(json.loads(stderr.getvalue().split(': ', 1)[1]), {'page': 50, 'rows': None})
+
+    def test_stale_payload_does_not_replace_page_times_with_observations(self):
+        raw = captured_pulls('p50.json')
+        boundary = heads.timestamp(raw[0]['updated_at']) + 10
+        n = raw[20]['number']
+        rows = {n: heads.normalized(pr(n, boundary + 10, head={'sha': 'c' * 40}))}
+        observations = {raw[40]['number']: boundary + 20}
+        with patch.object(self.producer.api, 'pulls', return_value=(raw, None)):
+            _, updates, _, ordered = self.producer.read_page(rows, observations, 50, boundary)
+        self.assertEqual(updates, [heads.timestamp(r['updated_at']) for r in raw])
+        self.assertEqual(ordered, updates)
+        self.assertEqual(rows[n]['head_sha'], 'c' * 40)
+        self.assertEqual(observations[raw[40]['number']], boundary + 20)
+
     def test_55k_baseline_fits_consumer_and_uses_separate_budgets(self):
         self.seed(55_000)
         self.api.page_size = 100
@@ -1431,6 +1778,12 @@ class ProducerTest(unittest.TestCase):
         rest = sum(c['path'] != '/graphql' for c in self.api.calls)
         graphql = sum(c['path'] == '/graphql' for c in self.api.calls)
         self.assertEqual((rest, graphql), (5, 550))
+        usage = dict(self.producer.state.db.execute('SELECT kind,sum(cost) FROM budget GROUP BY kind'))
+        self.assertEqual(usage, {'rest': 5, 'graphql': 550})
+        # The same daily reconcile fits after the rolling-hour receipts expire.
+        before = len(self.api.calls)
+        self.assertTrue(self.cycle(heads.FULL_INTERVAL)['complete'])
+        self.assertEqual(sum(c['path'] == '/graphql' for c in self.api.calls[before:]), 550)
         usage = dict(self.producer.state.db.execute('SELECT kind,sum(cost) FROM budget GROUP BY kind'))
         self.assertEqual(usage, {'rest': 5, 'graphql': 550})
 
