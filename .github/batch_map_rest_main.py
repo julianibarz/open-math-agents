@@ -1,7 +1,8 @@
-"""Main-only batch-map reader; paged commit lists supply verified commit history.
+"""Opt-in main and blocker batch-map reader; paged commit lists supply verified commit history.
 
 Verified commits and tip control trees live in a one-way read store, never the Git clone.
-The only blob read is the exact opt-in switch. No lazy fetch or shallow ancestry.
+The only blob read is the exact opt-in switch. Blockers reuse Bring to verify
+complete history path unions. No lazy fetch or shallow ancestry.
 """
 import email.utils
 import fcntl
@@ -40,9 +41,25 @@ def save(path, data):
     os.replace(f.name, path)
 
 
+def blocker_entry(path, wanted):
+    """Read the complete cache before either presence or absence is usable."""
+    rows = path.read_bytes().split(b"\n")
+    header = re.fullmatch(rb"oma-rest-recheck 2 ([0-9a-f]{40}) ([0-9a-f]{40}) ([0-9a-f]{40}) (0|[1-9][0-9]*)", rows[0])
+    if (header is None or len(rows) != int(header[4]) + 3 or
+            rows[-2:] != [b"oma-rest-recheck end", b""]):
+        raise obj.NoAnswer("blocker cache incomplete")
+    paths = rows[1:-2]
+    if paths != sorted(set(paths)) or any(not p or b"\t" in p or b"\0" in p for p in paths):
+        raise obj.NoAnswer("blocker cache paths")
+    return *(value.decode() for value in header.group(1, 2, 3)), int(os.fsencode(wanted) not in paths)
+
+
 class Reader(obj.Api):
     def __init__(self, directory, cache, seconds, job=None):
         super().__init__(os.environ["REPO"], seconds)
+        until = int(os.environ.get("BATCH_MAP_REST_MAIN_UNTIL", "0"))
+        if until > 0:
+            self.end = min(self.end, time.monotonic() + until - time.time() - 5)
         self.directory, self.cache = directory, cache
         self.off_path = (job if job is not None else cache) / "off"
         self.floor = obj.number("BATCH_MAP_REST_MAIN_FLOOR", 4000)
@@ -51,15 +68,16 @@ class Reader(obj.Api):
         self.history_cap = min(1000, obj.number("BATCH_MAP_REST_MAIN_HISTORY_MAX", 1000))
         self.history_used = 0
         self.window = 3600
-        # Accepted cross-runner limit: worst case 6 shards x 60 calls/hour per
-        # runner generation; replacement runners get fresh local allocations.
+        # All lanes share 60 calls/hour per repository and runner generation;
+        # replacement runners get fresh local allocations.
         # The installation-wide X-RateLimit-Remaining floor (default 4000) bounds them,
         # not durable cross-runner accounting in this local file.
         # 611 commits behind: seven list pages, one ancestry preflight, and at most five tip/control
         # calls (including a missing ON blob), i.e. <=13. At the 1000-commit
-        # ceiling: <=16. The existing 40/pass and 60/shard/hour need no increase.
+        # ceiling: <=16. The existing 40/pass and 60/runner/hour need no increase.
         budget = Path(os.environ.get("BATCH_MAP_REST_MAIN_BUDGET_DIR", f"/tmp/oma-batch-map-rest-main-{os.getuid()}"))
-        budget = budget / urllib.parse.quote(self.repository.lower(), safe="") / urllib.parse.quote(os.environ.get("SHARD", "default"), safe="")
+        runner = os.environ.get("RUNNER_NAME") or os.uname().nodename
+        budget = budget / urllib.parse.quote(self.repository.lower(), safe="") / urllib.parse.quote(runner, safe="")
         budget.mkdir(parents=True, exist_ok=True)
         self.state_path = budget / "budget.json"
         self.state = {}
@@ -86,7 +104,7 @@ class Reader(obj.Api):
         if type(failures) is not int or failures < 0:
             raise obj.NoAnswer("budget failures")
         now = time.time()
-        # Rolling hour: a boundary must not permit two shard allocations at once.
+        # Rolling hour: a boundary must not permit two runner allocations at once.
         calls = self.state.get("calls")
         if calls is None:
             calls = [now] * self.state.get("used", 0) if now < self.state.get("window_started", 0) + self.window else []
@@ -111,7 +129,7 @@ class Reader(obj.Api):
         self.persist()
 
     def get(self, path):
-        # One shard budget, including independent checkouts on this runner.
+        # One runner budget, including independent checkouts on this runner.
         with open(self.state_path.with_suffix(".lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.load_budget()
@@ -350,7 +368,7 @@ class Reader(obj.Api):
         # or diverge from a main this runner has already observed.
         obj.git(self.directory, "merge-base", "--is-ancestor", have, head)
 
-    def main(self):
+    def open_store(self):
         if self.off_path.exists():
             raise obj.NoAnswer("main REST disabled for this job")
         source = self.directory
@@ -363,6 +381,20 @@ class Reader(obj.Api):
         save(Path(self.directory) / "objects/info/alternates", (objects + "\n").encode())
         # Consumers must not select a half-initialized store after a killed init.
         save(ready, (objects + "\n").encode())
+        return source
+
+    def open_blocker_store(self):
+        self.open_store()
+        # One-way alternates: blockers can see main, but a later map must never
+        # mistake tree-free blocker commits for heads already read from Git.
+        objects = str(Path(self.directory) / "objects")
+        self.directory = str(self.cache / "blocker.git")
+        obj.git(self.directory, "init", "-q", "--bare", "--template=")
+        save(Path(self.directory) / "objects/info/alternates", (objects + "\n").encode())
+        save(Path(self.directory) / "oma-ready", (objects + "\n").encode())
+
+    def control_tip(self):
+        """One bounded remote control probe; OFF latches before any history reads."""
         said = self.get("git/ref/heads/main")
         if said["object"]["type"] != "commit":
             raise obj.NoAnswer("main ref")
@@ -386,6 +418,11 @@ class Reader(obj.Api):
         if data != b"on\n" or obj.oid_of("blob", data) != switch[2]:
             raise obj.NoAnswer("main switch")
         obj.store(self.directory, "blob", data, switch[2])
+        return head
+
+    def main(self):
+        source = self.open_store()
+        head = self.control_tip()
         self.history(source, head)
         try:
             previous = obj.git(self.directory, "rev-parse", "--verify", "refs/oma/main-rest").decode().strip()
@@ -399,13 +436,38 @@ class Reader(obj.Api):
         return head
 
 
+    def blocker(self, main, number, destination):
+        # Use the lane reader's verified reconstruction with this reader's
+        # token, call budget and backoff. Never import objects into the fetch clone.
+        sys.modules["api_objects"] = obj
+        spec = importlib.util.spec_from_file_location(
+            "api_commits", Path(__file__).resolve().parent.parent / "tools/api_commits.py")
+        heads = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(heads)
+        if not re.fullmatch(r"[1-9][0-9]*", number):
+            raise obj.NoAnswer("pull number")
+        self.complete(main)
+        head = heads.tip(self, f"pull/{number}/head")
+        with tempfile.TemporaryDirectory(dir=self.cache) as stage:
+            bring = heads.Bring(self, self.directory, stage)
+            base, paths = bring.map_paths(main, head)
+            # Cache reuse proves identity/ancestry again without another REST read.
+            for commit in bring.git("rev-list", f"{main}..{head}").decode().split():
+                obj.store(self.directory, "commit", bring.git("cat-file", "commit", commit), commit)
+            identity = f"oma-rest-recheck 2 {head} {main} {base} {len(paths)}\n"
+            save(Path(destination), (identity + "".join(p + "\n" for p in paths) + "oma-rest-recheck end\n").encode())
+
+
 def run(args):
-    directory, seconds, *job_directory = args
+    directory, seconds, *rest = args
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
     # Fixed per-clone read store; it borrows Git objects, never the reverse.
     cache = Path(directory) / "oma-map-rest-main"
     cache.mkdir(parents=True, exist_ok=True)
-    job = Path(job_directory[0]) if job_directory else cache
+    job = Path(rest[0]) if rest else cache
+    blocker = rest[1:]
+    if blocker and len(blocker) != 3:
+        raise obj.NoAnswer("blocker arguments")
     job.mkdir(parents=True, exist_ok=True)
     api = None
     # Serialize the job's probes, including callers with different WS stores,
@@ -415,7 +477,25 @@ def run(args):
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             api = Reader(directory, cache, int(seconds), job)
-            print(api.main())
+            if blocker:
+                number, main, destination = blocker
+                api.open_blocker_store()
+                count_path = Path(destination).with_suffix(".count")
+                used = int(count_path.read_text()) if count_path.exists() else 0
+                if not 0 <= used < 3:
+                    raise obj.NoAnswer("map blocker cap")
+                save(count_path, str(used + 1).encode())
+                controls = Path(destination).with_suffix(".controls")
+                if not controls.exists():
+                    # Failed probes are also remembered for this map. A verified
+                    # OFF uses main's job latch, including across WS checkouts.
+                    save(controls, b"unread\n")
+                    save(controls, (api.control_tip() + "\n").encode())
+                oid(controls.read_text().strip())
+                api.blocker(main, number, destination)
+            else:
+                main = api.main()
+            print(main)
         finally:
             if api:
                 log(f"calls={api.made}/{api.pass_cap}; hour used={api.state.get('used', 0)}/{api.cap}")
@@ -424,7 +504,12 @@ def run(args):
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:2] == ["--blocker-entry"]:
+            print(*blocker_entry(Path(sys.argv[2]), sys.argv[3]))
+            sys.exit(0)
         sys.exit(run(sys.argv[1:]))
     except obj.BAD + (RecursionError,):
+        if sys.argv[1:2] == ["--blocker-entry"]:
+            sys.exit(2)
         log("main read incomplete; original Git fallback retained")
         sys.exit(1)

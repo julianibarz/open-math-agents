@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline BUILD 5: file-backed curl, local Git only; no sockets or GitHub access.
+# Offline BUILD 6: file-backed curl, local Git only; no sockets or GitHub access.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 python3 -I "$here/tests/test_batch_map_rest_main_backoff.py"
@@ -12,6 +12,7 @@ export GIT_COMMITTER_DATE=$GIT_AUTHOR_DATE
 export BATCH_MAP_MAIN_TRIES=1 BATCH_MAP_RETRY_SLEEP=0 BATCH_MAP_REST=0 BATCH_HEADS_SHARE=0 BATCH_MAP_SHARE=0
 export BATCH_MAP_REST_MAIN_SECONDS=30 REST_FIXTURE=$T REST_REAL_GIT=$(command -v git)
 export BATCH_MAP_REST_MAIN_BUDGET_DIR=$T/budget
+export RUNNER_NAME=fixture-runner
 unset BATCH_MAIN_REF GIT_NO_LAZY_FETCH GIT_ALTERNATE_OBJECT_DIRECTORIES LANES_REST ROOT BATCH_MAP_REST_MAIN_JOB SHARD
 fail() { echo "FAIL: $*" >&2; exit 1; }
 g() { "$REST_REAL_GIT" -C "$T/src" "$@"; }
@@ -20,15 +21,25 @@ mkdir -p "$T/bin" "$T/src"
 cp "$here/tests/mock_batch_map_rest_main.py" "$T/bin/curl"; chmod +x "$T/bin/curl"
 cat > "$T/bin/git" <<'WRAP'
 #!/usr/bin/env bash
+if [[ -n ${VALIDATION_EXPIRE:-} ]]; then
+  [[ ! -e $REST_FIXTURE/validation-expired ]] || echo "$*" >> "$REST_FIXTURE/after-expiry"
+  case "$VALIDATION_EXPIRE $*" in
+    newest*read.git*' merge-base --is-ancestor '*|revlist*blocker.git*' rev-list --count '*|base*blocker.git*' merge-base --all '*)
+      touch "$REST_FIXTURE/validation-expired" ;;
+  esac
+fi
 case " $* " in
   *https:*|*http:*) echo 'unexpected network git' >&2; exit 99 ;;
   *' fetch '*'+refs/heads/main:'*)
     echo "$*" >> "$REST_FIXTURE/fetches"
     if [[ ${MAIN_FAIL:-0} == 1 ]]; then
+      [[ ${MAIN_EXPIRE:-0} != 1 ]] || touch "$REST_FIXTURE/expired"
       if [[ -n ${MOVE_MAIN:-} ]]; then "$REST_REAL_GIT" -C "$2" update-ref refs/batch/main "$MOVE_MAIN"; fi
       echo 'fatal: HTTP 429 (fixture)' >&2; exit 128
     fi ;;
-  *' fetch '*refs/pull/104/head*|*' fetch '*refs/pull/105/head*) echo 'fatal: head unavailable (fixture)' >&2; exit 128 ;;
+  *' fetch '*refs/pull/104/head*|*' fetch '*refs/pull/105/head*)
+    echo "$*" >> "$REST_FIXTURE/head-fetches"
+    [[ ${HEADS_WORK:-0} == 1 ]] || { echo 'fatal: head unavailable (fixture)' >&2; exit 128; } ;;
 esac
 exec "$REST_REAL_GIT" "$@"
 WRAP
@@ -67,7 +78,7 @@ new() {
 map() {
   local label=$1
   rm -rf "$T/budget"   # production hourly persistence is tested explicitly below
-  (export WS=$T/$label BATCH_MAP_KEEP=$T/$label.keep; [[ -z ${MAP_LIB:-} ]] || source "$MAP_LIB"; build_open_paths "$T/q" "$T/$label.out/map") > "$T/$label.stdout" 2> "$T/$label.stderr"
+  (export WS=$T/$label BATCH_MAP_KEEP=$T/$label.keep; [[ -z ${MAP_LIB:-} ]] || source "$MAP_LIB"; build_open_paths "$T/q" "$T/$label.out/map" "${MAP_NEED:-}") > "$T/$label.stdout" 2> "$T/$label.stderr"
 }
 
 new git; MAIN_FAIL=0 map git || fail "Git map: $(cat "$T/git.stderr")"
@@ -216,6 +227,302 @@ control() {
   )
 }
 calls() { if [[ -f $T/calls ]]; then wc -l < "$T/calls"; else echo 0; fi; }
+# The workflow's actual token opt-in now reaches site lanes and their claims too.
+grep -qx '          export BATCH_MAP_REST_MAIN_JOB=1' "$here/.github/workflows/batch-pr.yml" || fail 'site lanes still gated out'
+sed -n '/^  site_claim:/,/^  site_renew:/p' "$here/.github/workflows/batch-pr.yml" > "$T/split-job"
+grep -q "BATCH_MAP_REST_MAIN_JOB: '1'" "$T/split-job" || fail 'split site token opt-in missing'
+grep -qF 'SHARD: ${{ inputs.lane }}' "$T/split-job" || fail 'split site lane id missing'
+printf 'files/own\n' > "$T/needed"
+new siteclaim
+GITHUB_TOKEN= GH_TOKEN=ghs_job_fixture BATCH_MAP_REST_MAIN_JOB=1 SHARD=site-0 MAIN_FAIL=1 MAP_NEED=$T/needed map siteclaim || fail 'site REST main'
+[[ $(cat "$T/siteclaim.out/map.main") == "$main" ]] || fail 'site main not pinned'
+cmp "$T/git.out/map" "$T/siteclaim.out/map" || fail 'site claim file map differs'
+grep -q 'main .* verified for readers' "$T/siteclaim.stderr" || fail 'site skipped REST main'
+# Expiring the claim's hdl/mdl during the refused Git-main fetch leaves no REST time.
+new siteexpired; git -C "$T/siteexpired" update-ref refs/batch/main "$base"
+fixed=$(date +%s)
+date() {
+  if [[ $* == +%s ]]; then
+    if [[ -f $T/expired ]]; then echo "$(( fixed + 61 ))"; else echo "$fixed"; fi
+  else command date "$@"; fi
+}
+before=$(calls)
+MAIN_FAIL=1 MAIN_EXPIRE=1 SITE_HEADS_READ_SECONDS=60 MAP_NEED=$T/needed map siteexpired || fail 'expired claim lost cached main'
+[[ $(calls) == "$before" && -s $T/siteexpired.out/map.main ]] || fail 'site REST ran past heads deadline'
+unset -f date; rm -f "$T/expired"
+# A future heads deadline never overrides an expired lease, even with heads bounds disabled.
+for hsecs in 60 0; do
+  new lease$hsecs; git -C "$T/lease$hsecs" update-ref refs/batch/main "$base"
+  lease_until() { echo "$(( $(date +%s) - 10 ))"; }
+  hold_until() { echo "$(( $(date +%s) + 600 ))"; }
+  before=$(calls)
+  MAIN_FAIL=1 SITE_HEADS_READ_SECONDS=$hsecs SITE_DEADLINE=$(( $(date +%s) + 900 )) MAP_NEED=$T/needed map lease$hsecs || fail 'expired lease lost Git fallback'
+  [[ $(calls) == "$before" && -s $T/lease$hsecs.out/map.main ]] || fail 'site REST ran past lease'
+  unset -f lease_until hold_until
+done
+# Every supported bound can win; deadline retains its name and caller value.
+(
+  now=$(date +%s); want=$(( now + 20 ))
+  for name in hdl mdl SITE_DEADLINE BATCH_PR_DEADLINE hold_until lease_until land_until r_until deadline; do
+    got=$(declare "$name=$want"; _bop_rest_bound "$(( now + 900 ))")
+    [[ $got == "$want" ]] || fail "deadline bound ignored: $name"
+  done
+  hold_until() { echo "$want"; }; lease_until() { echo "$(( want + 100 ))"; }
+  [[ $(_bop_rest_bound "$(( now + 900 ))") == "$want" ]] || fail 'hold function ignored'
+)
+# A moved shared head refused by Git: complete REST list, reused for other paths.
+new blocker; MAIN_FAIL=1 map blocker || fail 'blocker map'
+bm=$T/blocker.out/map
+printf '104\t%s\n' "$h101" > "$bm.tagged"
+before=$(calls)
+WS=$T/blocker GITHUB_TOKEN= GH_TOKEN=ghs_job_fixture BATCH_MAP_REST_MAIN_JOB=1 _open_blocker_has "$bm" 104 files/missing || fail 'REST blocker has'
+[[ $(calls) -gt $before && $(sed -n '2p' "$bm.recheck.rest.104") == files/missing ]] || fail 'REST list not saved'
+[[ $(head -n 1 "$bm.recheck.rest.104") == "oma-rest-recheck 2 $h104 $main $base 1" ]] || fail 'REST cache identity missing'
+tail -n +$((before + 1)) "$T/calls" > "$T/blocker.calls"
+[[ $(grep -c '^git/ref/heads/main' "$T/blocker.calls") == 1 ]] || fail 'blocker omitted first remote control probe'
+before=$(calls); rc=0
+WS=$T/blocker _open_blocker_has "$bm" 104 files/own || rc=$?
+[[ $rc == 1 && $(calls) == "$before" ]] || fail 'REST absent/cache'
+! GIT_NO_LAZY_FETCH=1 git -C "$T/blocker" cat-file -e "$h104" 2>/dev/null || fail 'REST head entered Git fetch store'
+bs=$T/blocker/.git/oma-map-rest-main
+! GIT_NO_LAZY_FETCH=1 git -C "$bs/read.git" cat-file -e "$h104" 2>/dev/null || fail 'REST blocker poisoned main store'
+git -C "$bs/blocker.git" cat-file -e "$h104" || fail 'blocker commit not isolated'
+[[ $(git -C "$bs/read.git" rev-parse refs/oma/main-rest) == "$main" ]] || fail 'blocker changed REST main'
+[[ -z $(git -C "$bs/blocker.git" for-each-ref) ]] || fail 'blocker created a main ref'
+# No prefix, omitted path, missing marker or failed read can prove absence.
+cp "$bm.recheck.rest.104" "$T/complete-entry"
+for damage in header path count marker; do
+  case $damage in
+    header) head -n 1 "$T/complete-entry" > "$bm.recheck.rest.104" ;;
+    path) sed '2d' "$T/complete-entry" > "$bm.recheck.rest.104" ;;
+    count) sed '1s/ 1$/ 0/' "$T/complete-entry" > "$bm.recheck.rest.104" ;;
+    marker) head -n 2 "$T/complete-entry" > "$bm.recheck.rest.104" ;;
+  esac
+  rc=0; WS=$T/blocker _open_blocker_has "$bm" 104 files/missing || rc=$?
+  [[ $rc == 2 ]] || fail "damaged cache proved absence: $damage"
+done
+cp "$T/complete-entry" "$bm.recheck.rest.104"
+(
+  # Inject the read error after the shell's readability check. Previously a
+  # failing tail piped into grep returned 1 even with pipefail enabled.
+  _bop_blocker_run() {
+    shift
+    [[ $* != *--blocker-entry* ]] || rm -f "$bm.recheck.rest.104"
+    "$@"
+  }
+  rc=0; WS=$T/blocker _open_blocker_has "$bm" 104 files/absent || rc=$?
+  [[ $rc == 2 ]] || fail 'cache read error became absence'
+)
+cp "$T/complete-entry" "$bm.recheck.rest.104"
+# A hit uses no REST, but still has to fit every earliest deadline.
+for name in hdl mdl SITE_DEADLINE BATCH_PR_DEADLINE hold_until lease_until land_until r_until deadline; do
+  rc=0
+  (hdl=$(( $(date +%s) + 900 )); declare "$name=$(( $(date +%s) - 1 ))"
+   WS=$T/blocker _open_blocker_has "$bm" 104 files/absent) || rc=$?
+  [[ $rc == 2 && $(calls) == "$before" ]] || fail "expired cache hit ignored $name"
+done
+for kind in hold lease; do
+  rc=0
+  (hdl=$(( $(date +%s) + 900 ))
+   hold_until() { if [[ $kind == hold ]]; then echo 1; else echo "$hdl"; fi; }
+   lease_until() { if [[ $kind == lease ]]; then echo 1; else echo "$hdl"; fi; }
+   WS=$T/blocker _open_blocker_has "$bm" 104 files/absent) || rc=$?
+  [[ $rc == 2 && $(calls) == "$before" ]] || fail "expired cache hit ignored $kind function"
+done
+for phase in newest revlist base; do
+  rm -f "$T/validation-expired" "$T/after-expiry"
+  rc=0
+  (end=$(( $(command date +%s) + 30 ))
+   date() { if [[ $1 == +%s && -f $T/validation-expired ]]; then echo "$end"; else command date "$@"; fi; }
+   WS=$T/blocker deadline=$end VALIDATION_EXPIRE=$phase _open_blocker_has "$bm" 104 files/absent) || rc=$?
+  [[ $rc == 2 && -e $T/validation-expired && ! -e $T/after-expiry && $(calls) == "$before" ]] || fail "validation ran past deadline: $phase"
+done
+rm -f "$T/validation-expired"
+(
+  # A REST read that uses the remaining time cannot authorize its just-written
+  # list through post-REST validation. Keep the successful read's real wrapper.
+  eval "$(declare -f _bop_main_rest | sed '1s/_bop_main_rest/_saved_main_rest/')"
+  _bop_main_rest() { _saved_main_rest "$@" || return; touch "$T/validation-expired"; }
+  end=$(( $(command date +%s) + 60 ))
+  date() { if [[ $1 == +%s && -f $T/validation-expired ]]; then echo "$end"; else command date "$@"; fi; }
+  rc=0; WS=$T/blocker deadline=$end _open_blocker_rest "$T/postrest" 104 files/absent || rc=$?
+  [[ $rc == 2 && -s $T/postrest.recheck.rest.104 ]] || fail 'post-REST validation ignored exhausted deadline'
+)
+rm -f "$T/validation-expired"
+(
+  # A real stalled command is killed within the remainder, not its 60s cap.
+  start=$(date +%s); _bop_validation_until=$(( start + 6 )); rc=0
+  _bop_blocker_run 60 sh -c 'sleep 30' || rc=$?
+  [[ $rc == 124 && $(( $(date +%s) - start )) -le 6 ]] || fail 'validation command escaped remaining deadline'
+)
+echo 'fix1: complete blocker cache required; read errors hold; cache and ancestry validation obey earliest deadline'
+# The next REST-main map must still read the head. Also seed the old polluted
+# read.git state: the defensive here[] gate must recover existing checkouts.
+for route in git rest; do
+  label=afterblocker$route
+  new "$label"; MAIN_FAIL=1 map "$label" || fail 'post-blocker initial map'
+  am=$T/$label.out/map
+  printf '104\t%s\n' "$h101" > "$am.tagged"
+  WS=$T/$label _open_blocker_has "$am" 104 files/missing || fail 'post-blocker REST recheck'
+  if [[ $route == rest ]]; then
+    g cat-file commit "$h104" | git -C "$T/$label/.git/oma-map-rest-main/read.git" hash-object -t commit -w --stdin > /dev/null
+    (
+      _bop_rest_on() { return 0; }
+      _bop_rest() {
+        [[ $1 == files ]] || fail 'unexpected head REST operation'
+        local n sha
+        while read -r n sha; do
+          echo "$n" >> "$T/normal-rest-heads"
+          g cat-file commit "$sha" | GIT_OBJECT_DIRECTORY="$4" git -C "$2" hash-object -t commit -w --stdin > /dev/null
+          { g merge-base "$3" "$sha"; g diff --name-only --no-renames "$3...$sha"; } > "$5/$sha"
+          rn=$(( rn + 1 )); rcalls=$(( rcalls + 1 ))
+        done
+      }
+      MAIN_FAIL=1 map "$label" || fail 'post-blocker REST-head map'
+    )
+    grep -qx 104 "$T/normal-rest-heads" || fail 'polluted store skipped REST head read'
+  else
+    : > "$T/head-fetches"
+    HEADS_WORK=1 MAIN_FAIL=1 map "$label" || fail 'post-blocker Git-head map'
+    grep -q refs/pull/104/head "$T/head-fetches" || fail 'blocker store skipped Git head fetch'
+  fi
+  grep -q $'files/missing\t104\t' "$am" || fail "next REST-main map lost blocker via $route"
+  ! grep -qx 104 "$am.missing" || fail "next REST-main map left blocker unread via $route"
+done
+echo 'fix1: blocker recheck followed by REST-main map reads head through Git/REST; old polluted store recovers'
+# A known SHA from ls-remote, but no Git object, uses the same fallback.
+rm -f "$bm.recheck" "$bm.recheck.rest."*
+WS=$T/blocker BATCH_HEADS_RECHECK_MAX=0 _open_blocker_has "$bm" 104 files/missing || fail 'listed unread head not rechecked'
+# Renamed-away and Unicode paths, plus a verified empty list, keep exact Git semantics.
+for target in "$h102" "$base"; do
+  g update-ref refs/pull/104/head "$target"
+  rm -f "$bm.recheck" "$bm.recheck.rest."*
+  rc=0; WS=$T/blocker _open_blocker_has "$bm" 104 files/old || rc=$?
+  if [[ $target == "$h102" ]]; then
+    [[ $rc == 0 ]] || fail 'REST omitted renamed-away path'
+    WS=$T/blocker _open_blocker_has "$bm" 104 files/é || fail 'REST omitted Unicode path'
+  else [[ $rc == 1 && $(wc -l < "$bm.recheck.rest.104") == 2 ]] || fail 'verified empty list'; fi
+done
+g update-ref refs/pull/104/head "$h104"
+# An incomplete comparison/commit, full response or REST failure never proves absence.
+# Each failure is attempted once per map, including after a fresh process sources the library.
+for setting in '{"omit_file":true}' '{"bad_head_commit":true}' '{"full_files":true}' '{"status":429}'; do
+  rm -f "$bm.recheck" "$bm.recheck.rest."*; rm -rf "$T/budget"
+  echo "$setting" > "$T/settings"; before=$(calls); rc=0
+  WS=$T/blocker _open_blocker_has "$bm" 104 files/missing || rc=$?
+  [[ $rc == 2 && $(calls) -gt $before ]] || fail "incomplete blocker accepted: $setting"
+  grep -qx $'104\trestfail\trest' "$bm.recheck" || fail 'missing per-map restfail'
+  [[ ! -e $bm.recheck.rest.104 ]] || fail 'incomplete list published'
+  before=$(calls); rc=0
+  (source "$here/tools/batch_lib.sh"; WS=$T/blocker _open_blocker_has "$bm" 104 files/own) || rc=$?
+  [[ $rc == 2 && $(calls) == "$before" ]] || fail 'failed REST repeated for another file'
+done
+echo '{}' > "$T/settings"; rm -rf "$T/budget"
+# Blockers share the main reader's hard hourly budget; no separate head allowance.
+rm -f "$bm.recheck" "$bm.recheck.rest."*; before=$(calls); rc=0
+WS=$T/blocker BATCH_MAP_REST_MAIN_HOUR=1 _open_blocker_has "$bm" 104 files/missing || rc=$?
+[[ $rc == 2 && $(calls) == $((before + 1)) ]] || fail 'blocker bypassed main budget'
+MAIN_FAIL=1 map blocker || fail 'next blocker map'
+[[ ! -e $bm.recheck && ! -e $bm.recheck.rest.104 ]] || fail 'recheck cache survived next map'
+# Deadlines apply before a batch sets deadline, and before every blocker REST read.
+for name in hdl mdl SITE_DEADLINE BATCH_PR_DEADLINE hold_until lease_until land_until r_until deadline; do
+  rm -f "$bm.recheck" "$bm.recheck.rest."*
+  printf '104\t%s\n' "$h101" > "$bm.tagged"
+  before=$(calls); rc=0
+  (hdl=$(( $(date +%s) + 900 )); declare "$name=$(( $(date +%s) - 10 ))"
+   WS=$T/blocker _open_blocker_has "$bm" 104 files/missing) || rc=$?
+  [[ $rc == 2 && $(calls) == "$before" ]] || fail "expired blocker bound ignored: $name"
+done
+for kind in lease hold; do
+  rm -f "$bm.recheck" "$bm.recheck.rest."*
+  before=$(calls); rc=0
+  (hdl=$(( $(date +%s) + 900 ))
+   lease_until() { if [[ $kind == lease ]]; then echo "$(( $(date +%s) - 10 ))"; else echo "$hdl"; fi; }
+   hold_until() { if [[ $kind == hold ]]; then echo "$(( $(date +%s) - 10 ))"; else echo "$hdl"; fi; }
+   WS=$T/blocker _open_blocker_has "$bm" 104 files/missing) || rc=$?
+  [[ $rc == 2 && $(calls) == "$before" ]] || fail "expired blocker $kind function ignored"
+done
+# Three blockers exhaust the map's attempt cap, also across fresh shell processes.
+rm -f "$bm.recheck" "$bm.recheck.rest."*; rm -rf "$T/budget"
+for n in 104 106 107 108; do
+  g update-ref "refs/pull/$n/head" "$h104"
+  printf '%s\t%s\n' "$n" "$h101" >> "$bm.tagged"
+  printf '%s\tunknown\tfetch\n' "$n" >> "$bm.recheck"
+  before=$(calls); rc=0
+  (source "$here/tools/batch_lib.sh"; WS=$T/blocker _open_blocker_has "$bm" "$n" files/missing) || rc=$?
+  if [[ $n == 108 ]]; then
+    [[ $rc == 2 && $(calls) == "$before" ]] || fail 'fourth blocker exceeded map cap'
+  else
+    expected=2; [[ $n != 104 ]] || expected=3
+    [[ $rc == 0 && $(calls) == $((before + expected)) ]] || fail 'blocker did not reuse verified controls'
+  fi
+done
+[[ $(cat "$bm.recheck.rest.count") == 3 ]] || fail 'map cap not persisted'
+for n in 106 107 108; do g update-ref -d "refs/pull/$n/head"; done
+# X/Y/H now obeys the stale rule: last-known-main bases hold, and a history
+# union includes p even when H restores X's bytes. A later main invalidates it.
+new restfresh; rm -rf "$T/budget"
+g checkout -qb rest-main-view "$x"; echo view > "$T/src/files/view"; commit xview; xview=$(g rev-parse HEAD)
+g merge -q --no-ff -m yview "$y"; yview=$(g rev-parse HEAD)
+g checkout -q main
+# Fetch only X's view; Y's missing history tree must be reconstructed over REST.
+git -C "$T/restfresh" fetch -q origin "$xview"
+git -C "$T/restfresh" update-ref refs/batch/main "$xview"
+g update-ref refs/heads/main "$xview"; g update-ref refs/pull/104/head "$restored"
+fm=$T/restfresh.out/map
+printf '%s\n' "$xview" > "$fm.main"
+printf '104\t%s\n106\t%s\n' "$h101" "$h101" > "$fm.tagged"
+WS=$T/restfresh _bop_main_rest 0 > /dev/null || fail 'X view main read'
+rc=0; WS=$T/restfresh _open_blocker_has "$fm" 104 files/own || rc=$?
+[[ $rc == 1 && $(head -n 1 "$fm.recheck.rest.104") == "oma-rest-recheck 2 $restored $xview $x 1" ]] || fail 'X/H history cache fixture'
+WS=$T/restfresh _open_blocker_has "$fm" 104 files/p || fail 'history union missed restored path'
+g update-ref refs/heads/main "$yview"; g update-ref refs/pull/106/head "$restored"
+WS=$T/restfresh _bop_main_rest 0 > /dev/null || fail 'Y view main read'
+printf '106\tunknown\tfetch\n' >> "$fm.recheck"
+WS=$T/restfresh _open_blocker_has "$fm" 106 files/p || fail 'new recheck missed H adding p against Y'
+before=$(calls); rc=0
+WS=$T/restfresh _open_blocker_has "$fm" 104 files/own || rc=$?
+[[ $rc == 2 && $(calls) == "$before" ]] || fail 'cached REST absence survived advancing main'
+# Unknown identity and unknown/divergent newest-main ancestry also hold.
+cp "$fm.recheck.rest.106" "$T/rest-entry"
+for invalid in 'files/p' "oma-rest-recheck 2 unknown $yview $y" "oma-rest-recheck 2 $restored $yview unknown" \
+  "oma-rest-recheck 2 0000000000000000000000000000000000000001 $yview $y" "oma-rest-recheck 2 $restored $yview $x"; do
+  printf '%s\n' "$invalid" > "$fm.recheck.rest.106"
+  rc=0; WS=$T/restfresh _open_blocker_has "$fm" 106 files/absent || rc=$?
+  [[ $rc == 2 ]] || fail 'unknown REST cache identity accepted'
+done
+cp "$T/rest-entry" "$fm.recheck.rest.106"
+for pin in "$h101" 0000000000000000000000000000000000000001; do
+  printf '%s\n' "$pin" > "$fm.main"
+  rc=0; WS=$T/restfresh _open_blocker_has "$fm" 106 files/absent || rc=$?
+  [[ $rc == 2 ]] || fail 'unknown/divergent newest main accepted from REST cache'
+done
+g update-ref refs/heads/main "$main"; g update-ref refs/pull/104/head "$h104"; g update-ref -d refs/pull/106/head
+# Both batch map fallbacks remove REST entries and their per-map attempt counter.
+(
+  eval "$(sed -n '/^    keep_last_map() {/,/^    }/p' "$here/tools/batch_pr.sh")"
+  eval "$(sed -n '/^    no_map() {/,/^    }/p' "$here/tools/batch_pr.sh")"
+  BC=$T/cleanup
+  for suffix in queue open-paths.heads open-paths.unheard open-paths.good.heads open-paths.good.missing open-paths.good.queue open-paths.good open-paths.good.nohead; do : > "$BC.$suffix"; done
+  for action in keep_last_map no_map; do
+    touch "$BC.open-paths.recheck.rest.104" "$BC.open-paths.recheck.rest.count"
+    "$action" || fail "$action cleanup fixture"
+    ! compgen -G "$BC.open-paths.recheck.rest.*" > /dev/null || fail "$action retained REST state"
+  done
+)
+echo 'fix round 1: X/Y/H cache invalidation; all deadline/lease bounds; three blockers/map; verified controls reuse; fallback cleanup'
+# Switch off: identical unknown-head return, metadata and logs to BUILD 5; no REST calls.
+control blockoff $'off\n'; before=$(calls)
+for version in old new; do
+  om=$T/blockoff.out/$version
+  printf '104\t%s\n' "$h101" > "$om.tagged"
+  lib=$here/tools/batch_lib.sh; [[ $version != old ]] || lib=${BATCH_MAP_BASE_LIB:-$lib}
+  rc=0; (source "$lib"; WS=$T/blockoff _open_blocker_has "$om" 104 files/missing) > "$om.stdout" 2> "$om.stderr" || rc=$?
+  [[ $rc == 2 && ! -e $om.recheck.rest.104 ]] || fail 'disabled blocker changed'
+done
+for suffix in recheck stdout stderr; do cmp "$T/blockoff.out/old.$suffix" "$T/blockoff.out/new.$suffix" || fail "disabled blocker $suffix differs"; done
+[[ $(calls) == "$before" ]] || fail 'disabled blocker called REST'
+echo 'BUILD 6: site REST main/deadline; verified blocker has/absent/empty; restfail once; shared budget; switch-off parity'
 for value in on $'on\n\n' $'off\n'; do
   label=off$RANDOM; control "$label" "$value"; before=$(calls)
   MAIN_FAIL=1 map "$label" || fail 'disabled setup fallback'
@@ -416,7 +723,7 @@ for setting in '{"remaining":3999}' '{"status":429,"retry":"120"}' '{"status":40
   label=rate$RANDOM; new "$label"; rm -rf "$T/budget"; echo "$setting" > "$T/settings"
   if reader "$label"; then fail 'rate refusal accepted'; fi
   before=$(calls); echo '{}' > "$T/settings"; other=rate$RANDOM; new "$other"
-  if reader "$other"; then fail 'shared rate refusal ignored'; fi
+  if SHARD=other-site reader "$other"; then fail 'shared runner rate refusal ignored'; fi
   [[ $(calls) == "$before" ]] || fail 'call made while rate limited'
 done
 rm -rf "$T/budget"; new cap; before=$(calls)
@@ -537,12 +844,14 @@ for expected in (40, 20):
         raise AssertionError("hard call cap ignored")
     assert reader.made == expected
 PYCAPS
-# A new shard has its own allocation, while the installation header floor still applies.
+# Other shards share this runner/repository allowance; a new runner has its own.
 new shardcap; before=$(calls)
-if SHARD=1 BATCH_MAP_REST_MAIN_CALLS=1 reader shardcap; then fail 'shard pass cap ignored'; fi
-[[ $(calls) == $((before + 1)) ]] || fail 'shard allocation not independent'
+if SHARD=site-1 BATCH_MAP_REST_MAIN_CALLS=1 reader shardcap; then fail 'shared runner cap ignored'; fi
+[[ $(calls) == "$before" ]] || fail 'another shard bypassed runner allowance'
+if RUNNER_NAME=another-runner BATCH_MAP_REST_MAIN_CALLS=1 reader shardcap; then fail 'runner pass cap ignored'; fi
+[[ $(calls) == $((before + 1)) ]] || fail 'new runner allocation not independent'
 g reset -q --hard "$main"
-echo 'load bounds: no history/proofs trees; 40 calls per pass and 60 per shard per hour enforced'
+echo 'load bounds: no history/proofs trees; 40 calls per pass and 60 per runner/repository per hour enforced'
 # The hard history bound and rolling-hour accounting cannot be raised/reset by env/window changes.
 python3 - "$here/.github/batch_map_rest_main.py" "$T" <<'PYTEST'
 import importlib.util, json, os, pathlib, sys, time
@@ -580,6 +889,26 @@ for mode in kill off absent; do
   commit "$mode"; new fresh$mode; new job$mode; rm -rf "$T/budget"
   remote_off=$(g rev-parse main)
   ROOT=$T/job$mode WS=$T/fresh$mode _bop_main_rest_on || fail 'mid-job ON fixture disabled too soon'
+  # A blocker is the first REST consumer in this job. It must discover OFF
+  # before any pull ref/comparison, then latch across maps and WS checkouts.
+  new blockjob$mode; new blockws$mode
+  om=$T/blockws$mode.out/map
+  printf '104\t%s\n' "$h101" > "$om.tagged"
+  before=$(calls); rc=0
+  ROOT=$T/blockjob$mode WS=$T/blockws$mode _open_blocker_has "$om" 104 files/missing > "$T/block-off.out" 2> "$T/block-off.err" || rc=$?
+  [[ $rc == 2 ]] || fail 'remote OFF blocker accepted'
+  tail -n +$((before + 1)) "$T/calls" > "$T/block-off.calls"
+  [[ $(grep -c '^git/ref/heads/main' "$T/block-off.calls") == 1 ]] || fail 'blocker skipped remote OFF probe'
+  ! grep -qE '^git/ref/pull/|^compare/|^commits\?' "$T/block-off.calls" || fail 'OFF blocker read heads/history'
+  job=$(ROOT=$T/blockjob$mode _bop_main_job_dir)
+  [[ $(cat "$job/off") == "$remote_off" ]] || fail 'blocker did not latch OFF'
+  before=$(calls)
+  for n in 104 105; do
+    printf '%s\t%s\n' "$n" "$h101" >> "$om.tagged"
+    rc=0; ROOT=$T/blockjob$mode WS=$T/blockjob$mode _open_blocker_has "$om" "$n" files/own > /dev/null 2>&1 || rc=$?
+    [[ $rc == 2 ]] || fail 'OFF blocker latch ignored'
+  done
+  [[ $(calls) == "$before" ]] || fail 'OFF blocker repeated REST calls'
   before=$(calls)
   if ROOT=$T/job$mode WS=$T/fresh$mode _bop_main_rest 0 > "$T/reader.out" 2> "$T/reader.err"; then fail 'fresh main disabled but published'; fi
   tail -n +$((before + 1)) "$T/calls" > "$T/control.calls"
@@ -614,6 +943,61 @@ printf 'base\n' > "$T/src/README"; commit revert; reverted=$(g rev-parse HEAD)
 [[ $(g diff --name-only "$main" "$reverted" -- README) == README ]] || fail 'revert fixture'
 [[ -z $(g diff --name-only "$base" "$reverted" -- README) ]] || fail 'stale-main counterexample'
 echo 'stale-main alternative: reverting README to the cached version is missed against that older merge-base'
+# Verify history unions even with a complete empty endpoint comparison and
+# missing intermediate trees. An omitted history change must remain unread.
+g checkout -q main; g reset -q --hard "$main"
+g checkout -qb transient "$base"; echo transient > "$T/src/files/transient"; commit transient; transient=$(g rev-parse HEAD)
+g rm -q files/transient; commit undo-transient; netzero=$(g rev-parse HEAD)
+g checkout -q main
+new historyblock; git -C "$T/historyblock" fetch -q origin "$main"
+git -C "$T/historyblock" update-ref refs/batch/main "$main"
+um=$T/historyblock.out/map
+printf '%s\n' "$main" > "$um.main"
+printf '104\t%s\n' "$h101" > "$um.tagged"
+g update-ref refs/pull/104/head "$netzero"
+! GIT_NO_LAZY_FETCH=1 git -C "$T/historyblock" cat-file -e "$transient^{tree}" 2>/dev/null || fail 'history tree unexpectedly local'
+[[ -z $(g diff --name-only "$base" "$netzero") ]] || fail 'nonempty endpoint fixture'
+rm -rf "$T/budget"; before=$(calls)
+WS=$T/historyblock _open_blocker_has "$um" 104 files/transient || fail 'empty endpoint hid changed-and-restored path'
+[[ $(sed -n 2p  "$um.recheck.rest.104") == files/transient ]] || fail 'wrong history union'
+tail -n +$((before + 1)) "$T/calls" > "$T/historyblock.calls"
+grep -qF "compare/$base...$transient?" "$T/historyblock.calls" || fail 'missing history tree not reconstructed'
+rm -f "$um.recheck" "$um.recheck.rest."*; echo '{"omit_file":true}' > "$T/settings"
+rc=0; WS=$T/historyblock _open_blocker_has "$um" 104 files/transient || rc=$?
+[[ $rc == 2 && ! -e $um.recheck.rest.104 ]] || fail 'incomplete history proved absence'
+echo '{}' > "$T/settings"
+# The REST path follows the last-known-main hold rule, including an empty head.
+for target in "$main" descendant; do
+  if [[ $target == descendant ]]; then
+    g checkout -qb lastknown "$main"; echo future > "$T/src/files/future"; commit future; target=$(g rev-parse HEAD); g checkout -q main
+  fi
+  g update-ref refs/pull/104/head "$target"
+  rm -f "$um.recheck" "$um.recheck.rest."*
+  rc=0; WS=$T/historyblock _open_blocker_has "$um" 104 files/future || rc=$?
+  [[ $rc == 2 && ! -e $um.recheck.rest.104 ]] || fail 'REST answered at last known main'
+done
+# An ours merge changes old only relative to its second parent. Combined log
+# output omits it; the per-parent union must agree with the pinned Git recheck.
+g checkout -qb rest-d "$base"; echo d > "$T/src/files/d"; commit D; d=$(g rev-parse HEAD)
+g checkout -qb rest-a1 "$base"; echo v1 > "$T/src/files/old"; commit A1; a1=$(g rev-parse HEAD)
+ours=$(printf 'ours merge\n' | g commit-tree "$(g rev-parse "$d^{tree}")" -p "$d" -p "$a1")
+echo newer > "$T/src/files/newer"; commit newermain; newer=$(g rev-parse HEAD)
+g checkout -q main; g update-ref refs/heads/main "$newer"; g update-ref refs/pull/104/head "$ours"
+[[ -z $(g log -c --name-only --format= "$a1..$ours" | sed -n '/^files\/old$/p') ]] || fail 'ours merge fixture'
+new mergeblock; git -C "$T/mergeblock" fetch -q origin "$newer"
+git -C "$T/mergeblock" update-ref refs/batch/main "$newer"
+mm=$T/mergeblock.out/map
+printf '%s\n' "$newer" > "$mm.main"; printf '104\t%s\n' "$h101" > "$mm.tagged"
+rm -rf "$T/budget"
+WS=$T/mergeblock _open_blocker_has "$mm" 104 files/old || fail 'REST per-parent union omitted ours restore'
+new mergegit; git -C "$T/mergegit" fetch -q origin "$ours"; git -C "$T/mergegit" fetch -q origin "$newer"
+git -C "$T/mergegit" update-ref refs/batch/main "$newer"
+gm=$T/mergegit.out/map
+printf '%s\n' "$newer" > "$gm.main"; printf '104\t%s\n' "$h101" > "$gm.tagged"; printf '104\t%s\tls\n' "$ours" > "$gm.recheck"
+WS=$T/mergegit _open_blocker_has "$gm" 104 files/old || fail 'Git/REST union disagreement'
+g update-ref refs/heads/main "$main"; g update-ref refs/pull/104/head "$h104"; g reset -q --hard "$main"
+echo 'REST history unions: missing trees rebuilt; incomplete history holds; last-known-main holds; ours merge agrees with Git'
+
 echo 'batch map REST main: all checks passed'
 
 # Stale-main and main-keyed cache regressions use their own independent fixture.
