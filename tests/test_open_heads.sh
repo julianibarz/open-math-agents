@@ -183,7 +183,7 @@ BATCH_HEADS_SHARE_FETCH_SECONDS=10 map "$T/ws3" "$T/m5d" "$T/q5" || fail "5d: ma
   fail "5d: $(( $(full) - f0 )) listings: $(cat "$T/m5d.log")"
 [[ $(grep -c . "$T/byname.args") == 2 ]] || fail "5d: $(grep -c . "$T/byname.args") fetches by name (want 2: the chunk, #101 alone)"
 [[ $(grep -c -- '--negotiation-tip=' "$T/byname.args") == 2 ]] || fail "5d: fetches by name without --negotiation-tip: $(cat "$T/byname.args")"
-sed -i '$d' "$T/full"   # (5d's listing not counted: the counts below as they were)
+sed '$d' "$T/full" > "$T/full.tmp" && mv "$T/full.tmp" "$T/full"   # (5d's listing not counted; BSD/GNU sed)
 rm -f "$T/q5.updated"
 # (5c) a fetch failing otherwise (the network): listed here, as before
 rg=$(sed -n 's/^exec \(.*\) "\$@"$/\1/p' "$T/bin/git")   # (the real git, as the stub has it)

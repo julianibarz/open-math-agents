@@ -38,6 +38,8 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 source "$ROOT/tools/batch_lib.sh" || { echo "cannot load tools/batch_lib.sh" >&2; exit 1; }
+SITE_REST_CONTEXT=1
+[[ -n ${SITE_REST_ROUND:-} ]] || site_rest_begin
 # The final reservation (tools/path_reserve.sh)
 if ! { [[ -r $ROOT/tools/path_reserve.sh ]] && source "$ROOT/tools/path_reserve.sh"; }; then
   # (tools/path_reserve.sh not there, a partial copy: the switch is still read on main; on, nothing is pushed: held)

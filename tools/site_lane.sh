@@ -76,6 +76,7 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 source "$ROOT/tools/batch_lib.sh" || { echo "cannot load tools/batch_lib.sh" >&2; exit 1; }
+SITE_REST_CONTEXT=1
 REPO="${REPO:?}"; WS="${WS:?}"; BC="${BC:?}"
 SITE="${OMA_SITE:-https://lefttosolve.com}"
 G=(git -C "$WS")
@@ -220,9 +221,14 @@ post_claim() {
     echo "::error title=Site lane stopped::site_batch.sh: $(grep -m1 'SITE_NO_LOCAL_LEAN=1' "$clog" | cut -c1-300)"
     log "SITE_NO_LOCAL_LEAN=1 without the checking server in land mode: the lane stops"; why=config; return 2
   fi
-  # nothing reached a check (all decided or deferred first): the next claim at once, up to SITE_LANE_EMPTY_CLAIMS (20)
-  # in a row (then a pause: the queue's claimable head is all deferred for now)
+  # Nothing reached a check: with REST on, pause every time so empty claims cannot
+  # repeatedly probe a throttled API. Switch-off keeps the existing empty cap.
   if (( src == 6 )); then
+    if site_rest_on; then
+      if (( gate )); then backoff "claim with nothing to check"
+      else log "nothing to check: again in ${idle}s"; sleep "$(( idle > 0 ? idle : 1 ))"; fi
+      return 0
+    fi
     empty=$(( empty + 1 )); (( empty < empty_max )) && return 0
     if (( gate )); then empty=0; backoff "$empty_max claims in a row with nothing to check"; return 0; fi
     log "$empty claims in a row with nothing to check: again in ${idle}s"; empty=0; sleep "$idle"; return 0

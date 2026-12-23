@@ -697,6 +697,8 @@ jobs:
           elif [[ $CREDIT_ONLY == 1 ]]; then
             bash tools/batch_pr.sh --sweep 2>&1 | tee batch-report.txt    # held credit that became due, once
           elif [[ $SHARD == site-* ]]; then   # the site's queue only, claim after claim; why it stopped: Start this lane again
+            # GH_TOKEN above is explicitly github.token: this lane job's Actions budget.
+            if cmp -s .github/site-rest-fallback <(printf 'on\n'); then export GITHUB_TOKEN="$GH_TOKEN"; fi
             # (files per claim: 200, the site's most for one claim (app/api/queue: 200 files, 8 MB), not site_batch.sh's
             # default 100; the claim never asks for more than the checking server has room for. Throughput step 1)
             # The 200 minutes count from the job's start (before checkout and its wait), so a slow setup (18 Dec: a
@@ -1175,6 +1177,7 @@ jobs:
           OMA_WRITER_PG_CA_PEM: ${{ vars.OMA_WRITER_PG_CA_PEM }}
         run: |
           set -o pipefail
+          if cmp -s .github/site-rest-fallback <(printf 'on\n'); then export GITHUB_TOKEN="$GH_TOKEN"; fi
           D=$RUNNER_TEMP/split
           if [[ -n $OMA_WRITER_PG_CA_PEM ]]; then   # (the store's CA, as writer-database-preflight.yml)
             OMA_WRITER_PG_CA_FILE=$(mktemp "$RUNNER_TEMP/oma-writer-ca.XXXXXXXX"); printf '%s\n' "$OMA_WRITER_PG_CA_PEM" > "$OMA_WRITER_PG_CA_FILE"

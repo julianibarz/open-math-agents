@@ -3,6 +3,39 @@
 # (tools/site_batch.sh). Sourced, never run. The functions read the caller's globals at call time: WS (the checkout of
 # main), REPO, BC (work dir), G (git -C "$WS"), BATCH_PUSH_GAP/BATCH_PUSH_STAMP (landing gap).
 
+# Site only. A missing/malformed switch leaves all existing Git commands and
+# their failure handling untouched. A site pass without a lane token stays Git-only too.
+site_rest_on() {
+  [[ ${SITE_REST_CONTEXT:-0} == 1 && -n ${ROOT:-} ]] &&
+    cmp -s "$ROOT/.github/site-rest-fallback" <(printf 'on\n') || return 1
+  if [[ ${GITHUB_TOKEN:-} != ghs_* || ! ${GITHUB_TOKEN:-} =~ ^[A-Za-z0-9_.=-]+$ ]]; then
+    if [[ ${SITE_REST_TOKEN_WARNED:-0} != 1 ]]; then
+      echo 'site REST: no usable lane GITHUB_TOKEN; fallback disabled (GH_TOKEN ignored)' >&2
+      SITE_REST_TOKEN_WARNED=1
+    fi
+    return 1
+  fi
+}
+site_rest_begin() {
+  site_rest_on || return 0
+  export SITE_REST_ROUND="$(date +%s)-$BASHPID-$RANDOM"
+}
+site_rest_read() {  # seconds, operation, arguments: shared repo/window budget across lanes and rounds
+  site_rest_on || return 1
+  local seconds=$1 op=$2 gd bound now; shift 2
+  [[ $seconds =~ ^[0-9]+$ ]] && (( seconds > 0 )) || return 1
+  now=$(date +%s)
+  for bound in "${deadline:-0}" "${land_until:-0}" "${r_until:-0}" "${SITE_DEADLINE:-0}"; do
+    if [[ $bound =~ ^[0-9]{1,12}$ ]] && (( 10#$bound > 0 && 10#$bound - now < seconds )); then seconds=$(( 10#$bound - now )); fi
+  done
+  (( seconds > 0 )) || return 1
+  gd=$(git -C "$WS" rev-parse --absolute-git-dir) || return 1
+  [[ -n ${SITE_REST_ROUND:-} ]] || site_rest_begin
+  timeout -k 2 "$seconds" python3 -I "$ROOT/tools/site_rest_read.py" "$op" "$gd" \
+    "${BATCH_MAP_KEEP:-$gd/oma-open-map}" "$SITE_REST_ROUND" "$seconds" "$@" ||
+    { echo "site REST: 1 $op request incomplete (unread, held/wait)" >&2; return 1; }
+}
+
 # Every open batch's files, for the filing order between batches: "<path> <number> <author> <opened>" lines in $2, from the
 # queue file $1 ("<number> <author> <opened>" lines). Time-boxed (BATCH_MAP_SECONDS, 240): which heads exist comes from
 # one ls-remote, only heads not already in this checkout (from earlier passes) are fetched, in chunks, until the budget is
@@ -49,8 +82,10 @@
 # base, diff) past the claim's deadline.
 # One line logs how many batches may hold the claim's files, the heads fetched, those left unread and the time; a
 # ::warning when the deadline left some unread.
+# With site REST enabled, its fallback has another 120 s after this Git budget,
+# still bounded by the run/lease/landing deadlines and shared REST call budget.
 build_open_paths() {
-  local queue=$1 out=$2 nums=() refs=() n a c mb sha ref chunk=() deadline left rc kept files diff_deadline i t step order
+  local queue=$1 out=$2 nums=() refs=() n a c mb sha ref chunk=() git_deadline left rc kept files diff_deadline i t step order
   local -A unread=() moved=()
   local t0_map=$(date +%s)
   [[ -r $queue ]] || { echo "open batches map: the list $queue cannot be read" >&2; return 1; }
@@ -84,6 +119,7 @@ build_open_paths() {
   # away, open_blocker_first.)
   : > "$out.heads" || return 1
   rm -f "$out.tagged" "$out.recheck" "$out.recheck.ls" "$out.heads.all.tagged"   # (this map's: none yet)
+  rm -f "$out.recheck.rest."*
   local listed=0 shared=0 t_ls=0
   if _open_heads_take "$queue" "$out.heads.all" "$hlater" "$hdl"; then
     listed=1; shared=1
@@ -155,17 +191,19 @@ build_open_paths() {
   # diff can only list MORE files (main's own changes since, as the batch's), never fewer: a file of an open batch is
   # never missed, at worst one more file waits (an entry kept so self-invalidates: its root is a commit of main's,
   # _open_map_valid, once main is fetched again).
-  local mtries msleep msl main_had="" ntips=()
+  local mtries msleep msl main_had="" ntips=() rest_ref=()
   mtries=$(_sob_n "${BATCH_MAP_MAIN_TRIES:-}" 3 1 10); msleep=$(_sob_n "${BATCH_MAP_RETRY_SLEEP:-}" 10 0 600)
   main_had=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) || main_had=""
   for t in ${BATCH_MAIN_REF:-refs/batch/main} HEAD; do
     GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "$t^{commit}" > /dev/null 2>&1 && ntips+=("--negotiation-tip=$t")
   done
+  # A Git fetch alone records this marker; REST never writes it.
+  site_rest_on && rest_ref=(+refs/heads/main:refs/oma/main-git)
   local mt mdl=0
   (( hdl > 0 )) && [[ -n $main_had ]] && mdl=$hdl   # (a site claim with a main here: no try past its heads deadline)
   for (( t = 1; ; t++ )); do
     mt=$(_heads_left "${BATCH_MAP_MAIN_SECONDS:-120}" "$mdl") || mt=0
-    (( mt > 0 )) && timeout "$mt" git -C "$WS" fetch -q --no-tags "${ntips[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" && break
+    (( mt > 0 )) && timeout "$mt" git -C "$WS" fetch -q --no-tags "${ntips[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" "${rest_ref[@]}" && break
     # (past that deadline: no try again, the main here used as below)
     if (( t >= mtries )) || { (( mdl > 0 )) && ! _heads_left 5 "$mdl" > /dev/null; }; then
       [[ -n $main_had ]] && [[ $(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) == "$main_had" ]] ||
@@ -196,8 +234,8 @@ build_open_paths() {
     done < <(awk '$1 ~ /^[0-9a-f]{40}$/ { print $1 }' "$out.heads" | sort -u)
   else good=(); echo "open batches map: the kept file lists could not be checked: none used this pass" >&2; fi
   (( ${#unread[@]} )) || { awk '$1 ~ /^[0-9a-f]{40}$/ { print $1 }' "$out.heads" | sort -u > "$kept/.live.tmp" && mv -f "$kept/.live.tmp" "$kept/.live"; } 2>/dev/null || true
-  deadline=$(( $(date +%s) + ${BATCH_MAP_SECONDS:-240} ))
-  (( hdl > 0 && deadline > hdl )) && deadline=$hdl   # (a site claim: no head fetched past its deadline)
+  git_deadline=$(( $(date +%s) + ${BATCH_MAP_SECONDS:-240} ))
+  (( hdl > 0 && git_deadline > hdl )) && git_deadline=$hdl   # (a site claim: no head fetched past its deadline)
   order=$queue
   if [[ -s $queue.paths ]]; then   # the batches that list no files (or a file in $3) first, each group in its listed order
     # (the batches read later: those that list files, none of them one the caller needs)
@@ -230,7 +268,7 @@ build_open_paths() {
   done < "$out.heads" | git -C "$WS" update-ref --stdin 2>/dev/null || true
   _bop_chunk() {  # fetch the chunk (and empty it); 1 when out of time (the chunk not fetched: the map partial)
     (( ${#chunk[@]} )) || return 0
-    left=$(( deadline - $(date +%s) ))
+    left=$(( git_deadline - $(date +%s) ))
     if (( left <= 10 )); then : > "$out.partial"; (( hdl > 0 )) && hhit=1; chunk=(); return 1; fi
     if timeout "$left" git -C "$WS" fetch -q --no-tags origin "${chunk[@]}" 2>/dev/null; then hfetched=$(( hfetched + ${#chunk[@]} ))
     else : > "$out.partial"; fi
@@ -296,6 +334,14 @@ build_open_paths() {
     _open_map_entry "$kept" "$sha" "$mb" "$files" && fresh=$(( fresh + 1 ))
     [[ -z $files ]] || awk -v n="$n" -v a="$a" -v c="${c:-}" 'NF { print $0 "\t" n "\t" a "\t" c }' <<< "$files" >> "$out" || return 1
   done < "$order"
+  # Only site claims: the existing Git listing/named fetch/chunk/diff failures
+  # above stay unread until REST has verified the head's complete file list.
+  if [[ -s $out.missing ]] && site_rest_on; then
+    # A separate REST allowance after Git's heads deadline; site_rest_read still
+    # respects the actual run/lease/landing bounds.
+    site_rest_read 120 map "$queue" "$out" "${3:-}" "${BATCH_MAIN_REF:-refs/batch/main}" || true
+    [[ ! -s $out.missing ]] || echo "site REST: $(wc -l < "$out.missing") batch heads still unread (held/wait)" >&2
+  fi
   t_read=$(date +%s)
   echo "open batches map: $used heads from the kept file lists, $fresh read now (heads listed and checked $(( t_start - t0_map ))s, fetched $(( t_fetch - t_start ))s, read $(( t_read - t_fetch ))s)" >&2
   [[ -s $out.missing ]] && echo "open batches with a head not in the map this pass (not fetched in time): $(wc -l < "$out.missing")" >&2
@@ -763,7 +809,24 @@ _open_blocker_has() {  # $1 the map, $2 the batch, $3 the path: 0 it has the fil
   case $cur in
     "$sha") return 0 ;;   # (unchanged since it was shared: the map is right)
     gone) return 1 ;;
-    unknown) return 2 ;;
+    rest)
+      [[ -f $map.recheck.rest.$n ]] || return 2
+      grep -qxF -- "$p" "$map.recheck.rest.$n"; return $? ;;
+    restfail) return 2 ;;   # (REST could not tell for this map either: not asked again for its other files)
+    unknown)
+      if site_rest_on; then
+        out=$(site_rest_read 60 blocker "$n" "$p" "${BATCH_MAIN_REF:-refs/batch/main}" "$map.recheck.rest.$n") || out=""
+        if [[ $out != has && $out != absent ]]; then
+          printf '%s\trestfail\trest\n' "$n" >> "$map.recheck" 2>/dev/null || true
+          return 2
+        fi
+        # Like a successful Git recheck, reuse this batch's complete file list
+        # for the map. A failed REST read leaves it unknown, never absent.
+        printf '%s\trest\trest\n' "$n" >> "$map.recheck" 2>/dev/null || true
+        [[ $out == has ]] && return 0
+        [[ $out == absent ]] && return 1
+      fi
+      return 2 ;;
   esac
   # pushed again since: its files now, from this checkout (fetched above, or held from before)
   GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$cur^{commit}" 2>/dev/null || return 2

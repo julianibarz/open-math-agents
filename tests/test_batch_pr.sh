@@ -293,7 +293,8 @@ jq -r .body "$fx/comment.json" | grep -qF 'none merged: its checks need more tim
 # (the same, the pull request's head changed meanwhile: not closed unseen; left open, no comment)
 setup; main0=$(git --git-dir="$fx/origin.git" rev-parse main)
 dl=$(( $(date +%s) + 45 ))
-sed -i "s/ < [0-9]* ));/ < $(( dl - 29 )) ));/" "$fx/slow-reject.sh"
+sed "s/ < [0-9]* ));/ < $(( dl - 29 )) ));/" "$fx/slow-reject.sh" > "$fx/slow-reject.tmp"
+cat "$fx/slow-reject.tmp" > "$fx/slow-reject.sh"   # preserve mode; portable to BSD/GNU sed
 rc=0; SLOW_MOVE_HEAD=1 CHECK="$fx/slow-reject.sh" BATCH_CHECK_MAX=30 BATCH_FULL_WINDOW=40 BATCH_PR_DEADLINE=$dl run || rc=$?
 [[ $rc == 1 && ! -e $fx/comment.json && ! -e $fx/closed ]] && grep -q '#7: no file accepted before the run.s limit, and it changed while it was checked: left open' "$fx/err" ||
   fail "too slow, head moved: rc $rc: $(tail -3 "$fx/err")"

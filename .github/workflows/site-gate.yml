@@ -327,6 +327,7 @@ jobs:
           GATE_MINUTES: ${{ vars.SITE_GATE_MINUTES || '320' }}
         run: |
           set -o pipefail
+          if cmp -s .github/site-rest-fallback <(printf 'on\n'); then export GITHUB_TOKEN="$GH_TOKEN"; fi
           if [[ -n $OMA_WRITER_PG_CA_PEM ]]; then   # (the store's CA, as batch-pr.yml)
             OMA_WRITER_PG_CA_FILE=$(mktemp "$RUNNER_TEMP/oma-writer-ca.XXXXXXXX"); printf '%s\n' "$OMA_WRITER_PG_CA_PEM" > "$OMA_WRITER_PG_CA_FILE"
             export OMA_WRITER_PG_CA_FILE
