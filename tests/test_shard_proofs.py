@@ -5,6 +5,7 @@ from contextlib import contextmanager, redirect_stdout
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -200,7 +201,7 @@ class ShardTests(unittest.TestCase):
         seen = set()
         allowed = {"rev-parse", "symbolic-ref", "ls-tree", "mktree", "commit-tree",
                    "update-ref", "cat-file", "for-each-ref", "merge-base",
-                   "diff-files", "diff-index", "ls-files", "update-index"}
+                   "diff-files", "diff-index", "ls-files", "update-index", "log"}
 
         def audit(git, *args, **kwargs):
             self.assertIn(args[0], allowed)
@@ -271,6 +272,11 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(len(self.repo.entries()), 2)
 
     def test_resume_after_first_batch(self):
+        self.interrupt_after_first_batch()
+        self.assertIn("VERIFIED: 3", self.ok("--apply", "--batch", "1", "--verify"))
+        self.assertEqual(self.repo.git("rev-list", "--count", f"{self.base}..HEAD").strip(), b"3")
+
+    def interrupt_after_first_batch(self):
         original = shard.Git.out
         calls = 0
 
@@ -289,8 +295,45 @@ class ShardTests(unittest.TestCase):
         self.assertNotEqual(interrupted_tip, self.base)
         self.assertEqual(len([p for p in self.repo.entries() if p.startswith("proofs/")
                               and p.count("/") == 1 and p.endswith(".lean")]), 2)
-        self.assertIn("VERIFIED: 3", self.ok("--apply", "--batch", "1", "--verify"))
-        self.assertEqual(self.repo.git("rev-list", "--count", f"{self.base}..HEAD").strip(), b"3")
+
+    def test_resume_and_verify_keep_baseline_across_ordinary_commits(self):
+        self.interrupt_after_first_batch()
+        self.repo.commit(self.repo.entries(), parent=self.repo.tip(), message="ordinary intervening commit\n")
+        output = self.ok("--apply", "--verify")
+        self.assertIn(f"equal baseline {self.base}", output)
+        self.repo.commit(self.repo.entries(), parent=self.repo.tip(), message="ordinary final commit\n")
+        self.assertIn(f"equal baseline {self.base}", self.ok("--verify"))
+
+    def test_partial_resume_rejects_dropped_or_changed_proof_and_reset_baseline(self):
+        self.interrupt_after_first_batch()
+        partial = self.repo.tip()
+        entries = self.repo.entries()
+        migrated = next(p for p in entries if p.startswith("proofs/")
+                        and p.count("/") == 2 and p.endswith(".lean"))
+        for change in ("drop", "change"):
+            with self.subTest(change=change):
+                corrupt = dict(entries)
+                if change == "drop":
+                    del corrupt[migrated]
+                else:
+                    corrupt[migrated] = ("100644", "9" * 40)
+                intervening = self.repo.commit(corrupt, parent=partial)
+                self.fails("--apply", "--verify", contains="logical name/blob/mode mismatch")
+                self.fails("--verify", contains="logical name/blob/mode mismatch")
+                self.fails("--apply", "--base", intervening, contains="differs from")
+        self.repo.commit(entries, parent=partial,
+                         message=f"Shard-Migration: proofs v1\nShard-Base: {partial}\n")
+        self.fails("--apply", contains="conflicting Shard-Base")
+
+    def test_baseline_found_on_second_merge_parent(self):
+        self.interrupt_after_first_batch()
+        partial = self.repo.tip()
+        unrelated = self.repo.commit(self.entries, ref="refs/heads/other", parent=self.base)
+        tree = self.repo.git("rev-parse", partial + "^{tree}").decode().strip()
+        merge = self.repo.git("commit-tree", tree, "-p", unrelated, "-p", partial,
+                              data=b"merge interrupted migration\n").decode().strip()
+        self.repo.git("update-ref", "refs/heads/main", merge)
+        self.assertIn(f"equal baseline {self.base}", self.ok("--apply", "--verify"))
 
     def test_verify_detects_missing_changed_extra_names_and_metadata(self):
         self.ok("--apply")
@@ -339,7 +382,7 @@ class ShardTests(unittest.TestCase):
         original = shard.os.replace
 
         def interrupt(src, dst):
-            if str(src).endswith("index.lock"):
+            if Path(dst).name == "index":
                 raise KeyboardInterrupt()
             return original(src, dst)
 
@@ -368,7 +411,14 @@ class ShardTests(unittest.TestCase):
 
     def test_recovery_refuses_changed_index(self):
         self.current_sparse()
-        with self.repo.in_process(), patch.object(shard.os, "replace", side_effect=KeyboardInterrupt):
+        original = shard.os.replace
+
+        def interrupt(src, dst):
+            if Path(dst).name == "index":
+                raise KeyboardInterrupt()
+            return original(src, dst)
+
+        with self.repo.in_process(), patch.object(shard.os, "replace", interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 shard.main(["--apply", "--batch", "1"])
         index = self.repo.path / ".git/index"
@@ -376,6 +426,104 @@ class ShardTests(unittest.TestCase):
         changed = index.read_bytes()
         self.fails("--apply", contains="dirty or diverged")
         self.assertEqual(index.read_bytes(), changed)
+
+    def test_sparse_publication_interruptions_at_every_step(self):
+        self.current_sparse()
+        index = self.repo.path / ".git/index"
+        original_index = index.read_bytes()
+        visited = set()
+
+        def trace(frame, event, arg):
+            if event == "line" and frame.f_code is shard.Worktree.publish.__code__:
+                visited.add(frame.f_lineno)
+            return trace
+
+        with self.repo.in_process():
+            previous_trace = sys.gettrace()
+            try:
+                sys.settrace(trace)
+                shard.main(["--apply", "--batch", "256"])
+            finally:
+                sys.settrace(previous_trace)
+
+        # A fresh process stops before each executed publication line. Hard
+        # exits bypass finally; partial writes also exercise interruption *in*
+        # index copying and JSON serialization, not just between operations.
+        probe = r'''
+import contextlib, os, runpy, sys
+from pathlib import Path
+module = runpy.run_path(sys.argv[1])
+point, mode = sys.argv[2:]
+def stop():
+    if mode == "kill":
+        os._exit(130)
+    raise KeyboardInterrupt()
+original_open = Path.open
+@contextlib.contextmanager
+def interrupted_open(path, *args, **kwargs):
+    with original_open(path, *args, **kwargs) as stream:
+        selected = (path.parent.name == "shard-proofs-prepare" and
+                    ((point == "copy" and path.name == "index" and args == ("xb",)) or
+                     (point == "journal" and path.name == "journal.json")))
+        if selected:
+            class PartialWriter:
+                def write(self, data):
+                    stream.write(data[:max(1, len(data) // 2)])
+                    stream.flush()
+                    stop()
+            yield PartialWriter()
+        else:
+            yield stream
+def trace(frame, event, arg):
+    if (event == "line" and frame.f_code is module["Worktree"].publish.__code__
+            and str(frame.f_lineno) == point):
+        stop()
+    return trace
+Path.open = interrupted_open
+sys.settrace(trace)
+try:
+    module["main"](["--apply", "--batch", "256"])
+except KeyboardInterrupt:
+    sys.exit(130)
+sys.exit("interruption point was not reached")
+'''
+        for mode in ("interrupt", "kill"):
+            for point in [*sorted(visited), "copy", "journal"]:
+                with self.subTest(mode=mode, point=point):
+                    self.repo.git("update-ref", "refs/heads/main", self.base)
+                    index.write_bytes(original_index)
+                    result = subprocess.run([sys.executable, "-I", "-c", probe, str(SCRIPT), str(point), mode],
+                                            cwd=self.repo.path, env=self.repo.env,
+                                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+                    self.assertIn(f"equal baseline {self.base}", self.ok("--apply", "--verify", "--batch", "256"))
+                    self.assertEqual(self.repo.git("status", "--porcelain"), b"")
+                    for name in ("index.lock", "shard-proofs-journal.json", "shard-proofs-prepare"):
+                        self.assertFalse((self.repo.path / ".git" / name).exists(), name)
+
+    def test_unowned_index_lock_is_preserved(self):
+        self.current_sparse()
+        lock = self.repo.path / ".git/index.lock"
+        lock.write_bytes(b"another Git writer")
+        self.fails("--apply", contains="File exists")
+        self.assertEqual(lock.read_bytes(), b"another Git writer")
+        self.assertFalse((self.repo.path / ".git/shard-proofs-prepare").exists())
+
+    def test_legacy_publication_journal_recovers(self):
+        self.current_sparse()
+        index = self.repo.path / ".git/index"
+        original_index = index.read_bytes()
+        self.ok("--apply", "--batch", "256")
+        new = self.repo.tip()
+        prepared_index = index.read_bytes()
+        index.write_bytes(original_index)
+        (self.repo.path / ".git/index.lock").write_bytes(prepared_index)
+        state = dict(ref="refs/heads/main", kind="proofs", old=self.base, new=new,
+                     old_index=hashlib.sha256(original_index).hexdigest(),
+                     new_index=hashlib.sha256(prepared_index).hexdigest())
+        (self.repo.path / ".git/shard-proofs-journal.json").write_text(json.dumps(state))
+        self.assertIn("Recovered interrupted", self.ok("--apply", "--verify"))
+        self.assertEqual(self.repo.git("status", "--porcelain"), b"")
 
     def test_dirty_worktree_index_and_untracked_refused(self):
         self.current_sparse()
@@ -387,6 +535,36 @@ class ShardTests(unittest.TestCase):
         self.repo.git("read-tree", "--reset", "-u", "HEAD")
         (self.repo.path / "untracked.txt").write_text("untracked")
         self.fails("--apply", contains="untracked")
+
+    def test_untracked_files_outside_current_directory_refused(self):
+        self.current_sparse()
+        subdir = self.repo.path / "subdir"
+        subdir.mkdir()
+        (self.repo.path / "untracked.txt").write_text("untracked")
+        with self.repo.in_process():
+            os.chdir(subdir)
+            with self.assertRaisesRegex(shard.MigrationError, "untracked"):
+                shard.main(["--apply"])
+        self.assertEqual(self.repo.tip(), self.base)
+
+    def test_apply_requires_exact_direct_branch_before_objects_or_recovery(self):
+        self.current_sparse()
+        self.repo.git("branch", "-M", "Main")
+        self.repo.git("symbolic-ref", "refs/heads/alias", "refs/heads/Main")
+        original = shard.Git.out
+        for ref in ("main", "MAIN", "refs/heads/main", "Main~1", "Main@{0}", "M*", "alias"):
+            with self.subTest(ref=ref):
+                with self.repo.in_process(), patch.object(shard.Worktree, "recover") as recover:
+                    def no_objects(git, *args, **kwargs):
+                        self.assertNotIn(args[0], ("mktree", "commit-tree", "update-ref"))
+                        return original(git, *args, **kwargs)
+                    with patch.object(shard.Git, "out", no_objects):
+                        with self.assertRaisesRegex(shard.MigrationError, "exact|symbolic"):
+                            shard.main(["--apply", "--ref", ref])
+                    recover.assert_not_called()
+                self.assertEqual(self.repo.tip(), self.base)
+        self.ok("--apply", "--ref", "refs/heads/Main", "--verify")
+        self.assertEqual(self.repo.git("status", "--porcelain"), b"")
 
     def test_other_ref_leaves_current_branch_and_index_untouched(self):
         self.current_sparse()
@@ -451,12 +629,70 @@ class ShardTests(unittest.TestCase):
                 shard.main(["--apply"])
         self.assertEqual(self.repo.tip(), other)
 
+    def test_sparse_compare_and_swap_failure_releases_owned_lock(self):
+        self.current_sparse()
+        other = self.repo.commit(self.entries, ref="refs/heads/concurrent", parent=self.base)
+        original = shard.Git.out
+        index = (self.repo.path / ".git/index").read_bytes()
+
+        def race(git, *args, **kwargs):
+            if args[:2] == ("update-ref", "--no-deref"):
+                original(git, "update-ref", "refs/heads/main", other)
+            return original(git, *args, **kwargs)
+
+        with self.repo.in_process(), patch.object(shard.Git, "out", race):
+            with self.assertRaisesRegex(shard.MigrationError, "update-ref failed"):
+                shard.main(["--apply"])
+        self.assertEqual(self.repo.tip(), other)
+        self.assertEqual((self.repo.path / ".git/index").read_bytes(), index)
+        for name in ("index.lock", "shard-proofs-journal.json", "shard-proofs-prepare"):
+            self.assertFalse((self.repo.path / ".git" / name).exists())
+        self.assertIn("VERIFIED: 3", self.ok("--apply", "--verify"))
+
     def test_concurrent_migration_is_refused(self):
         with self.repo.in_process(), shard.apply_lock(shard.Git()):
             result = self.repo.run("--apply")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("another migration is running", result.stderr)
         self.assertEqual(self.repo.tip(), self.base)
+
+    def test_inflight_git_child_retains_lock_after_parent_is_killed(self):
+        import fcntl
+
+        self.current_sparse()
+        probe = r'''
+import runpy, subprocess, sys
+module = runpy.run_path(sys.argv[1])
+git = module["Git"]()
+with module["apply_lock"](git):
+    def started(command, *, input=None, **kwargs):
+        child = subprocess.Popen(command, **kwargs)
+        print("ready", flush=True)
+        stdout, stderr = child.communicate(input)
+        return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+    subprocess.run = started
+    # Block in a real Git child on inherited stdin until the test closes it.
+    git.run("hash-object", "--stdin")
+'''
+        parent = subprocess.Popen([sys.executable, "-I", "-c", probe, str(SCRIPT)],
+                                  cwd=self.repo.path, env=self.repo.env,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertEqual(parent.stdout.readline(), b"ready\n")
+            parent.kill()
+            parent.wait(timeout=5)
+            self.fails("--apply", contains="another migration is running")
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=5)
+            parent.stdin.close()
+            parent.stdout.close()
+            parent.stderr.close()
+        # The Git child exits at EOF, releasing the inherited advisory lock.
+        with (self.repo.path / ".git/shard-proofs.lock").open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        self.assertIn("VERIFIED: 3", self.ok("--apply", "--verify"))
 
     def test_batch_limits_and_detached_apply(self):
         for value in ("0", "257", "-1", "no"):

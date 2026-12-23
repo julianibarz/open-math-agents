@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -26,6 +27,7 @@ class MigrationError(Exception):
 
 class Git:
     def __init__(self):
+        self.lock_fd = None
         self.env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="",
                         GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
                         GIT_NO_REPLACE_OBJECTS="1")
@@ -34,7 +36,8 @@ class Git:
         result = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
              "-c", "commit.gpgSign=false", *args], input=data,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or self.env)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or self.env,
+            pass_fds=() if self.lock_fd is None else (self.lock_fd,))
         if check and result.returncode:
             # Do not echo arbitrary hook/config/remote output into reports.
             raise MigrationError(f"git {args[0]} failed (exit {result.returncode}); "
@@ -206,23 +209,33 @@ def migrated_tree(git, snapshot, kind, buckets):
 
 
 def recorded_base(git, tip, kind):
-    # Commit metadata only: never use cat-file on a blob.
-    message = git.out("cat-file", "commit", tip).split(b"\n\n", 1)[1]
-    lines = message.decode("utf-8", "replace").splitlines()
-    if f"Shard-Migration: {kind} v1" not in lines:
-        return None
-    bases = [line.removeprefix("Shard-Base: ") for line in lines
-             if line.startswith("Shard-Base: ")]
-    if len(bases) != 1 or len(bases[0]) not in (40, 64) or any(
-            c not in "0123456789abcdef" for c in bases[0]):
-        raise MigrationError("invalid Shard-Base migration trailer")
-    return bases[0]
+    # Search ancestry, including across ordinary commits and merges. A later
+    # trailer must never reset an interrupted migration's original baseline.
+    marker = f"Shard-Migration: {kind} v1"
+    commits = git.out("log", "--format=%H", "--fixed-strings", "--grep=" + marker,
+                      tip, "--").decode().splitlines()
+    recorded = set()
+    for commit in commits:
+        # Commit metadata only: never use cat-file on a blob.
+        message = git.out("cat-file", "commit", commit).split(b"\n\n", 1)[1]
+        lines = message.decode("utf-8", "replace").splitlines()
+        if marker not in lines:
+            continue
+        bases = [line.removeprefix("Shard-Base: ") for line in lines
+                 if line.startswith("Shard-Base: ")]
+        if len(bases) != 1 or len(bases[0]) not in (40, 64) or any(
+                c not in "0123456789abcdef" for c in bases[0]):
+            raise MigrationError("invalid Shard-Base migration trailer")
+        recorded.add(bases[0])
+    if len(recorded) > 1:
+        raise MigrationError("conflicting Shard-Base migration trailers")
+    return next(iter(recorded), None)
 
 
 def working_clean(git):
     if git.run("diff-files", "--quiet", "--ignore-submodules=none", check=False).returncode:
         raise MigrationError("dirty worktree; tracked files differ from the index")
-    if git.out("ls-files", "--others", "--exclude-standard", "-z"):
+    if git.out("ls-files", "--others", "--exclude-standard", "-z", "--", ":/"):
         raise MigrationError("dirty worktree; untracked files are present")
 
 
@@ -254,6 +267,20 @@ class Worktree:
         self.index = Path(git.out("rev-parse", "--git-path", "index").decode().strip()).resolve()
         self.lock = Path(str(self.index) + ".lock")
         self.journal = self.index.with_name("shard-proofs-journal.json")
+        self.preparation = self.index.with_name("shard-proofs-prepare")
+        self.owner = self.preparation / "lock"
+        self.prepared = self.preparation / "index"
+
+    def owns_lock(self):
+        return self.lock.exists() and self.owner.exists() and self.lock.samefile(self.owner)
+
+    def discard_preparation(self):
+        # The hard link proves ownership even after a kill before journaling.
+        # Never remove an unrelated Git writer's index.lock.
+        if self.owns_lock():
+            self.lock.unlink()
+        if self.preparation.exists():
+            shutil.rmtree(self.preparation)
 
     def guard(self, tip, moving=True):
         if self.git.oid(self.ref) != tip:
@@ -278,6 +305,9 @@ class Worktree:
 
     def recover(self):
         if not self.journal.exists():
+            if self.preparation.exists():
+                self.discard_preparation()
+                print("Recovered interrupted index preparation.")
             return
         state = json.loads(self.journal.read_text())
         keys = {"ref", "kind", "old", "new", "old_index", "new_index"}
@@ -295,11 +325,18 @@ class Worktree:
                 (tip == state["new"] and current in (state["old_index"], state["new_index"]))):
             raise MigrationError("dirty or diverged ref/index during recovery; no state overwritten")
         working_clean(self.git)
+        # Older versions prepared directly in index.lock; retain recovery for
+        # their complete journals, but do not guess ownership of stale locks.
+        prepared = self.prepared if self.preparation.exists() else self.lock
+        if self.preparation.exists() and self.lock.exists() and not self.owns_lock():
+            raise MigrationError("index lock changed; recovery stopped")
         if tip == state["new"] and current == state["old_index"]:
-            if file_digest(self.lock) != state["new_index"]:
+            if file_digest(prepared) != state["new_index"]:
                 raise MigrationError("prepared index missing or changed; recovery stopped")
-            os.replace(self.lock, self.index)
-        if self.lock.exists():
+            os.replace(prepared, self.index)
+        if self.preparation.exists():
+            self.discard_preparation()
+        elif self.lock.exists():
             if file_digest(self.lock) != state["new_index"]:
                 raise MigrationError("index lock changed; recovery stopped")
             self.lock.unlink()
@@ -311,12 +348,15 @@ class Worktree:
         if not self.active:
             self.git.out("update-ref", "--no-deref", self.ref, new, old)
             return
-        # Populate an alternate index under the real index lock. No worktree
-        # materialization, read-tree -u, blob lookup, or checkout is involved.
-        with self.lock.open("xb") as stream:
-            stream.write(self.index.read_bytes())
+        # Publish an owned hard-link lock before copying. Git may replace the
+        # alternate index during preparation without losing lock ownership.
         try:
-            env = dict(self.git.env, GIT_INDEX_FILE=str(self.lock))
+            self.preparation.mkdir()
+            self.owner.touch(exist_ok=False)
+            os.link(self.owner, self.lock)
+            with self.prepared.open("xb") as stream:
+                stream.write(self.index.read_bytes())
+            env = dict(self.git.env, GIT_INDEX_FILE=str(self.prepared))
             rows = []
             targets = []
             for name in names:
@@ -333,17 +373,27 @@ class Worktree:
                 raise MigrationError("prepared index does not match the migration tree")
             self.guard(old)
             state = dict(ref=self.ref, kind=self.kind, old=old, new=new,
-                         old_index=file_digest(self.index), new_index=file_digest(self.lock))
-            with self.journal.open("x") as stream:
+                         old_index=file_digest(self.index), new_index=file_digest(self.prepared))
+            with self.prepared.open("rb") as stream:
+                os.fsync(stream.fileno())
+            pending_journal = self.preparation / "journal.json"
+            with pending_journal.open("x") as stream:
                 json.dump(state, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
-            self.git.out("update-ref", "--no-deref", self.ref, new, old)
-            os.replace(self.lock, self.index)
+            os.replace(pending_journal, self.journal)
+            try:
+                self.git.out("update-ref", "--no-deref", self.ref, new, old)
+            except MigrationError:
+                if self.git.oid(self.ref) != new:
+                    self.journal.unlink()
+                raise
+            os.replace(self.prepared, self.index)
+            self.lock.unlink()
             self.journal.unlink()
         finally:
             if not self.journal.exists():
-                self.lock.unlink(missing_ok=True)
+                self.discard_preparation()
 
 
 def batch_size(value):
@@ -355,8 +405,8 @@ def batch_size(value):
 
 @contextmanager
 def apply_lock(git):
-    # Unlike an index.lock left behind by a crash, an advisory lock is released
-    # by the OS when the process dies. Never recover another live run's journal.
+    # Keep the lock in in-flight Git children too: a killed parent must not allow
+    # recovery while its update-index/update-ref subprocess is still running.
     try:
         import fcntl
     except ImportError as error:
@@ -367,9 +417,11 @@ def apply_lock(git):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise MigrationError("another migration is running in this worktree") from error
+        git.lock_fd = stream.fileno()
         try:
             yield
         finally:
+            git.lock_fd = None
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
@@ -405,6 +457,10 @@ def execute(args, git):
             ref = "refs/heads/" + ref
         if not ref.startswith("refs/heads/"):
             raise MigrationError("--apply only updates existing local branches under refs/heads/")
+        if git.out("for-each-ref", "--format=%(refname)", "--", ref).decode().splitlines() != [ref]:
+            raise MigrationError("--apply requires an exact, unambiguous existing local branch name")
+        if git.out("symbolic-ref", "-q", ref, check=False).strip():
+            raise MigrationError("--apply refuses symbolic target refs")
         worktree = Worktree(git, ref, args.kind)
         worktree.recover()
     tip = git.oid(ref)

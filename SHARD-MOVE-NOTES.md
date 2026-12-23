@@ -39,7 +39,10 @@ python3 -I tools/shard_proofs.py --verify --ref migration-branch --base PRE_MOVE
   create no commit. `--batch 256` requests one commit for all remaining buckets.
 - `--ref` defaults to `HEAD`. Dry-run accepts a commit/tree-ish resolving to a
   commit; apply accepts only an existing direct local branch. Detached HEAD is
-  read-only unless an explicit local branch is supplied.
+  read-only unless an explicit local branch is supplied. Apply requires an exact,
+  case-sensitive full refname match after expanding a short branch name; case
+  variants, ambiguous patterns, revision expressions and symbolic aliases fail
+  before recovery or tree/commit creation.
 - `--list-moves` and `--verify` default to off. Structural, collision and
   name/blob/mode conservation checks always run during apply, including a final
   check of the published ref. `--verify` additionally reports the attestation.
@@ -65,12 +68,15 @@ retain their exact IDs.
 
 Each batch commit names its hex range and has `Shard-Migration: <kind> v1`,
 `Shard-Base: <original-commit>` and `Shard-Buckets:` trailers. Resume recognizes
-the current tree and retains the original baseline from the tip's trailer.
+the current tree and retains the original baseline from migration trailers
+throughout the tip's ancestry, including across ordinary commits and merges.
+Conflicting recorded baselines fail closed; a later trailer cannot reset the
+baseline to a partially migrated tree.
 Verification compares the complete logical-name/blob/mode mapping, requires
 zero flat Lean entries, and checks metadata and all other root paths against
 that baseline. Thus an accidental omission, extra logical name or changed blob
 cannot pass. Explicit `--base` must be an ancestor and agree with any recorded
-baseline. If the current tip has no migration trailer, standalone verification
+baseline. If no ancestor records a migration baseline, standalone verification
 requires `--base`; it does not claim to verify historical blob identity against
 the current tree itself. A new apply starting from a mixed layout includes
 already sharded names in its baseline.
@@ -80,7 +86,8 @@ branches checked out in another worktree, and target refs behind or diverged
 from their locally recorded upstream. No upstream fetch occurs; remote state
 cannot be assessed offline. Ref movement during a run fails the atomic old-OID
 check. Intervening changes that disagree with a recorded baseline also fail
-verification; pause other writers for the migration.
+verification; pause other writers for the migration. Untracked-file checks cover
+the entire worktree even when invoked from a subdirectory.
 
 For a checked-out target branch, exclude the **entire selected directory** from
 the working tree with sparse checkout before applying. The script refuses a
@@ -90,14 +97,22 @@ and verifies the prepared index against the new commit before publication.
 A bare repository or an unchecked-out `--ref` needs no index update.
 
 A process lock prevents concurrent migration/recovery in the same worktree.
-A journal beside the index recovers interruptions immediately before or after
-ref publication; re-run the same `--apply --kind ... --ref ...` command. Completed
-batches remain committed, pending ranges continue, and a completed tree creates
-no further commits. Recovery refuses externally changed refs/indexes. A hard
-kill during index preparation before the journal is written can leave Git's
-ordinary `index.lock`; inspect it and ensure no writer is active before removing
-a stale lock. Torn journals fail closed. The tool never guesses ownership of an
-unrecognized lock or overwrites conflicting recovery state.
+Git subprocesses inherit that lock, preventing recovery while an in-flight Git
+command whose parent was killed is still running.
+Index preparation uses a private `shard-proofs-prepare/` directory beside the
+index. Its ownership marker is hard-linked to `index.lock` before copying the
+index, so recovery can safely discard an interrupted copy or Git index update
+even after abrupt process exit. The completed index and journal are flushed;
+the journal is installed by atomic rename before ref publication. Partial journal
+writes remain private and are discarded during recovery. A synchronous failed
+ref compare-and-swap releases the owned lock when the new tip was not published.
+
+Re-run the same `--apply --kind ... --ref ...` command to recover. Completed batches
+remain committed, pending ranges continue, and a completed tree creates no
+further commits. Recovery refuses externally changed published refs/indexes and
+never removes another writer's lock. Complete journals from the previous script
+version remain recoverable. Legacy unjournaled locks or torn legacy journals
+still require manual inspection; ownership of such state cannot be inferred.
 
 ## Real HEAD dry-run (2026-12-23)
 
@@ -106,7 +121,7 @@ Exit status: **0**. Only tree/commit identifiers and tree entries were needed.
 
 | Measurement | Result |
 | --- | ---: |
-| HEAD | `dc3e4257183b25cb8707272623ff7f855c0c03b8` |
+| HEAD | `b582acc31bb967b33eb462928d353926016307c5` |
 | Logical names / flat `.lean` files | 81,132 |
 | Planned moves | 81,132 |
 | Already sharded | 0 |
@@ -123,18 +138,25 @@ the design note's 81,000-proof measurement. No real migration was applied.
 
 ## Offline validation
 
-`python3 -I tests/test_shard_proofs.py -v`: **28 tests passed**. Coverage includes
+`python3 -I tests/test_shard_proofs.py`: **38 tests passed**. Coverage includes
 read-only reports, collisions, identical duplicates, exact batch order, complete
 and partial reruns, interruption before/after ref publication, altered-index
 recovery refusal, concurrent migration/ref races, verification corruption,
 README/metadata preservation, full dotted/reduction stems, UTF-8 names,
 independent kinds, sparse index cleanliness, other refs, dirty/diverged refusal,
 missing blobs in a partial repository, and an audited Git-plumbing command list.
-All synthetic repositories are disposable temporary directories.
+Round 2 adds KeyboardInterrupt and abrupt-exit probes at every executed
+publication line, partial index-copy and journal-write interruptions, recovery
+of legacy journals, lock retention by an in-flight Git child after its parent is
+killed, preservation of unrelated locks, sparse compare-and-swap
+failure cleanup, original-baseline recovery across ordinary commits and merges,
+rejection of dropped/changed proofs and reset baselines, exact-case/direct-ref
+checks, and repository-wide untracked-file checks from a subdirectory. All
+synthetic repositories are disposable temporary directories.
 
-Python syntax compilation and whitespace checks passed. No dependency installs
+Python AST syntax and `git diff --check` checks passed. No dependency installs
 were performed. TypeScript/site and Lean checks were not run for this Python-only
-change; their dependencies/toolchains were not installed. No Bash/Node source
+change. No Bash/Node source
 changed, so unrelated Bash/Node suites were not run. No requested Python check
 remains blocked.
 
