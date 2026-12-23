@@ -216,8 +216,8 @@ ARCHIVE_FAILS=1 RETRY_AFTER="$retry_date" checkout || fail 'bootstrap Retry-Afte
 awk '$1 < 160 || $1 > 180 {exit 1}' "$T/waits" || fail 'bootstrap Retry-After date ignored'; clean_bootstrap
 GITHUB_WORKSPACE=$T/refused-work; export GITHUB_WORKSPACE; mkdir "$GITHUB_WORKSPACE"
 ARCHIVE_FAILS=4 RETRY_AFTER=999999 checkout && fail 'bootstrap accepted exhausted retries'; no_fetch
-[[ $(grep -c /tarball/ "$T/calls") == 4 && $(wc -l < "$T/waits") == 3 && -z $(ls -A "$GITHUB_WORKSPACE") ]] || fail 'bootstrap exhaustion budget/workspace'
-awk '$1 != 240 {exit 1}' "$T/waits" || fail 'bootstrap Retry-After not capped'
+# (a Retry-After longer than a try may wait stops at once: never a retry before GitHub's time)
+[[ $(grep -c /tarball/ "$T/calls") == 1 && ! -s $T/waits && -z $(ls -A "$GITHUB_WORKSPACE") ]] || fail 'bootstrap long Retry-After budget/workspace'
 GITHUB_WORKSPACE=$T/workspace; export GITHUB_WORKSPACE
 checkout || fail 'bootstrap for stale tree'
 # Real blobless clones, then an unreachable origin. Trace2 observes internal fetch children as well as the shim.
@@ -262,8 +262,7 @@ retry_date=$(python3 -I -c 'import email.utils,time; print(email.utils.formatdat
 clone_at "$base"; ARCHIVE_FAILS=1 RETRY_AFTER="$retry_date" tree_step || fail 'stale Retry-After date'; no_fetch
 awk '$1 < 160 || $1 > 180 {exit 1}' "$T/waits" || fail 'stale Retry-After date ignored'
 clone_at "$base"; ARCHIVE_FAILS=4 RETRY_AFTER=999999 tree_step && fail 'stale accepted exhausted retries'; no_fetch
-[[ $(wc -l < "$T/calls") == 4 && $(wc -l < "$T/waits") == 3 && ! -e $WS/statements ]] || fail 'stale exhaustion budget/workspace'
-awk '$1 != 240 {exit 1}' "$T/waits" || fail 'stale Retry-After not capped'
+[[ $(wc -l < "$T/calls") == 1 && ! -s $T/waits && ! -e $WS/statements ]] || fail 'stale long Retry-After budget/workspace'
 # Default fill remains exactly one try for other callers.
 clone_at "$base"
 ARCHIVE_FAILS=4 GITHUB_SHA=$base bash "$here/.github/read_tree.sh" fill "$WS" > "$T/out" 2>&1 && fail 'default fill accepted refusal'

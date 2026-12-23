@@ -263,7 +263,7 @@ jobs:
           config = 'header = "Authorization: Bearer %s"\n' % token.replace('\\', '\\\\').replace('"', '\\"')
           base = os.environ["GITHUB_API_URL"].rstrip('/') + '/repos/' + os.environ["GITHUB_REPOSITORY"]
           def get(path, target, seconds=60):
-              # Four bounded tries. No curl retry loop: Retry-After (seconds or HTTP date) is capped here.
+              # Four bounded tries. No curl retry loop: Retry-After (seconds or HTTP date) is a floor; over 240 s stops.
               headers = scratch / 'headers'
               for attempt in range(4):
                   headers.write_bytes(b'')
@@ -279,7 +279,8 @@ jobs:
                       value = values[-1].strip()
                       try:
                           after = int(value) if value.isdigit() else email.utils.parsedate_to_datetime(value).timestamp() - time.time()
-                          delay = min(240, max(delay, after))
+                          if after > 240: result.check_returncode()   # (a longer wait asked: stop, never retry early)
+                          delay = max(delay, after)
                       except (ValueError, TypeError, OverflowError): pass
                   print('REST read refused (try %d/4); retry in %.1f s' % (attempt + 1, delay), flush=True)
                   subprocess.run(['sleep', str(delay)], check=True)

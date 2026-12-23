@@ -17,7 +17,7 @@
 #                                commit and its folders already. Nothing else of the repository changes. Exit 1: not read.
 #   read_tree.sh fill-retry REPOSITORY
 #                                setup only: fill with four archive download tries, 30-240 s jittered waits, Retry-After
-#                                honoured up to 240 s. No Git fallback. Other modes retain their existing retry policy.
+#                                honoured (a longer one stops the read). No Git fallback. Other modes retain their existing retry policy.
 #   read_tree.sh sparse [COMMIT [DEPTH]]
 #                                two Git reads: the commit and its folders, then the files that $PATTERNS (sparse-checkout
 #                                lines) selects, all at once. The files are written to the current directory.
@@ -167,7 +167,8 @@ if values:
     value = values[-1].strip()
     try:
         after = int(value) if value.isdigit() else email.utils.parsedate_to_datetime(value).timestamp() - time.time()
-        delay = min(240, max(delay, after))
+        if after > 240: sys.exit(1)   # (asked to wait longer than a try may: stop, never retry early)
+        delay = max(delay, after)
     except (ValueError, TypeError, OverflowError): pass
 print(delay)
 PYTHON
