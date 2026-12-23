@@ -10,18 +10,32 @@ back with the queue's `mirrored` action (the site then sets `mirror_state = 'don
 Mirroring never changes credit or points and never rewrites the receipt chain. It copies bytes the site has already
 decided on and reports where they are.
 
-## Already-proved queue blocker
+## Already-proved requeue and credit
 
-The exact-parent recheck is ported, but this main has **no action that can requeue or reject an accepted
-pending row**. `report` updates only `claimed` rows; `release` handles only quarantine; `mirrored`
-requires landed bytes. The other branch's `mirror_requeue` belongs to its credit-final changes and is
-not implemented here. No credit changes or unsupported successful queue reports were ported.
+An exact-parent recheck hit is never landed. The mirror calls `mirror_requeue` with
+`already_proved:<detail>`; the site returns the matching acceptance to state `queued`, clears its
+pending mirror state and accept reservation, restores one attempt (minimum zero), and stores the
+queue reason `already proved: <detail>`. A live-lane skip mark sends it to the normal GitHub lanes
+instead of immediately repeating the same acceptance.
 
-A definitive hit is skip-listed as `already_proved:<detail>`, never included in a landing, and recorded
-with seq/path/blob/reason/main in `$BC/mirror.already-proved.jsonl`. It emits an error, resets the cursor,
-and exits 5; subsequent passes revalidate the signed row and rerun the exact-parent gate before retrying the report, even for cached skips. This is **not**
-a successful requeue: the site row remains pending until an accepted-row skip/requeue contract is added.
-Do not enable this as a completed already-proved fix before that site transition is implemented.
+The report echoes the acceptance identity from `mirror_pending` (claim, signed hz1 key/counter and
+acceptance time). All comparisons and writes share one D1 transaction. A duplicate report, a report
+for an older acceptance of the same seq, or a report after a completed mirror changes nothing.
+The reason and identity are saved in `$BC/mirror.already-proved.jsonl`. Reports use `queue_api`'s three
+attempts with 5/10-second backoff. Failure keeps the row out of the landing, resets the cursor and
+exits 5; the next pass retries the saved report for that exact identity, even if main changed again.
+A newer acceptance must receive its own recheck. A successful report removes the row from mirror pending.
+
+**Credit on this main stays governed by acceptance, not mirroring.** `acceptCreditStmts` sets
+`credit = 'owed'` and `landed_at` at acceptance, before bytes land. There is no automatic revocation
+policy (`lib/acceptshadow.ts` explicitly forbids one). Requeue preserves `credit`, `credit_due`,
+`landed_at`, `landed_sha`, the credit audit (`sub_accept_double`) and any points already granted.
+The existing `owed()` and `credit()` state gates select only `accepted`/`landed`, and the verdict gate
+refuses queued rows: after requeue an unpaid credit label remains stored but is no longer swept or
+finalized while queued. Already-granted credit is not clawed back; credit already in flight may have
+been granted before the transition. Any later claim/landing follows main's existing behavior.
+The other team must decide whether a different policy is wanted; this port adds none of the
+credit-final-at-mirror changes.
 
 ## Go-live preconditions
 
@@ -38,7 +52,7 @@ separate go-live requirement. Before enabling credit or the mirror:
 
 ## Queue actions (app/api/queue; batch-pr.yml's OIDC token on main, like every lane action)
 
-Implemented in `app/api/queue/route.ts` (`lib/submitstore.ts` `mirrorPending`, `mirrored`). Both actions answer only
+Implemented in `app/api/queue/route.ts` (`lib/submitstore.ts` `mirrorPending`, `mirrored`, `mirrorRequeue`). All three actions answer only
 while `OMA_ACCEPT_CREDIT` is `1` and the kill switch is off.
 
 `mirror_pending {limit, after?}` (read only) returns:
@@ -47,6 +61,8 @@ while `OMA_ACCEPT_CREDIT` is `1` and the kill switch is off.
 {"ok": true, "more": false,
  "files": [{"seq": 1, "path": "proofs/x.lean", "sha256": "<hex64>", "gitBlob": "<hex40>", "content": "<the file>",
             "acceptedAt": "2026-12-18T20:00:00.000Z", "envCommit": "<hex40 or null>",
+            "acceptance": {"seq": 1, "claim": "<claim or null>", "hzKeyId": "<key or null>", "hzSeq": 12,
+                           "acceptedAt": "2026-12-18T20:00:00.000Z"},
             "receipt": {"record": "<canonical JSON string>", "sig": "<base64>", "key_id": "<id>"}}]}
 ```
 
@@ -67,7 +83,13 @@ receipt numbers, so `ACCEPT_MIRROR_MAX` is capped at 2000. It is idempotent (onl
   looked.
 - `lagSeconds` is `{min, median, max, n}`: the time in seconds from `accepted_at` until the file was on main.
 
-**Kill switch.** The site refuses both actions with HTTP 409:
+`mirror_requeue {seqs, acceptances, reason}` returns `{ok, updated}`. Echo each `acceptance` object
+in `seqs` order (1–2000 rows); do not reconstruct identities from current rows. `reason` is a nonempty
+string of at most 240 characters. Legacy nullable identity fields are compared exactly too.
+Only matching `accepted`/`pending` rows change. Authentication is identical to `mirrored`:
+`batch-pr.yml` OIDC is allowed; an accept-lane bearer key alone cannot call either action.
+
+**Kill switch.** The site refuses all three actions with HTTP 409:
 
 - `accept_killed` when `OMA_ACCEPT_KILL` is `1` or the D1 kill row (`sub_meta 'accept_kill'`, set by a re-check
   mismatch) is present;
@@ -152,7 +174,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      20-character shortening rule. Exact-path tree queries identify incumbents; only length checks
      fetch incumbent bytes. Missing/unreadable inputs hold. Identical already-present bytes keep
      the existing recovery/report path; shorter replacements keep the existing conflict policy.
-     A changed LIVE rebuilds the plan and reruns the check. Hits use the blocked-report behavior above.
+     A changed LIVE rebuilds the plan and reruns the check. Hits use the identity-bound requeue above.
    - **Batch additions:** compare every candidate's watched paths/modules with the **whole batch's additions**,
      including when the candidate's own bytes are already on main. Hold affected dependents and rebuild the
      add/report lists before writing the commit. For example, a proof of `demo-id` cannot land or be reported

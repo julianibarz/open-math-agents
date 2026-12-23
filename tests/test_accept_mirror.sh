@@ -84,7 +84,7 @@ row() {
   if [[ ${NOSIGN:-0} != 1 ]]; then printf '%s' "$rec" > "$fx/rec"; sig=$(openssl pkeyutl -sign -inkey "$KEY" -rawin -in "$fx/rec" | base64 -w0); fi
   jq -nc --argjson q "$seq" --arg p "$p" --rawfile c "$fx/c.tmp" --arg b "$b" --arg s "$s" --arg r "$rec" --arg g "$sig" --arg k "$KID" \
     --arg at "$(date -u -d "@$(( $(date +%s) - ${AGO:-60} ))" +%Y-%m-%dT%H:%M:%S.000Z)" \
-    '{seq: $q, path: $p, sha256: $s, gitBlob: $b, content: $c, acceptedAt: $at, envCommit: null, receipt: {record: $r, sig: $g, key_id: $k}}' | jq -c "$rf" >> "$fx/rows"
+    '{seq: $q, path: $p, sha256: $s, gitBlob: $b, content: $c, acceptedAt: $at, envCommit: null, acceptance: {seq: $q, claim: "fixture-claim", hzKeyId: $k, hzSeq: $q, acceptedAt: $at}, receipt: {record: $r, sig: $g, key_id: $k}}' | jq -c "$rf" >> "$fx/rows"
 }
 publish() { jq -sc '.' "$fx/rows" > "$MOCK_SITE/mirror_pending.json"; }
 run() { RC=0; WS="$fx/ws" BC="$fx/bc" SITE_ACCEPT_MIRROR=${FLAG-1} timeout 120 bash "$fx/repo/tools/accept_mirror.sh" "$@" > "$fx/out" 2> "$fx/err" || RC=$?; }
@@ -109,20 +109,33 @@ if args and args[-1] == 'https://mirror.site.test/api/queue':
     action = body['action']
     with (site / 'requests.log').open('a') as f:
         f.write(json.dumps(dict(body, method='POST')) + '\n')
+    status = '200'
+    requeued = json.loads((site / 'mirror_identities.done').read_text()) if (site / 'mirror_identities.done').exists() else []
     if action == 'mirror_pending':
         done = set((site / 'mirrored.done').read_text().split()) if (site / 'mirrored.done').exists() else set()
         rows = sorted((r for r in json.loads((site / 'mirror_pending.json').read_text())
-                       if str(r['seq']) not in done and r['seq'] > (body.get('after') or 0)), key=lambda r: r['seq'])
+                       if str(r['seq']) not in done and r.get('acceptance') not in requeued and r['seq'] > (body.get('after') or 0)), key=lambda r: r['seq'])
         limit = body['limit']
         response = dict(ok=True, files=rows[:limit], more=len(rows) > limit)
     elif action == 'mirrored':
         with (site / 'mirrored.log').open('a') as f: f.write(json.dumps(body) + '\n')
         with (site / 'mirrored.done').open('a') as f: f.write(' '.join(map(str, body['seqs'])) + '\n')
         response = dict(ok=True, updated=len(body['seqs']))
+    elif action == 'mirror_requeue':
+        if (site / 'mirror_requeue_fail').exists():
+            status, response = '503', dict(error='unavailable')
+        else:
+            current = json.loads((site / 'mirror_pending.json').read_text())
+            matching = [x for x in body['acceptances'] if x not in requeued and any(r.get('acceptance') == x for r in current)]
+            (site / 'mirror_identities.done').write_text(json.dumps(requeued + matching))
+            reason = body['reason']
+            with (site / 'mirror_requeued.log').open('a') as f:
+                f.write(json.dumps(dict(body, seqs=[x['seq'] for x in matching], queueReason='already proved: ' + reason.removeprefix('already_proved:').strip())) + '\n')
+            response = dict(ok=True, updated=len(matching))
     else:
-        sys.exit(97)  # Includes requeue: holds must stay pending without changing the site's decision.
+        sys.exit(97)
     Path(args[args.index('-o') + 1]).write_text(json.dumps(response))
-    sys.stdout.write('200')
+    sys.stdout.write(status)
     sys.exit(0)
 if not args or not args[-1].startswith('https://api.github.test/'):
     os.execv(os.environ['REALCURL'], [os.environ['REALCURL'], *args])
@@ -663,27 +676,31 @@ exec "$REALGIT" "\$@"
 EOF_GIT
     chmod +x "$fx/bin/git"
     echo 'sleep() { :; }' >> "$fx/repo/tools/batch_lib.sh"
+    touch "$MOCK_SITE/mirror_requeue_fail"
     PATH="$fx/bin:$PATH" run
     newmain=$(cat "$fx/recheck-moved" 2>/dev/null)
-    [[ $RC == 5 && -n $newmain && $(omain) == "$newmain" && ! -s $MOCK_SITE/mirrored.log ]] ||
-      fail "recheck $kind: landed or concealed unsupported queue report ($RC): $(tail -5 "$fx/err")"
+    [[ $RC == 5 && -n $newmain && $(omain) == "$newmain" && ! -s $MOCK_SITE/mirrored.log && ! -s $MOCK_SITE/mirror_requeued.log ]] ||
+      fail "recheck $kind: failed report landed or lost retry ($RC): $(tail -5 "$fx/err")"
     grep -q $'\talready_proved:' "$fx/bc/mirror.skip" || fail "recheck $kind: no durable already-proved reason"
-    jq -e --arg main "$newmain" --arg path "$path" '.main == $main and .path == $path and .seq == 1 and (.reason | startswith("already_proved:"))' \
+    jq -e --arg main "$newmain" --arg path "$path" '.main == $main and .path == $path and .seq == 1 and .acceptance.seq == 1 and (.reason | startswith("already_proved:"))' \
       "$fx/bc/mirror.already-proved.jsonl" >/dev/null || fail "recheck $kind: exact-parent report evidence missing"
-    [[ $(cat "$fx/bc/mirror.cursor") == 0 && $(jq -r '.action' "$MOCK_SITE/requests.log" | sort -u) == mirror_pending ]] ||
-      fail "recheck $kind: unsupported queue mutation or stranded cursor"
+    [[ $(cat "$fx/bc/mirror.cursor") == 0 && $(calls mirror_requeue) == 3 ]] || fail "recheck $kind: missing retries or cursor reset"
+    # Once a hit is reported, a lost report must never turn into permission to land.
+    if [[ $kind == proof ]]; then
+      git -C "$fx/seed" rm -q "$incumbent" && git -C "$fx/seed" commit -qm 'remove incumbent after failed report' &&
+        git -C "$fx/seed" push -q "file://$fx/origin.git" main
+      newmain=$(omain)
+    fi
+    rm "$MOCK_SITE/mirror_requeue_fail"
     run
-    [[ $RC == 5 && $(omain) == "$newmain" && $(wc -l < "$fx/bc/mirror.already-proved.jsonl") == 2 ]] ||
-      fail "recheck $kind: cached skip silently stranded or retry failed ($RC): $(tail -5 "$fx/err")"
-    # The old reason is evidence about its exact parent, not a permanent veto.
-    # Remove that proof on a later main: the cached hit must run the gate again.
-    git -C "$fx/seed" rm -q "$incumbent" && git -C "$fx/seed" commit -qm 'remove incumbent fixture' &&
-      git -C "$fx/seed" push -q "file://$fx/origin.git" main
-    newmain=$(omain)
+    [[ $RC == 0 && $(omain) == "$newmain" && ! -s $MOCK_SITE/mirrored.log && $(calls mirror_requeue) == 4 ]] ||
+      fail "recheck $kind: retry did not requeue without landing ($RC): $(tail -5 "$fx/err")"
+    jq -e --slurpfile rows "$MOCK_SITE/mirror_pending.json" \
+      '.seqs == [1] and .acceptances == [$rows[0][0].acceptance] and (.reason | startswith("already_proved:")) and (.queueReason | startswith("already proved: "))' \
+      "$MOCK_SITE/mirror_requeued.log" >/dev/null || fail "recheck $kind: identity/reason missing from requeue"
     run
-    [[ $RC == 0 && $(landed_files "$newmain" "$(omain)") == "$path " &&
-       $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[1]' && $(wc -l < "$fx/bc/mirror.already-proved.jsonl") == 2 ]] ||
-      fail "recheck $kind: stale cached reason replayed on a new parent ($RC): $(tail -5 "$fx/err")"
+    [[ $RC == 0 && $(omain) == "$newmain" && $(calls mirror_requeue) == 4 && ! -s $MOCK_SITE/mirrored.log ]] ||
+      fail "recheck $kind: successfully requeued receipt stayed pending or landed"
     rm -f "$fx/recheck-moved"
   done
   setup; row 1 proofs/new.lean candidate; publish

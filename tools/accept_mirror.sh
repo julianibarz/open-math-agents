@@ -15,6 +15,7 @@
 #           at most limit (the site caps it at 2000, and at its byte cap; a row whose body cannot be served yet ends the
 #           page: an empty page with more: true ends this round, the cursor kept); read only. (git_blob is taken as a
 #           synonym of gitBlob.)
+#   mirror_requeue {seqs, acceptances, reason} -> {ok, updated}: matching pending acceptances return to the queue.
 #   mirrored {seqs (1-2000), mirror_sha, already?, lagSeconds?} -> {ok, updated}: those receipts' bytes are on main in
 #           mirror_sha (already: they were there before this job, at main's tip mirror_sha); the site sets mirror_state
 #           'done'. Idempotent; never credit. ACCEPT_MIRROR_MAX is capped at 2000: more would land and never be done.
@@ -385,11 +386,11 @@ read_rows() {
 }
 
 # one round: rows read, checked, mirrored
-declare -a SEQ=() PATHS=() BLOB=() SHA=() ENV=() SENV=() PREREQS=() ACC=() ADD=() ALREADY=() CONFLICT=() HELD=()
+declare -a SEQ=() PATHS=() BLOB=() SHA=() ENV=() SENV=() PREREQS=() ACC=() ACCEPTANCE=() ADD=() ALREADY=() CONFLICT=() HELD=()
 round() {
   local rc
   # (nothing of the previous round's is used again: a lost push of the previous round is found on main as "already")
-  SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ADD=(); ALREADY=(); CONFLICT=(); HELD=(); C=""; PUSHED=""; MORE=0; GOT=0; DEFERRED=0
+  SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ACCEPTANCE=(); ADD=(); ALREADY=(); CONFLICT=(); HELD=(); C=""; PUSHED=""; MORE=0; GOT=0; DEFERRED=0
   BASIS_CHECK=(); BASIS_BUDGET_LIVE=""
   # (the switches on main first: while one is on, nothing of the queue is read, checked or planned (a 5-minute pass was
   # its page reads, signature checks, plan and lookups for no push); exit 3 at once, the cursor kept. A fetch that fails
@@ -437,8 +438,8 @@ round_rows() {
     jq -j '.content | strings' <<< "$row" > "$cf" || { log "receipt $rseq: its bytes could not be read: skipped"; skipped=$(( skipped + 1 )); continue; }
     b=$("${G[@]}" hash-object -w -- "$cf") || b=""; s=$(sha256sum < "$cf" | cut -c1-64)
     r=$(skip_reason "$rseq" "$b")
-    # An already-proved reason belongs to its exact parent. Revalidate the signed
-    # row and rerun that gate on current LIVE, including after a failed queue report.
+    # Revalidate signed rows even for already-proved skips: the saved report is
+    # retried only for its exact acceptance identity below.
     if [[ -n $r && $r != already_proved:* ]]; then
       log "receipt $rseq ($rpath): $r (noted earlier in this job): skipped, left pending"
       skipped=$(( skipped + 1 )); continue
@@ -461,10 +462,26 @@ round_rows() {
       j=${BYPATH[$rpath]}
       if [[ ${BLOB[$j]} != "$b" ]]; then log "receipt $rseq ($rpath): another pending receipt (${SEQ[$j]}) of this path has other bytes: left pending"; skipped=$(( skipped + 1 )); continue; fi
     else BYPATH[$rpath]=${#SEQ[@]}; fi
-    SEQ+=("$rseq"); PATHS+=("$rpath"); BLOB+=("$b"); SHA+=("$s"); ENV+=("$renv"); SENV+=("$rsenv"); PREREQS+=("$rpre"); ACC+=("$racc")
+    SEQ+=("$rseq"); PATHS+=("$rpath"); BLOB+=("$b"); SHA+=("$s"); ENV+=("$renv"); SENV+=("$rsenv"); PREREQS+=("$rpre"); ACC+=("$racc"); ACCEPTANCE+=("$(jq -c '.acceptance // null' <<< "$row")")
   done 3< "$BC/mirror.fields" 4< "$BC/mirror.rows"
   rm -f "$cf"
   log "${#SEQ[@]} of $GOT pending files match their receipts ($skipped skipped)"
+  # A failed report remains an obligation for this exact acceptance, even if main changes again.
+  # A newer acceptance has a different identity and must receive its own exact-parent check.
+  if [[ -s $BC/mirror.already-proved.jsonl ]]; then
+    for (( j = 0; j < ${#SEQ[@]}; j++ )); do
+      why=$(jq -rs --argjson seq "${SEQ[$j]}" --argjson acceptance "${ACCEPTANCE[$j]}" \
+        '[.[] | select(.seq == $seq and .acceptance == $acceptance)] | last | .reason // empty' \
+        "$BC/mirror.already-proved.jsonl") || return 1
+      [[ -n $why ]] || continue
+      HELD+=("$j")
+      report_already_proved "$j" "$why" retry || return 1
+      (( ! KILL_STOP )) || break
+    done
+    drop_done
+    (( ! KILL_STOP )) || return 4
+    (( ! REPORT_FAILED )) || return 0
+  fi
   (( ${#SEQ[@]} )) || return 0
   mirror
 }
@@ -506,15 +523,27 @@ plan_on_live() {
   fi
   rm -f "$idx"
 }
-# Current main has no accepted-row skip/requeue action: `report` is claimed-only,
-# `release` is quarantine-only, and `mirrored` requires landed bytes. Keep the
-# failure visible and retryable instead of acknowledging an unsupported mutation.
-report_already_proved() {  # seq, path, blob, reason
-  jq -nc --argjson seq "$1" --arg path "$2" --arg blob "$3" --arg reason "$4" --arg main "${LIVE:-}" \
-    '{seq:$seq,path:$path,blob:$blob,reason:$reason,main:(if $main == "" then null else $main end)}' >> "$BC/mirror.already-proved.jsonl" || return 1
-  log "receipt $1 ($2): $4: never mirrored; queue report blocked (this main has no accepted-row requeue action)"
-  echo "::error title=Accept mirror queue contract::already-proved receipt $1 cannot leave pending until the site supports an accepted-row skip/requeue action"
-  REPORT_FAILED=1; CURSOR=0; save_cursor
+# Return only the observed acceptance to the site queue; never infer a new identity on retry.
+report_already_proved() {  # index, reason, optional retry of saved evidence
+  local i=$1 reason=$2 rc=0
+  if [[ ${3:-} != retry ]]; then
+    jq -nc --argjson seq "${SEQ[$i]}" --arg path "${PATHS[$i]}" --arg blob "${BLOB[$i]}" --arg reason "$reason" --arg main "$LIVE" --argjson acceptance "${ACCEPTANCE[$i]}" \
+    '{seq:$seq,path:$path,blob:$blob,reason:$reason,main:$main,acceptance:$acceptance}' >> "$BC/mirror.already-proved.jsonl" || return 1
+  fi
+  queue_api "$(jq -nc --argjson seq "${SEQ[$i]}" --argjson acceptance "${ACCEPTANCE[$i]}" --arg reason "$reason" \
+    '{action:"mirror_requeue",seqs:[$seq],acceptances:[$acceptance],reason:$reason}')" > /dev/null || rc=$?
+  if (( rc == 0 )); then
+    log "receipt ${SEQ[$i]} (${PATHS[$i]}): $reason: requeue report acknowledged; never mirrored"
+  else
+    REPORT_FAILED=1; CURSOR=0; save_cursor
+    if (( rc == 4 )); then
+      KILL_STOP=1
+      log "the site refused the requeue (kill switch: $(killed)); nothing more pushed"
+    else
+      log "receipt ${SEQ[$i]} (${PATHS[$i]}): $reason: requeue report failed; never mirrored, retry next pass"
+      echo "::warning title=Accept mirror requeue::receipt ${SEQ[$i]} requeue report failed; retry next pass"
+    fi
+  fi
 }
 # Same lint/length rules as the checker, staged from the exact commit-tree parent.
 # Already-present identical bytes are recovered via the existing mirrored path.
@@ -544,7 +573,8 @@ recheck_on_live() {
   while IFS=$'\t' read -r i reason; do
     HELD+=("$i")
     skip_note "${SEQ[$i]}" "${BLOB[$i]}" "$reason"
-    report_already_proved "${SEQ[$i]}" "${PATHS[$i]}" "${BLOB[$i]}" "$reason" || return 1
+    report_already_proved "$i" "$reason" || return 1
+    (( ! KILL_STOP )) || break
   done < <(jq -r '.[] | select(.reason != null) | [.index, .reason] | @tsv' "$BC/mirror.recheck.json")
 }
 # The signed env_commit must be an ancestor of LIVE, with identical watched tree entries. No blobs are read.
@@ -1097,7 +1127,7 @@ mirror() {
       done
       log "${#CONFLICT[@]} mirror_conflict(s) left pending; ${#ADD[@]} files to add, ${#ALREADY[@]} already on main"
     fi
-    (( ${#HELD[@]} == 0 )) || log "${#HELD[@]} file(s) held (basis changed or unreadable), left pending; ${#ADD[@]} files to add"
+    (( ${#HELD[@]} == 0 )) || log "${#HELD[@]} file(s) excluded (basis hold or already-proved requeue); ${#ADD[@]} files to add"
     # (reported once; the conflicts and the held noted once: drop_done takes them out before the next attempt)
     if (( ${#ALREADY[@]} )); then report_mirrored "$LIVE" true "${ALREADY[@]}"; fi
     drop_done
@@ -1146,15 +1176,15 @@ mirror() {
   done
 }
 drop_done() {  # the files reported already on main, and the conflicts, are not planned again (ADD renumbered)
-  local -a s=() p=() b=() h=() e=() se=() pr=() a=() t=(); local i; local -A al=() to=()
+  local -a s=() p=() b=() h=() e=() se=() pr=() a=() t=() ac=(); local i; local -A al=() to=()
   for i in "${ALREADY[@]}" "${CONFLICT[@]}" "${HELD[@]}"; do al[$i]=1; done
   (( ${#al[@]} )) || return 0
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
     [[ -n ${al[$i]:-} ]] && continue
-    to[$i]=${#s[@]}; s+=("${SEQ[$i]}"); p+=("${PATHS[$i]}"); b+=("${BLOB[$i]}"); h+=("${SHA[$i]}"); e+=("${ENV[$i]}"); se+=("${SENV[$i]}"); pr+=("${PREREQS[$i]}"); t+=("${ACC[$i]}")
+    to[$i]=${#s[@]}; s+=("${SEQ[$i]}"); p+=("${PATHS[$i]}"); b+=("${BLOB[$i]}"); h+=("${SHA[$i]}"); e+=("${ENV[$i]}"); se+=("${SENV[$i]}"); pr+=("${PREREQS[$i]}"); t+=("${ACC[$i]}"); ac+=("${ACCEPTANCE[$i]}")
   done
   for i in "${ADD[@]}"; do [[ -n ${to[$i]:-} ]] && a+=("${to[$i]}"); done
-  SEQ=("${s[@]}"); PATHS=("${p[@]}"); BLOB=("${b[@]}"); SHA=("${h[@]}"); ENV=("${e[@]}"); SENV=("${se[@]}"); PREREQS=("${pr[@]}"); ACC=("${t[@]}"); ADD=("${a[@]}"); ALREADY=(); CONFLICT=(); HELD=()
+  SEQ=("${s[@]}"); PATHS=("${p[@]}"); BLOB=("${b[@]}"); SHA=("${h[@]}"); ENV=("${e[@]}"); SENV=("${se[@]}"); PREREQS=("${pr[@]}"); ACC=("${t[@]}"); ACCEPTANCE=("${ac[@]}"); ADD=("${a[@]}"); ALREADY=(); CONFLICT=(); HELD=()
 }
 landed() {  # $1 the mirror commit, on main
   [[ -z ${BATCH_PUSH_STAMP:-} ]] || date +%s > "$BATCH_PUSH_STAMP"
