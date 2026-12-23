@@ -112,6 +112,7 @@
 # r_exit from the EXIT trap; DELETE tried 3 times, a 404 is done, all of them within 30 s at the end of the checks and
 # 90 s at the exit; a failed cancel is tried again at the exit, and what is left open logged).
 # Env: SITE_REMOTE_TRY_TIMEOUT (1800, 60..3600), SITE_REMOTE_LEASE (900, 60..7200), BATCH_WAVE_SECONDS (150),
+# SITE_LAND_DRAIN (1: collect finished accepts within a landing's existing wait, at most 20 s; unset or anything else: off),
 # SITE_WAVE_MIN_SECONDS (0), SITE_DEPWAIT_MIN_SECONDS (0: a wave for files that wait for a prerequisite accepted in
 # this claim, r_depwait, comes at once; N: not before N s since the last wave, so a ladder takes fewer push-gap slots),
 # SITE_REMOTE_TAIL (600: no wait for verdicts closer than this to the run's deadline), SITE_REMOTE_WAIT_MAX (the longest
@@ -708,6 +709,11 @@ r_gh_cmp() {
 r_gh_on_main() { r_gh_cmp main "$1"; [[ $R_GHS == behind || $R_GHS == identical ]]; }
 # r_gh_ahead <base> <commit>: 0 when GitHub's compare says <commit> holds <base>
 r_gh_ahead() { r_gh_cmp "$1" "$2"; [[ $R_GHS == ahead || $R_GHS == identical ]]; }
+# r_srv_advance <validated env_commit>: keep the newest main known held by the server.
+r_srv_advance() {
+  if [[ -z $RSRV ]]; then RSRV=$1
+  elif [[ $1 != "$RSRV" ]] && GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$RSRV" "$1" 2>/dev/null; then RSRV=$1; fi
+}
 # r_srv_has <commit>: 0 when a verdict was read against a main of the server's that holds it (RSRV): files held for a
 # sync on it are sent again at once
 r_srv_has() {
@@ -926,7 +932,7 @@ r_verdict() {
   if [[ $v == accepted || $v == rejected ]] || (( lean )); then
     r_env_ok "$ec" "${RBASE[$i]}"; rc=$?
     case $rc in
-      0) if [[ -z $RSRV ]] || GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$RSRV" "$ec" 2>/dev/null; then RSRV=$ec; fi ;;
+      0) r_srv_advance "$ec" ;;
       2) r_infra "the checking server did not say which main it checked against (${ec:-none}): tried again" "$i"; return ;;
       1) r_infra "the checking server checked it against an older main than this claim needs (${ec}): checked again" "$i"; return ;;
       3) r_infra "the checking server checked it against a commit that is not on main (${ec}): checked again" "$i"; return ;;
@@ -1066,7 +1072,7 @@ r_reconcile() {
 # the deadline's tail). One the budget cut short (r_lf 125) is not the server's silence; after a server error, a pause
 # of 5 s, or of what is left of the wait (never a spin)
 r_poll() {
-  local b out st w open=() id ev k nxt t0 rest now rc polled=0 drain=${1:-}
+  local b out st w open=() id ev k nxt t0 rest now rc polled=0 drain=${1:-} result_fn=${2:-r_result}
   for b in "${RB[@]}"; do [[ -n ${RDONE[$b]:-} ]] || open+=("$b"); done
   (( ${#open[@]} )) || { [[ -n $drain ]] || sleep 2; return 0; }
   for b in "${open[@]}"; do
@@ -1100,7 +1106,7 @@ r_poll() {
       [[ $id =~ ^s[0-9]{1,12}$ ]] || continue
       k=${BYID[$id]:-}
       [[ -n $k && ${RSTATE[$k]:-} == sent && ${RBAT[$k]:-} == "$b" ]] || continue   # (a file sent again: its new batch's)
-      r_result "$k" "$ev"
+      "$result_fn" "$k" "$ev"
     done < <(jq -r '.body.events[]? | select(.type == "job.done" or .type == "job.failed")
                     | [(.data.id // "" | tostring),
                        (if (.data.result | type) == "object" then (.data.result + (if (.data.state | type) == "string" then {_job_state: .data.state} else {} end) | tojson | @base64)
@@ -1124,6 +1130,98 @@ r_poll() {
 # the wait's end gave the files back with "no verdict within SITE_REMOTE_WAIT_MAX" (20 Dec 07:14-09:06Z: 3 batches,
 # ~200 verdicts unread). Read here, they land in the next wave or the final landing.
 r_drain() { (( $(r_inflight) > 0 )) || return 0; r_poll drain; }
+# r_land_drain <slot epoch>: opportunistic accepts during an existing landing wait, never a wave or a new send.
+# At most 20 s, ending a second before the slot (also before the run's tail / land_until). The worker inherits the
+# claim and runs the normal result checks. Only fully validated accepts come back; no event cursor or batch-done
+# marker is consumed, so everything else is replayed by the normal poll, including a check interrupted at the cut.
+# A separate process group bounds parsing and validation too, not just HTTP. No fetching here: an environment or
+# tree not already available waits for the normal poll. Sampling stays on that path too, never silently skipped.
+r_land_result() {
+  local k=$1
+  r_result "$@" > /dev/null 2> "$r_land_dir/log.$k"
+  [[ ${VERDICT[$k]} == accepted && -z ${LANDED_AT[$k]:-} ]] || return 0
+  printf '%s %s %s %s\n' "$k" "${ENVC[$k]}" "${PASSED[$k]:-0}" "$RSRV" >> "$r_land_dir/accepted"
+}
+r_land_drain() {
+  [[ ${SITE_LAND_DRAIN:-0} == 1 && ${r_acc:-} == land && -z ${SPLIT:-} ]] || return 0
+  (( r_silent <= r_lost )) || return 0
+  if (( ! r_early )) && [[ ${RECHECK_ONE_IN:-0} =~ ^[1-9][0-9]{0,5}$ ]]; then return 0; fi
+  local cut=$(( $1 - 1 )) now budget pid fd monitor=0 k ec passed srv fresh=1 added=0 b q=0 logs=()
+  now=$(date +%s)
+  (( cut > now && $(r_inflight) > 0 )) || return 0
+  (( cut <= now + 20 )) || cut=$(( now + 20 ))
+  (( deadline <= 0 || cut < deadline - r_tail )) || cut=$(( deadline - r_tail - 1 ))
+  (( land_until <= 0 || cut < land_until )) || cut=$(( land_until - 1 ))
+  budget=$(( cut - now )); (( budget > 0 )) || return 0
+  local r_land_dir; r_land_dir=$(mktemp -d "$BC/land-drain.XXXXXX") || return 0
+  : > "$r_land_dir/accepted"
+  mkfifo "$r_land_dir/done" || { rm -rf "$r_land_dir"; return 0; }
+  exec {fd}<> "$r_land_dir/done"
+  [[ $- != *m* ]] || monitor=1
+  set -m   # (only this worker gets a new group; restore the caller's job-control setting immediately)
+  (
+    set +m
+    export GIT_NO_LAZY_FETCH=1
+    r_until=0   # (the normal poll's wait may have ended; every drain step, including error backoff, uses this cut)
+    # The outer cut kills the whole group, including LF and git. Inner timeout groups would escape that cut.
+    r_lf() { shift; "${LF[@]}" "$@"; }
+    r_fetch_oid() { return 1; }; r_fetch_main() { return 1; }; r_gh_cmp() { R_GHS=""; }
+    tree_ready() { "${G[@]}" ls-tree -r -d "$1" > /dev/null 2>&1; }
+    r_done() { RDONE[$1]=1; }   # (never stop the parent's lease renewal on an unconsumed batch)
+    r_reconcile() { :; }       # (missing events are recovered by the normal poll)
+    r_ok() { r_silent=0; : > "$r_land_dir/alive"; }   # (survives a later validation cut, even without an accept)
+    while (( $(date +%s) < cut && r_silent <= r_lost )); do
+      # No repeated final/non-polls at the run's tail (RFIN); the normal poll owns recovery after an error.
+      (( $(r_budget 86400) > 2 )) || break
+      b=""; for k in "${RB[@]}"; do [[ -n ${RDONE[$k]:-} ]] || { b=$k; break; }; done
+      [[ -n $b ]] && (( $(r_inflight) > 0 )) || break
+      r_poll drain r_land_result
+      (( r_silent == 0 )) || break
+    done
+    printf 'done\n' >&"$fd"
+  ) < /dev/null > /dev/null 2>&1 &
+  pid=$!; r_land_pid=$pid
+  (( monitor )) || set +m
+  # read -t, unlike waiting on a validator's own timeout, bounds every subprocess in the drain.
+  budget=$(( cut - $(date +%s) ))
+  (( budget <= 0 )) || read -r -t "$budget" -u "$fd" _ || :
+  kill -KILL -- "-$pid" 2>/dev/null || :
+  wait "$pid" 2>/dev/null || :
+  r_land_pid=""
+  exec {fd}>&-
+  [[ ! -e $r_land_dir/alive ]] || r_ok
+  # Never enlarge a group already retried or split after a refusal, nor a kept-before single. New clean files
+  # then join a clean tail group or form their own; files kept before still go to S, alone, after the clean groups.
+  (( ttries == 0 && races == 0 )) || fresh=0
+  for k in ${Q[0]}; do
+    [[ -z ${SMALL[$k]:-}${LT[$k]:-}${KEPT_BEFORE[$k]:-} ]] || fresh=0
+  done
+  if (( ! fresh && ${#Q[@]} > 1 )); then
+    q=$(( ${#Q[@]} - 1 )); fresh=1
+    for k in ${Q[$q]}; do
+      [[ -z ${SMALL[$k]:-}${LT[$k]:-}${KEPT_BEFORE[$k]:-} ]] || fresh=0
+    done
+  fi
+  (( fresh )) || q=${#Q[@]}
+  # Import only complete worker records, with no per-file subprocesses. The worker already proved the monotonic
+  # watermark; rechecking ancestry here would be outside its process-group budget. Leave unread events to r_poll.
+  while (( EPOCHSECONDS < cut + 1 )) && read -r k ec passed srv; do
+    (( EPOCHSECONDS < cut + 1 )) || break
+    [[ $k =~ ^[0-9]+$ && $ec =~ ^[0-9a-f]{40}$ && $passed =~ ^[01]$ && $srv =~ ^[0-9a-f]{40}$ ]] || continue
+    [[ ${RSTATE[$k]:-} == sent && -z ${VERDICT[$k]} && -z ${PENDING[$k]:-} ]] || continue
+    RSTATE[$k]=got; VERDICT[$k]=accepted; REASON[$k]=""; ENVC[$k]=$ec; CHECKED[$k]=1; HZACC[$k]=1
+    RSRV=$srv
+    (( ! passed )) || PASSED[$k]=1
+    logs+=("$r_land_dir/log.$k")
+    added=$(( added + 1 ))
+    if [[ ${REFUSED[$k]:-0} =~ ^[1-9][0-9]*$ ]]; then KEPT_BEFORE[$k]=1; enqueue s "$k"
+    else Q[$q]+="${Q[$q]:+ }$k"; PENDING[$k]=q; fi
+  done < "$r_land_dir/accepted"
+  (( ${#logs[@]} == 0 || EPOCHSECONDS >= cut + 1 )) || cat "${logs[@]}" >&2
+  rm -rf "$r_land_dir"
+  if (( added )); then log "landing drain: $added newly accepted files queued before the push slot"; fi
+  return 0
+}
 r_wave() {
   log "wave: landing $(r_unlanded) accepted files"
   WAVE_SKIPPED=0; land_accepted; report_wave; defer_dependents; r_last_wave=$(date +%s); r_wave_unl=$(r_unlanded)
@@ -1189,6 +1287,8 @@ r_cancel_all() {
 # cancels still owed tried once more; what is left open or unresolved is logged
 r_exit() {   # (after renewal_stop: no renewal races the cancels; the wait's budget is over)
   local cbid
+  # (a run stopped during its landing wait must not leave the drain's separate process group behind)
+  if [[ -n ${r_land_pid:-} ]]; then kill -KILL -- "-$r_land_pid" 2>/dev/null || :; wait "$r_land_pid" 2>/dev/null || :; r_land_pid=""; fi
   r_until=0
   r_cancel_all 30 90
   [[ -s $BC/remote.batches ]] && log "error: batches still open on the checking server (their leases, ${r_lease:-?} s, end their queued jobs, not running ones): $(tr '\n' ' ' < "$BC/remote.batches")"

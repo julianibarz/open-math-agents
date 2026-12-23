@@ -28,6 +28,8 @@
 # (85-87): a slow read of the review flags never runs a wave past the time kept; the files that must be checked here
 # (and their prerequisites) first; the stored needsLocal kept on a deferral of a file not checked. Round 13,
 # Antigravity (88): a renewal cut at the time kept is not a lapse; a real lapse still is.
+# Landing drain (107-111): replayed push-gap arrivals, a hard slot budget, dependency order, isolated retry groups,
+# and the parity, ownership and path-reservation checks on newly collected accepts. Shadow stays outside the slot.
 # Without SITE_REMOTE_WAVES nothing changes: tests/test_site_batch.sh. Run: bash tests/test_site_batch_remote.sh
 # (CI: TEST_PARALLEL=6, six shards at once, below; one case alone: TEST_CASES=41; unknown ids refused)
 set -uo pipefail
@@ -42,7 +44,8 @@ CASE_SECONDS="1:3 2:15 3:4 4:5 5:22 6:40 7:3 8:2 7b:8 9:2 10:7 11:44 12:12 13:1 
 24:10 25:2 26:77 27:7 28:10 29:10 30:2 31:2 32:4 33:3 34:2 35:2 36:11 37:43 38:3 39:11 40:12 41:111 42:3 43:4 44:2
 45:51 46:7 47:43 48:2 49:5 50:76 51:9 52:10 53:17 54:9 55:21 56:66 57:2 58:16 59:13 60:8 61:3 62:17 63:15 64:13 65:21
 66:1 67:9 68:12 69:3 71:61 72:6 73:5 74:4 75:2 76:5 77:8 78:3 79:1 80:3 71b:172 71c:71 70:5 81:11 82:6 83:31 84:3
-85:64 86:83 87:3 88:73 89:30 90:80 91:55 92:8 93:10 94:15 95:2 96:12 97:2 98:20 99:30 99e:40 100:20 101:20 102:5 103:30 103b:25 103c:20 103d:12 103e:2 103f:40 103g:3 103h:3 105:60 106:15"
+85:64 86:83 87:3 88:73 89:30 90:80 91:55 92:8 93:10 94:15 95:2 96:12 97:2 98:20 99:30 99e:40 100:20 101:20 102:5 103:30 103b:25 103c:20 103d:12 103e:2 103f:40 103g:3 103h:3 105:60 106:15
+107:91 108:23 109:27 110:1 111:18"
 # The case ids, from this file's own guards (a guard that is not `if want <id>; then` at a line's start is no case)
 ALLCASES=" $(awk '/^if want [^;[:space:]]+; then/ { c = $3; sub(/;$/, "", c); printf "%s ", c }' "$0") "
 [[ $ALLCASES =~ [^[:space:]] ]] || { echo "no cases found in $0" >&2; exit 2; }
@@ -2899,6 +2902,151 @@ printf '%s\n' "1067 proofs/s2.lean alice p-s2" | claim
 (unset SITE_REMOTE_SEND_MARGIN; run) || fail "106c: $(tail -5 "$fx/err")"
 (( $(posts) == 1 )) && [[ $(reported 1067) == landed* ]] || fail "106c: check mode: posts $(posts), $(reported 1067)"
 
+fi
+# 107. Replay the same eight verdicts: two ready before a wave, six arriving during its push gap. The only change
+# between runs is SITE_LAND_DRAIN. Real local-origin pushes and the existing checking-server/site mocks exercise
+# result validation, queue membership, planning, renewal and reporting; no network service or Lean is needed.
+if want 107; then
+for shadow in 0 1; do
+for drain in 0 1; do
+  setup; echo 4 > "$MOCK_LF/delay"
+  for n in $(seq 1 8); do
+    content=fine; (( n <= 2 )) || content=straggler
+    echo "$(( 1070 + n )) statements/drain$n.lean author$n $content"
+  done | claim
+  # Make the first wave due by the first event, and start its gap when the jobs actually enter the mock queue.
+  printf 'sleep 2; date +%%s > %q\n' "$fx/stamp" > "$MOCK_LF/onpost"
+  jq -n --arg c "$main0" '{commit: $c, observedAt: "2026-12-18T00:00:00Z"}' > "$MOCK_SITE/main.json"
+  # Advance main AND its index after the first shadow pass, while the landing is waiting. This commit is absent
+  # from the clone until lu_fetch; a shadow pass at the slot would fetch it separately into accept-main.
+  echo moved > "$fx/seed/unrelated"; git -C "$fx/seed" add unrelated; git -C "$fx/seed" commit -qm moved
+  : > "$fx/err"
+  (
+    for _ in $(seq 1 400); do grep -q 'push gap: landing in' "$fx/err" 2>/dev/null && break; sleep 0.05; done
+    grep -q 'push gap: landing in' "$fx/err" || exit 1
+    git -C "$fx/seed" push -q "file://$fx/origin.git" main
+    jq -n --arg c "$(git -C "$fx/seed" rev-parse HEAD)" '{commit: $c, observedAt: "2026-12-18T00:00:01Z"}' > "$MOCK_SITE/main.json"
+  ) & mover=$!
+  SITE_LAND_DRAIN=$drain SITE_ACCEPT_SHADOW=$shadow SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 BATCH_PUSH_GAP=10 BATCH_STARVED_GAP=0 \
+    BATCH_PUSH_STAMP="$fx/stamp" run || fail "107 drain=$drain: $(tail -8 "$fx/err")"
+  wait "$mover" || fail "107: main did not advance during the wait"
+  sizes=$(git --git-dir="$fx/origin.git" log --reverse --format=%s "$main0..main" | awk '/^\[site\]/ { print $2 }' | xargs)
+  avg=$(awk '{ for (i=1; i<=NF; i++) s+=$i; printf "%.1f", s/NF }' <<< "$sizes")
+  echo "landing replay SITE_ACCEPT_SHADOW=$shadow SITE_LAND_DRAIN=$drain: files/push [$sizes], average $avg"
+  if (( drain )); then [[ $sizes == 8 ]] || fail "107 on: files/push [$sizes] (want [8]): $(tail -12 "$fx/err")"
+  else [[ $sizes == '2 6' ]] || fail "107 off: files/push [$sizes] (want [2 6])"; fi
+  grep -q 'push gap: landing in' "$fx/err" || fail "107: fixture never waited a push gap"
+  (( $(local_checks) == 0 )) || fail "107: checked locally"
+  ! git -C "$fx/ws" show-ref --verify --quiet refs/batch/accept-main || fail "107: shadow fetched main outside lu_fetch"
+  if (( shadow )); then
+    expected='1071 1072 1073 1074 1075 1076 1077 1078'; (( ! drain )) || expected='1071 1072'
+    [[ $(jq -sr '[.[].files[].seq] | sort | map(tostring) | join(" ")' "$MOCK_SITE/accepts.log") == "$expected" ]] ||
+      fail "107: unexpected shadow receipts (drained files land without shadow work)"
+  else [[ ! -s $MOCK_SITE/accepts.log ]] || fail "107: shadow called while disabled"; fi
+  for n in $(seq 1 8); do
+    s=$(( 1070 + n ))
+    [[ $(reported "$s") == landed* ]] || fail "107: $(reported "$s")"
+    (( $(jq -s --argjson s "$s" '[.[] | select(.seq == $s)] | length' "$MOCK_SITE/reports.log") == 1 )) || fail "107: receipt $s reported more than once"
+    (( $(git --git-dir="$fx/origin.git" log --format=%B "$main0..main" | grep -c "^Receipt: $s ") == 1 )) || fail "107: receipt $s not landed exactly once"
+  done
+done
+done
+for count in $(grep -cF "SITE_LAND_DRAIN: \${{ vars.SITE_LAND_DRAIN || '0' }}" "$here/.github/workflows/batch-pr.yml"); do
+  (( count == 2 )) || fail "107: workflow switch not wired in both landing jobs"
+done
+fi
+# 108. No optional work once a push is due, and a hung validator (not merely a hung HTTP request) cannot extend a
+# slot. Source the real helper, as the unit cases above do. The interrupted result stays sent for the normal poll.
+if want 108; then
+(
+  source "$here/tools/site_batch_remote.sh"
+  eval "$(sed -n '/^land_wait() {/,/^}/p' "$here/tools/site_batch.sh")"
+  REMOTE=1; SITE_LAND_DRAIN=1
+  BC="$fx/bound"; mkdir -p "$BC"; N=1; VERDICT=(""); PATHS=(statements/bound.lean)
+  RSTATE=([0]=sent); RB=(b); RBAT=([0]=b); Q=(0); r_acc=land; r_early=0; deadline=0; land_until=0; r_tail=0; r_lost=300
+  ttries=0; races=0; declare -A SMALL=() LT=() KEPT_BEFORE=()
+  r_poll() { echo called >> "$BC/polls"; sleep 30 & echo "$!" > "$BC/child"; wait; echo escaped > "$BC/escaped"; }
+  start=$(date +%s)
+  r_land_drain "$start"
+  [[ ! -e $BC/polls && ${RSTATE[0]} == sent ]] || exit 1
+  # The wait's slot is 4 s away: validation may use at most 3, without an extra grace period for SIGTERM.
+  start=$(date +%s); land_wait 4
+  [[ -s $BC/polls && ! -e $BC/escaped && ${RSTATE[0]} == sent && -z ${VERDICT[0]} ]] || exit 1
+  (( $(date +%s) - start <= 5 )) || { echo "drain extended the wait past the push slot"; exit 1; }
+  sleep 0.1
+  kill -0 "$(cat "$BC/child")" 2>/dev/null && { echo "drain left a validator child running"; exit 1; }
+  # A much later slot still allows only 20 s of work in a single drain.
+  start=$(date +%s); r_land_drain $(( start + 120 ))
+  (( $(date +%s) - start <= 21 )) && [[ ! -e $BC/escaped ]] || exit 1
+) || fail "108: due push or hard validation budget"
+fi
+# 109. A statement accepted while an unrelated wave waits joins that wave. Its proof is sent only afterwards, on
+# that landing commit. Receipt order deliberately puts the dependent next to the statement, before the fast file.
+if want 109; then
+setup; echo 4 > "$MOCK_LF/delay"
+printf '%s\n' '1091 statements/drainroot.lean alice straggler' '1092/s1091 proofs/drainroot.lean alice proof' \
+  '1093 statements/drainfast.lean bob fine' | claim
+printf 'sleep 2; date +%%s > %q\n' "$fx/stamp" > "$MOCK_LF/onpost"
+SITE_LAND_DRAIN=1 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 BATCH_PUSH_GAP=10 BATCH_STARVED_GAP=0 BATCH_PUSH_STAMP="$fx/stamp" \
+  run || fail "109: $(tail -8 "$fx/err")"   # (SITE_LAND_DRAIN=1: on; unset is off)
+root=$(reported 1091); proof=$(reported 1092); fast=$(reported 1093)
+[[ $root == landed* && $proof == landed* && $fast == "$root" && $proof != "$root" ]] || fail "109: $root / $proof / $fast"
+base=$(jq -r 'select(any(.files[]; .path == "proofs/drainroot.lean")) | .oma_commit' "$MOCK_LF/posts.log")
+[[ $base == "${root#landed }" ]] || fail "109: proof sent before the drained statement landed ($base / $root)"
+git --git-dir="$fx/origin.git" merge-base --is-ancestor "${root#landed }" "${proof#landed }" || fail "109: dependency order"
+(( $(posts) == 2 && $(local_checks) == 0 )) || fail "109: posts $(posts), local $(local_checks)"
+fi
+# 110. A drain must not reunite retry groups. A newly accepted kept-before file still goes alone to S; a fresh
+# accept joins only a fresh head. These queue tests also assert that the normal poll still owns the event cursor.
+if want 110; then
+(
+  source "$here/tools/site_batch_remote.sh"
+  SITE_LAND_DRAIN=1
+  eval "$(sed -n '/^enqueue() {/,/^}/p' "$here/tools/site_batch.sh")"
+  BC="$fx/groups-drain"; mkdir -p "$BC"; N=4; r_acc=land; r_early=0; deadline=0; land_until=0; r_tail=0; r_lost=300
+  PATHS=(a b c d); REFUSED=(0 0 0 1); ttries=0; races=0; G=(git)
+  declare -A SMALL=() LT=() KEPT_BEFORE=() PENDING=() LANDED_AT=() ENVC=() CHECKED=() HZACC=() PASSED=()
+  log() { :; }
+  r_verdict() { VERDICT[$1]=accepted; ENVC[$1]=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; r_srv_advance "${ENVC[$1]}"; }
+  r_poll() { r_land_result 1 e30=; r_land_result 3 e30=; RDONE[b]=1; RAFTER[b]=99; }
+  for mode in fresh split retry kept; do
+    VERDICT=(accepted '' accepted ''); REASON=('' '' '' ''); RSTATE=([1]=sent [3]=sent); RB=(b); RDONE=(); RAFTER=([b]=7)
+    Q=('0 2'); S=(); PENDING=([0]=q [2]=q); SMALL=(); KEPT_BEFORE=(); ttries=0
+    case $mode in split) SMALL[0]=3 ;; retry) ttries=1 ;; kept) KEPT_BEFORE[0]=1 ;; esac
+    r_land_drain $(( $(date +%s) + 10 ))
+    [[ ${S[*]} == 3 && ${PENDING[3]} == s && ${RAFTER[b]} == 7 && -z ${RDONE[b]:-} ]] || exit 1
+    if [[ $mode == fresh ]]; then [[ ${#Q[@]} == 1 && ${Q[0]} == '0 2 1' ]] || exit 1
+    else [[ ${#Q[@]} == 2 && ${Q[0]} == '0 2' && ${Q[1]} == 1 ]] || exit 1; fi
+  done
+) || fail "110: isolated retries, kept-before singles or event ownership"
+fi
+# 111. Arrivals still need parity, a held receipt, and the final path reservation. Only the valid, owned and
+# unreserved arrival joins the fast file; a parity failure takes the normal hosted-check route after the wave.
+if want 111; then
+setup; echo 4 > "$MOCK_LF/delay"
+cp "$here/tools/path_reserve.sh" "$fx/repo/tools/"
+mkdir -p "$fx/seed/.github"; echo on > "$fx/seed/.github/path-reserve"
+git -C "$fx/seed" add .github/path-reserve; git -C "$fx/seed" commit -qm reservation
+git -C "$fx/seed" push -q "file://$fx/origin.git" main
+main0=$(git --git-dir="$fx/origin.git" rev-parse main)
+printf '%s\n' '1111 statements/fast.lean alice fine' '1112 proofs/s2.lean bob straggler-noparity' \
+  '1113 statements/lost.lean carol straggler' '1114 statements/reserved.lean dave straggler' \
+  '1115 statements/good.lean eve straggler' | claim
+printf 'sleep 2; date +%%s > %q; jq "map(select(. != 1113))" %q > %q; mv %q %q\n' \
+  "$fx/stamp" "$MOCK_SITE/held.json" "$fx/held.new" "$fx/held.new" "$MOCK_SITE/held.json" > "$MOCK_LF/onpost"
+echo '{"ok":true,"results":{"statements/fast.lean":{"ok":true},"statements/good.lean":{"ok":true},"statements/reserved.lean":{"ok":false,"by":"receipt 999"}}}' > "$fx/reserve.json"
+SITE_LAND_DRAIN=1 SITE_REMOTE_ACCEPT=land SITE_NO_LOCAL_LEAN=1 BATCH_WAVE_SECONDS=1 BATCH_PUSH_GAP=10 BATCH_STARVED_GAP=0 \
+  BATCH_PUSH_STAMP="$fx/stamp" OMA_PATH_RESERVE_ANSWER="$fx/reserve.json" OMA_PATH_RESERVE_LOG="$fx/reserves.log" \
+  run || fail "111: $(tail -10 "$fx/err")"
+[[ $(reported 1111) == landed* && $(reported 1115) == "$(reported 1111)" ]] || fail "111: valid arrival did not join"
+[[ $(reported 1112) == 'defer needs hosted runner:'* && $(reported 1114) == 'defer reserved by the site'* ]] ||
+  fail "111: parity $(reported 1112), reservation $(reported 1114)"
+for path in proofs/s2.lean statements/lost.lean statements/reserved.lean; do
+  git --git-dir="$fx/origin.git" cat-file -e "main:$path" 2>/dev/null && fail "111: $path landed"
+done
+jq -se 'any(.[]; any(.items[]; .path == "statements/good.lean" and .seq == 1115))' "$fx/reserves.log" > /dev/null ||
+  fail "111: drained path not reserved as its receipt's own landing"
+(( $(site_commits) == 1 && $(local_checks) == 0 )) || fail "111: commits $(site_commits), local $(local_checks)"
 fi
 case_done
 [[ -z $MINE ]] || (( ${CASES_RUN:-0} == $(wc -w <<< "$MINE") )) || fail "ran ${CASES_RUN:-0} cases of the $(( $(wc -w <<< "$MINE") )) selected"
