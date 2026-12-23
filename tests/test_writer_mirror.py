@@ -171,6 +171,23 @@ class MirrorTest(unittest.TestCase):
             mirror.HeadIndex.load()
         pub.read.assert_called_once()
 
+    def test_index_files_count_is_optional(self):
+        document = self.index([(1, self.main)])
+        del document['prs'][0]['files_count']
+        self.assertTrue(mirror.HeadIndex(document).usable(writer.Revision(1, self.main)))
+        for count in (0, 3):
+            with self.subTest(files_count=count):
+                document['prs'][0]['files_count'] = count
+                self.assertTrue(mirror.HeadIndex(document).usable(writer.Revision(1, self.main)))
+
+    def test_index_invalid_files_count_holds(self):
+        for count in (-1, '3', True, False, None, 3.0):
+            with self.subTest(files_count=count):
+                document = self.index([(1, self.main)])
+                document['prs'][0]['files_count'] = count
+                with self.assertRaisesRegex(mirror.Hold, 'invalid head index row'):
+                    mirror.HeadIndex(document)
+
     def test_one_batched_head_fetch_for_singles_batch_and_no_per_row_fallback(self):
         heads = []
         for n in (1, 2, 3):

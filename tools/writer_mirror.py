@@ -259,7 +259,8 @@ class HeadIndex:
             if row['state'] == 'ok' and (
                     not OID.fullmatch(str(row.get('head_sha', '')))
                     or not isinstance(row.get('base_ref'), str)
-                    or type(row.get('files_count')) is not int or row['files_count'] < 0
+                    or ('files_count' in row and (
+                        type(row['files_count']) is not int or row['files_count'] < 0))
                     or not isinstance(row.get('author'), str)):
                 raise Hold('invalid head index row')
             if row['state'] == 'ok':
