@@ -126,12 +126,20 @@ hz1 or changes the existing failure counters/alerts. The old 48-link threshold
 is unnecessary because each producer manifest has at most one link.
 
 After a confirmed manifest publication, prune only unreferenced cumulative bundles
-older than `OMA_MIRROR_KEEP_PREVIOUS_SECONDS` (default **21600**, six hours).
+whose supersession is more than `OMA_MIRROR_KEEP_PREVIOUS_SECONDS` ago
+(default **21600**, six hours).
 The service environment or `/etc/oma-mirror/r2.env` can override this nonnegative
 integer number of seconds. Durable `published-incrementals/*.record` files in
-`OMA_MIRROR_STATE` record first publication time before the manifest PUT; refreshed
-manifests do not reset it. Previously published links without a record receive a
-full grace period starting at first observation. Keep this state across restarts.
+`OMA_MIRROR_STATE` mark observed and candidate links active before the manifest PUT.
+Only a confirmed publication excluding a link stamps its `superseded_at`, once;
+unchanged ticks never age a current link out or reset an already superseded link's
+grace. Failed or uncertain publication leaves candidate links conservatively active.
+Version 2 records distinguish active links from supersession timestamps; legacy
+first-publication records receive a full new grace when confirmed unreferenced.
+Keep this state across restarts. A cumulative current for days still gets the full
+grace when replaced, including when `--base` replaces the old base plus cumulative.
+When another host publishes a new base, the timer starts grace on its next
+confirmed publication observing that replacement, conservatively extending retention.
 Each successful tick revisits expired records, including when main is unchanged.
 
 Never prune bases or objects in the current manifest. Existing ancestry guards
@@ -140,9 +148,9 @@ ambiguous publication never prunes. Each deletion re-reads and validates the liv
 manifest; an unavailable or invalid manifest defers deletion. Failed deletions
 retain their records for a later successful tick.
 
-At 15-minute ticks, six hours retains about **24 cumulative bundles** (up to 25
+At 15-minute ticks, six hours retains about **25 cumulative bundles** (up to 26
 at the exact expiry boundary, including the current one), plus retained bases.
-At 512 MiB per cumulative this is about **12 GiB**; cumulatives are usually much
+At 512 MiB per cumulative this is about **12.5–13 GiB**; cumulatives are usually much
 smaller. The 512 MiB threshold warns rather than caps size. Failed cleanup,
 concurrent bridge protection, extra manual publications or a longer configured
 grace period can temporarily increase retention. An old-manifest reader downloading
@@ -329,8 +337,9 @@ and curl transport stubs. It covers path publication through checkout, R2 endpoi
 and upload ordering, public/custom-domain and signed GETs, credential-file modes
 and cleanup, no secrets in Git/curl argv, jittered retries, lock contention,
 the exact manifest schema, relative URL confinement, explicit seeding, 100 cumulative
-updates with bounded grace-period retention, a paused old-manifest reader during
-a tick, one-shot 404 manifest refresh and repeated-404 fallback, one-link and
+updates with bounded grace-period retention, a paused old-manifest reader whose
+cumulative was current for over six hours across incremental/base replacement
+and lost publication replies, one-shot 404 manifest refresh and repeated-404 fallback, one-link and
 60-link consumer paths, broken chains,
 bad incremental checksums, prune-after-base ordering, 64 MiB multipart parts,
 part retries/aborts, completion XML errors, HEAD/GET verification, 409 CAS retries,

@@ -299,23 +299,38 @@ put() {
     [[ $status =~ ^2[0-9][0-9]$ ]] || return 1
   fi
 }
-# Persist first publication/observation times independently of refreshed manifest timestamps.
-# Unknown existing links get a full grace period; never infer an older publication time.
+# Observed or possibly published links are active until a confirmed publication
+# excludes them. Version old records conservatively: publication time is not expiry.
 record_incrementals() {
-  python3 -I - "$1" "$OMA_MIRROR_STATE/published-incrementals" <<'PYRECORD'
+  python3 -I - "$1" "$OMA_MIRROR_STATE/published-incrementals" "${2:-referenced}" <<'PYRECORD'
 import pathlib, sys, time
-fields, directory = map(pathlib.Path, sys.argv[1:])
+fields, directory = map(pathlib.Path, sys.argv[1:3])
 directory.mkdir(exist_ok=True)
 now = int(time.time())
+def write(record, state, line):
+    temporary = record.with_suffix('.tmp')
+    temporary.write_text(f'v2 {state} {line}\n')
+    temporary.replace(record)
+referenced = set()
 for line in fields.read_text().splitlines():
     start, tip, sha, size, key = line.split()
     if start == '-':
         continue
     record = directory / (key.removeprefix('inc/') + '.record')
-    if not record.exists():
-        temporary = record.with_suffix('.tmp')
-        temporary.write_text(f'{now} {line}\n')
-        temporary.replace(record)
+    referenced.add(record)
+    write(record, 'active', line)
+if sys.argv[3] == 'confirmed':
+    for record in directory.glob('*.record'):
+        if record in referenced:
+            continue
+        fields = record.read_text().split()
+        if len(fields) == 6:  # Legacy first-publication timestamp: start a full grace.
+            line = ' '.join(fields[1:])
+        elif len(fields) == 7 and fields[:2] == ['v2', 'active']:
+            line = ' '.join(fields[2:])
+        else:
+            continue  # Already superseded (or unknown format); never advance expiry.
+        write(record, now, line)
 PYRECORD
 }
 remove_incremental() (
@@ -329,6 +344,7 @@ remove_incremental() (
   fi
   get manifest.json "$work/live.json" 16777216 || return 1
   python3 -I "$here/mirror_manifest.py" "$work/live.json" > "$work/live-chain" || return 1
+  record_incrementals "$work/live-chain" || return 1
   if grep -Fq " $key" "$work/live-chain"; then return 2; fi
   if [[ $OMA_MIRROR_STORE == path ]]; then rm -f "$OMA_MIRROR_PATH/$key"
   else
@@ -597,14 +613,15 @@ PY
 done
 printf '0\n' > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
 # Revisit durable records on every confirmed publication, including unchanged ticks.
-# The grace period is measured from publication (first observation for pre-existing links).
+# Start grace only after confirmed supersession, including adoption of another host's base.
+record_incrementals "$work/new-chain" confirmed
 prune_now=$(date +%s)
 for record in "$OMA_MIRROR_STATE"/published-incrementals/*.record; do
   [[ -f $record ]] || continue
-  read -r published from to old_sha old_size old_url < "$record"
-  [[ $published =~ ^[0-9]{1,12}$ && $from =~ ^[0-9a-f]{40}$ && $to =~ ^[0-9a-f]{40}$ ]] || continue
+  read -r version superseded_at from to old_sha old_size old_url < "$record"
+  [[ $version == v2 && $superseded_at =~ ^[0-9]{1,12}$ && $from =~ ^[0-9a-f]{40}$ && $to =~ ^[0-9a-f]{40}$ ]] || continue
   [[ $old_url == "inc/${from:0:12}-${to:0:12}.bundle" ]] || continue
-  (( prune_now - published > OMA_MIRROR_KEEP_PREVIOUS_SECONDS )) || continue
+  (( prune_now - superseded_at > OMA_MIRROR_KEEP_PREVIOUS_SECONDS )) || continue
   # A later base can reuse a bridge at/ahead of this tip. Keep the existing ancestry guards.
   if [[ $mode == --base ]]; then
     GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$to" "$base_tip" || continue

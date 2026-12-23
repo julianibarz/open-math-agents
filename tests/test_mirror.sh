@@ -789,8 +789,9 @@ def start(name, stage):
         time.sleep(0.02)
     return proc
 def resume(name, proc):
+    # Force expiry after the publication gate to exercise deletion-time guards.
     for record in (p / (name + '-state') / 'published-incrementals').glob('*.record'):
-        record.write_text('1 ' + record.read_text().split(' ', 1)[1])
+        record.write_text('v2 1 ' + record.read_text().split(' ', 2)[2])
     (p / (name + '.resume')).touch()
     return proc.wait(timeout=30)
 def assert_live():
@@ -887,7 +888,7 @@ REDIRECT_UPLOAD=1 r2_snapshot --base && fail 'redirect treated as successful upl
 python3 - "$T" <<'PYAGE'
 import pathlib, sys
 for record in pathlib.Path(sys.argv[1]).glob('r2-*/published-incrementals/*.record'):
-    record.write_text('1 ' + record.read_text().split(' ', 1)[1])
+    record.write_text('v2 1 ' + record.read_text().split(' ', 2)[2])
 PYAGE
 MANIFEST_CONFLICTS=2 MANIFEST_CONFLICT_STATUS=409 r2_snapshot --base || fail "R2 base conflict recovery: $(cat "$T/r2.log")"
 [[ $(grep -c '^conflict manifest.json$' "$T/calls") == 2 && $(grep -c '^upload base/' "$T/calls") == 1 ]] || fail 'base CAS retries did not reuse uploaded base'
@@ -895,6 +896,15 @@ python3 - "$T" "$NEWEST" <<'PYTEST' || fail 'prune-after-base/order'
 import json,pathlib,sys
 p=pathlib.Path(sys.argv[1]); old=json.loads((p/'before-base').read_text()); m=json.loads((p/'store/manifest.json').read_text())
 assert m['base']['tip'] == sys.argv[2] and m['chain'] == []
+assert all((p/'store'/b['url']).exists() for b in old['chain']), 'base replacement skipped grace'
+assert (p/'store'/old['base']['url']).exists(), 'old base deleted'
+for record in p.glob('r2-*/published-incrementals/*.record'):
+    record.write_text('v2 1 ' + record.read_text().split(' ', 2)[2])
+PYTEST
+r2_snapshot --base || fail "R2 base expiry: $(cat "$T/r2.log")"
+python3 - "$T" <<'PYTEST' || fail 'prune-after-base/expiry'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]); old=json.loads((p/'before-base').read_text())
 assert all(not (p/'store'/b['url']).exists() for b in old['chain'])
 calls=(p/'calls').read_text().splitlines(); publication=calls.index('upload manifest.json')
 assert {'delete ' + link['url'] for link in old['chain']} <= {c for c in calls if c.startswith('delete ')}
@@ -992,31 +1002,42 @@ r2_snapshot && fail 'world-readable env accepted'
 [[ ! -s $T/calls ]] || fail 'insecure env used credentials'
 chmod 600 "$T/r2.env"
 # Hold an old-manifest reader in its base GET while a real tick replaces the cumulative.
-# Use real bundles and a transport gate, then age durable records without waiting six hours.
+# Simulate quiet main for >6 h before the reader, including legacy record migration.
 python3 - "$ROOT" "$T" <<'PYTEST' || fail 'grace period / one manifest re-read'
-import copy, hashlib, json, os, pathlib, shutil, signal, subprocess, sys, time
+import copy, hashlib, itertools, json, os, pathlib, shutil, signal, subprocess, sys, time
 root, p = map(pathlib.Path, sys.argv[1:])
 old = json.loads((p/'before-partial').read_text())
 old_link = old['chain'][0]
 def git(*args):
     return subprocess.run([os.environ['REAL_GIT'], *args], check=True, capture_output=True, text=True).stdout.strip()
-for store_kind in ('path', 'r2'):
-    fx = p / ('grace-' + store_kind); fx.mkdir(); store = fx/'store'
+for store_kind, replacement_mode in itertools.product(('path', 'r2'), ('--incremental', '--base')):
+    fx = p / ('grace-' + store_kind + replacement_mode); fx.mkdir(); store = fx/'store'
     (store/'base').mkdir(parents=True); (store/'inc').mkdir()
     (store/'manifest.json').write_text(json.dumps(old))
     shutil.copyfile(p/'store'/old['base']['url'], store/old['base']['url'])
     shutil.copyfile(p/'alternate.bundle', store/old_link['url'])
     assert hashlib.sha256((store/old_link['url']).read_bytes()).hexdigest() == old_link['sha256']
     git('clone', '-q', '--bare', str(p/'origin.git'), str(fx/'origin.git'))
+    git('init', '-q', '--bare', str(fx/'base.git'))
     git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', old_link['to'])
     producer_env = dict(os.environ, FX=str(fx), CHECK_PRODUCER='1', EXPECT_GITHUB_TOKEN='1',
         OMA_MIRROR_STORE=store_kind, OMA_MIRROR_PATH=str(store), OMA_MIRROR_STATE=str(fx/'state'),
+        OMA_MIRROR_BASE_REPO=str(fx/'base.git'),
         OMA_MIRROR_ENV_FILE=str(p/'r2.env'), OMA_MIRROR_GITHUB_TOKEN=os.environ['FIXTURE_TOKEN'])
     def snapshot(mode='--incremental', **extra):
         result = subprocess.run(['bash', str(root/'tools/mirror_snapshot.sh'), mode],
             env={**producer_env, **extra}, capture_output=True, text=True)
         return result
     result = snapshot('--seed'); assert result.returncode == 0, result.stderr
+    records = fx/'state/published-incrementals'
+    def record_for(link): return records/(link['url'].removeprefix('inc/') + '.record')
+    def expire(record, age=21601):
+        record.write_text('v2 ' + str(int(time.time()) - age) + ' ' + record.read_text().split(' ', 2)[2])
+    old_record = record_for(old_link)
+    # An amend6 record from a cumulative first published seven hours ago.
+    old_record.write_text(str(int(time.time()) - 25200) + ' ' + old_record.read_text().split(' ', 2)[2])
+    result = snapshot(); assert result.returncode == 0, result.stderr
+    assert (store/old_link['url']).exists(), 'quiet tick deleted current cumulative'
     (fx/'calls').write_text('')
     consumer_env = dict(os.environ, FX=str(fx), CHECK_PRODUCER='0', WS=str(fx/'ws'),
         GITHUB_WORKSPACE=str(fx/'workspace'), GITHUB_OUTPUT=str(fx/'output'))
@@ -1033,15 +1054,25 @@ for store_kind in ('path', 'r2'):
                 time.sleep(0.02)
             tip = json.loads((p/'chain-manifest').read_text())['chain'][0]['to']
             git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', tip)
-            result = snapshot(); assert result.returncode == 0, result.stderr
+            supersession_start = int(time.time())
+            if store_kind == 'r2':
+                result = snapshot(replacement_mode, LOST_MANIFEST_REPLY='1')
+                assert result.returncode != 0, 'lost manifest reply accepted'
+                assert old_record.read_text().startswith('v2 active '), 'ambiguous PUT started grace'
+                assert (store/old_link['url']).exists(), 'ambiguous PUT deleted old cumulative'
+            result = snapshot(replacement_mode); assert result.returncode == 0, result.stderr
             current = json.loads((store/'manifest.json').read_text())
-            assert current['chain'][0]['to'] == tip and current['chain'] != old['chain']
+            assert (current['chain'][-1]['to'] if current['chain'] else current['base']['tip']) == tip
+            assert current['chain'] != old['chain']
+            assert int(old_record.read_text().split()[1]) >= supersession_start
             assert (store/old_link['url']).exists(), 'tick pruned the paused reader cumulative'
+            assert (store/old['base']['url']).exists(), 'tick pruned the paused reader base'
             (fx/'reader.resume').touch()
             assert reader.wait(timeout=30) == 0, (fx/'reader.log').read_text()
             assert 'ok=1' in (fx/'output').read_text()
             calls = (fx/'calls').read_text().splitlines()
             assert calls.count('download ' + old_link['url']) == 1
+            assert calls.count('download ' + old['base']['url']) == 1
             assert git('-C', str(fx/'ws'), 'rev-parse', 'main') == tip
         finally:
             if reader.poll() is None: os.killpg(reader.pid, signal.SIGKILL)
@@ -1051,25 +1082,22 @@ for store_kind in ('path', 'r2'):
     git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', next_tip)
     result = snapshot(); assert result.returncode == 0, result.stderr
     latest = json.loads((store/'manifest.json').read_text())
-    records = fx/'state/published-incrementals'
-    def record_for(link): return records/(link['url'].removeprefix('inc/') + '.record')
-    old_record = record_for(old_link)
     observed = old_record.read_text()
     result = snapshot(); assert result.returncode == 0, result.stderr
-    assert old_record.read_text() == observed, 'refresh reset publication time'
+    assert old_record.read_text() == observed, 'refresh reset supersession time'
     for link in (old_link, latest['chain'][0]):
-        record = record_for(link)
-        record.write_text(str(int(time.time()) - 21601) + ' ' + record.read_text().split(' ',1)[1])
+        expire(record_for(link))
     result = snapshot(OMA_MIRROR_KEEP_PREVIOUS_SECONDS='43200')
     assert result.returncode == 0 and (store/old_link['url']).exists(), result.stderr
     result = snapshot(FAIL_FETCH='1')
     assert result.returncode != 0 and (store/old_link['url']).exists(), 'failed tick pruned'
     result = snapshot(); assert result.returncode == 0, result.stderr
     assert not (store/old_link['url']).exists() and not old_record.exists(), 'expired link not cleaned up'
-    assert (store/current['chain'][0]['url']).exists(), 'recent unreferenced link deleted'
+    if current['chain']:
+        assert (store/current['chain'][0]['url']).exists(), 'recent unreferenced link deleted'
     assert (store/latest['chain'][0]['url']).exists(), 'expired current link deleted'
     assert (store/old['base']['url']).exists(), 'base deleted'
-    if store_kind == 'path':
+    if store_kind == 'path' and replacement_mode == '--incremental':
         # 404 rereads exactly once, reuses the base, validates the replacement and fails closed.
         retry_file = fx/'retry-manifest'
         def consume(replacement, **extra):
@@ -1101,7 +1129,7 @@ for store_kind in ('path', 'r2'):
             assert result.returncode != 0 and not (fx/'output').read_text(), failure
             assert not any(c.startswith(('ls-remote ', 'fetch ')) for c in calls), failure
     assert not (fx/'violations').exists(), (fx/'violations').read_text() if (fx/'violations').exists() else ''
-print('grace: paused old reader succeeds; path/R2 expiry preserves current/recent/base; 404 refresh succeeds once, twice fails; replacement validation enforced')
+print('grace: already-old paused reader survives incremental/base replacement and lost replies; path/R2 expiry preserves current/recent/base; 404 refresh succeeds once, twice fails; replacement validation enforced')
 PYTEST
 
 # A hundred ticks must stay bounded, retire old cumulatives, and remain consumable.
@@ -1129,15 +1157,16 @@ for index in range(1, 101):
     tip = git('-C', str(fx/'origin.git'), 'commit-tree', base+'^{tree}', '-p', previous, '-m', f'tick {index}')
     git('-C', str(fx/'origin.git'), 'update-ref', 'refs/heads/main', tip)
     for record in (fx/'state/published-incrementals').glob('*.record'):
-        timestamp, fields = record.read_text().split(' ', 1)
-        record.write_text(str(int(timestamp) - 900) + ' ' + fields)
+        version, timestamp, fields = record.read_text().split(' ', 2)
+        if timestamp != 'active':
+            record.write_text(f'{version} {int(timestamp) - 900} {fields}')
     snapshot()
     m = json.loads((store/'manifest.json').read_text()); assert len(m['chain']) == 1
     link = m['chain'][0]; assert link['from'] == base and link['to'] == tip and m['base'] == original['base']
     assert (store/link['url']).exists()
     if old_url: assert (store/old_url).exists(), 'previous tick lost within grace'
     retained = len(list((store/'inc').iterdir()))
-    assert min(index, 24) <= retained <= min(index, 25), (index, retained)
+    assert min(index, 25) <= retained <= min(index, 26), (index, retained)
     old_url = link['url']
     # The consumer must skip all legacy links once over the cap; they deliberately are not stored.
     if index <= 60:
@@ -1163,7 +1192,7 @@ legacy['chain'].append(dict(url=f'inc/{legacy["chain"][-1]["to"][:12]}-{tip[:12]
 (store/'manifest.json').write_text(json.dumps(legacy)); snapshot()
 assert json.loads((store/'manifest.json').read_text())['chain'] == json.loads(final)['chain']
 assert not (fx/'violations').exists(), (fx/'violations').read_text() if (fx/'violations').exists() else ''
-print('100 incremental publications: one link each, six-hour retention bounded to 24–25 cumulatives; consumers: 1 link and 60 links + one GitHub delta')
+print('100 incremental publications: one link each, six-hour supersession retention bounded to 25–26 cumulatives; consumers: 1 link and 60 links + one GitHub delta')
 PYTEST
 
 # Real multi-part bytes with a low trigger: 64 MiB + final short part. All transport stays in the stub.
