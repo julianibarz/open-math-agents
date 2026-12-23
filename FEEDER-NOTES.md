@@ -1,0 +1,156 @@
+# Accept-lane box feeder
+
+Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`. Nothing is deployed or enabled upstream.
+
+Files changed: `tools/accept_lane.py` integrates the opt-in settings and runtime;
+`tools/accept_lane_feeder.py` supplies durable scheduling, heartbeat, stop handling and release recovery;
+`tests/test_accept_lane_feeder.py` exercises them without sockets; this file and `NOTES.md` document the change.
+`tools/leanfast.py`, receipt verification, site authorization and all workflows are unchanged.
+
+The original script already repeats claims unless `ACCEPT_LANE_ONCE=1`. `--loop` opts into the new persistent
+feeder controls. Without `--loop` and without key mode, the old clamp, request bodies, retry logic and logs remain
+unchanged. The tests compare a complete legacy claim/check/report cycle with the local `dc3e425` source, including
+its exact output and calls. No new default is applied to Actions/OIDC workflows.
+
+## Settings
+
+All new settings are environment variables, except `--loop`. Invalid values refuse startup with exit 2; numeric
+values are validated, never clamped. Names and permitted ranges are logged, never supplied values.
+New `OMA_ACCEPT_LANE_*` controls require `--loop` or `OMA_ACCEPT_LANE_KEYS=1`; supplying them without an opt-in
+refuses startup. Existing `ACCEPT_LANE_*` settings otherwise retain their legacy parsing and defaults.
+
+| Setting | Default | Accepted values / effect |
+| --- | --- | --- |
+| `ACCEPT_LANE_ENABLED` | Off | Existing master switch: only `1` starts anything. |
+| `--loop` | Off | Durable feeder runtime; requires a writable state directory; conflicts with `ACCEPT_LANE_ONCE=1`. |
+| `OMA_ACCEPT_LANE_KEYS` **on the box** | `0` | Strict `0` or `1`; `1` selects key-mode scheduling defaults. Contains no key material. |
+| `OMA_ACCEPT_LANE_INFLIGHT` | `1`; key mode `4` | Integer `1..32`, maximum concurrent live claims. Shadow still uses one sampling slot. |
+| `OMA_ACCEPT_LANE_IDLE_ONLY` | `1`; key mode `0` | Strict `0` or `1`; require an empty checker queue and available slots when `1`. Signed capacity still caps every claim. |
+| `OMA_ACCEPT_LANE_ORDER` | `last`; key mode `normal` | Exactly `last` or `normal`. `last` sends `ORDER_LAST + position`; `normal` omits `order` so the gateway assigns it. |
+| `OMA_ACCEPT_LANE_BACKOFF_BASE` | `5` seconds | Integer `1..3600`; initial ceiling for consecutive errors or empty/no-room cycles under `--loop`. |
+| `OMA_ACCEPT_LANE_BACKOFF_MAX` | `60` seconds | Integer from the base through `3600`; maximum exponential backoff ceiling. |
+| `ACCEPT_LANE_STATE_DIR` | First directory in `STATE_DIRECTORY` | Under `--loop`, must be an existing absolute directory writable by the service user. Holds `feeder.json`, `feeder.lock` and the existing check/sync counters. |
+| `OMA_ACCEPT_LANE_HEARTBEAT_FILE` | State directory `/heartbeat.json` | Under `--loop`, absolute file path with an existing parent; atomic JSON replacement, mode `0600`. |
+| `OMA_ACCEPT_LANE_STOP_FILE` | State directory `/STOP` | Under `--loop`, absolute file path with an existing parent. Its existence stops new work. |
+| `ACCEPT_LANE_STOP_BUDGET` | `90` seconds | Existing cleanup budget; applies to STOP/SIGTERM cleanup. |
+| Existing credential settings | Existing defaults | `ACCEPT_LANE_SITE_KEY_FILE`, `LEANFAST_SECRET_FILE`, `LEANFAST_KEY_ID`, `ACCEPT_LANE_RECEIPT_KEYS`: unchanged; see `docs/accept-lane.md`. |
+
+The old `ACCEPT_LANE_INFLIGHT` clamp and `ACCEPT_LANE_IDLE_ONLY` remain on the legacy path. On an opted-in path,
+these existing names are strictly validated aliases of the new `OMA_` settings: an explicitly configured limit
+of one or idle-only mode is honored. If both names are supplied, they must agree; neither can silently override
+the other. Heartbeat, STOP, cooldowns and release recovery require
+`--loop`; key mode alone changes scheduling defaults. Heartbeat/STOP paths cannot alias credentials, state,
+check counters or the status file, and cannot be symlinks.
+
+For consecutive idle/error cycles numbered `k`, each slot waits a random duration uniformly between half and all
+of `min(max, base * 2^(k-1))`. Successful work resets that sequence. The existing shadow sampling interval and
+sync-fault pacing remain additional lower bounds. No response body or exception message is logged.
+
+Each service (site and gateway) has one shared, persisted rate-limit gate across all slots. HTTP 429, and HTTP 403
+with rate/secondary-limit evidence, start a **300-second** cooldown; repeated limits double it to **600 seconds**,
+then stay there. `Retry-After` seconds, HTTP dates, JSON `retry_after`, and exhausted `X-RateLimit-Reset` windows can
+extend that deadline beyond 600 seconds: the server's instruction is never shortened. Ordinary authentication or
+scope refusals still stop the lane. Site 429s remain counted in the existing status counters.
+
+Only one request can probe a service at the end of a cooldown. The next window is reserved on disk **before**
+that probe, so restarting during it cannot issue another early attempt. A successful probe reopens ordinary
+traffic. One process may use a state directory at a time, enforced with a file lock; use the same state directory
+across restarts, and one feeder per credential. Do not delete `feeder.json` to clear a cooldown.
+
+The heartbeat contains UTC `time`, `pid`, `state`, `last_result` and `pending_claims`. It refreshes at least every
+approximately 10 seconds during waits/normal operation, and on result/state changes. STOP is checked between
+items and at intervals of at most 250 ms during feeder sleeps; an outstanding HTTP request remains bounded by
+its existing timeout. SIGTERM and SIGINT use the same stop event and cleanup budget.
+
+Uncredited claim items are reported back before cancelling the checker batch. Claim intent is journaled before
+the claim request, so even a lost claim response can be reconciled with `renew`. If release cannot be acknowledged
+within the stop budget, the feeder logs the pending count, retains the journal, and exits **3**, not a successful
+clean-stop status. On restart it renews/reconciles and releases those claims before acquiring new work. A server
+outage cannot guarantee immediate release; the durable journal and the server's existing lease expiry cover that
+case. Configuration/state corruption or a competing process refuses startup with **2**. Secrets and submitted
+file contents are never stored in feeder state or heartbeat files.
+
+## Run on a box
+
+Use a dedicated Unix service user and Python 3.10+; only the standard library is required. Install the reviewed
+`accept_lane.py`, `accept_lane_feeder.py`, unchanged `leanfast.py`, and `receipt_keys.json` together in
+`/opt/lts-lane`. Provision the bearer token and gateway secret through the existing secure credential mechanism,
+as files readable only by the service user (`0400`). Never put their contents in arguments, shell commands,
+environment files or logs. `LEANFAST_SECRET` remains refused.
+
+Example `/etc/lts/accept-lane.env` contains only switches, URLs and paths:
+
+```ini
+ACCEPT_LANE_ENABLED=1
+OMA_ACCEPT_LANE_KEYS=1
+OMA_ACCEPT_LANE_INFLIGHT=4
+ACCEPT_LANE_SITE=https://lefttosolve.com
+ACCEPT_LANE_SITE_KEY_FILE=/etc/lts/site-lane.key
+LEANFAST_URL=https://YOUR-CHECKER-GATEWAY
+LEANFAST_KEY_ID=lts-hzlane-1
+LEANFAST_SECRET_FILE=/etc/lts/lts-hzlane-1.key
+```
+
+Minimal systemd service (replace the gateway placeholder above first):
+
+```ini
+[Unit]
+Description=Accept-lane feeder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ltslane
+WorkingDirectory=/opt/lts-lane
+EnvironmentFile=/etc/lts/accept-lane.env
+StateDirectory=lts-lane
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/lts-lane/accept_lane.py --loop
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=60
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target
+```
+
+For a manual run, set the same nonsecret variables, set `ACCEPT_LANE_STATE_DIR` to a persistent directory owned by
+the service user, and run `python3 -I /opt/lts-lane/accept_lane.py --loop` as that user. Monitor the heartbeat and
+pending claim count. Create `/var/lib/lts-lane/STOP` or send SIGTERM to stop. Remove only the STOP file before an
+intentional restart; preserve the cooldown/release journal. No provisioning or service command was run here.
+
+## Guillaume's side
+
+- Enable the Worker's **secret** `OMA_ACCEPT_LANE_KEYS` as its existing JSON map of lane name to SHA-256 token hash.
+  This is different from the box's boolean `OMA_ACCEPT_LANE_KEYS=1`; the Worker must never receive the boolean as
+  its key map. The actual bearer token stays in the box's protected file. Empty/unset Worker keys keep this path off.
+- Enable the chosen accept mode and its required deployed schema: `OMA_ACCEPT_SHADOW=1` for sampling, or
+  `OMA_ACCEPT_CREDIT=1` for live credit; keep `OMA_ACCEPT_KILL=0` only when operation is intended. Pin the checker's
+  production receipt public keys in `OMA_HZ1_RECEIPT_KEYS`. Provision/authorize the lane's gateway credential and
+  review per-key gateway capacity and `OMA_ACCEPT_LANE_RPM` (site default 30 requests/minute) for four live slots.
+- Keep `batch-pr.yml` on `main` enabled with its existing `id-token: write` permission and main-index/admission
+  synchronization. The box uses bearer authorization and does not obtain or impersonate an Actions OIDC token.
+  No new workflow is authorized by this patch. For the existing Actions shadow comparison, the repository's
+  `SITE_ACCEPT_SHADOW=1` must be coordinated with the Worker's shadow setting, as documented in `batch-pr.yml`.
+- Confirm the live accept-to-main publisher/mirror workflow before enabling live credit. This checkout has no
+  `tools/accept_mirror.sh` or `accept-mirror.yml`; the separate publisher/mirror deployment is an outstanding
+  integration dependency. The feeder claims/checks/accepts/releases; it does not publish files to main.
+
+## Offline validation
+
+- `python3 -I tests/test_accept_lane_feeder.py`: **41 tests passed**, including the baseline comparison, strict
+  settings, three concurrent live claims, jitter bounds, persistent 429/403 cooldowns, Retry-After, atomic heartbeat,
+  process locking, STOP between items/during sleep, real subprocess SIGTERM, release recovery and secret exclusion.
+- `node --experimental-strip-types --no-warnings --test tests/acceptlane.test.mjs`: **20 passed**.
+- The same Node command with `acceptadmit`, `acceptaudit`, `acceptenv`, `acceptledger9`, `acceptledger10`,
+  `acceptledger12`, `acceptroute` and `acceptshadow` test files: **233 passed**. Total acceptance Node tests: **253**.
+- `python3 tests/test_leanfast_sign.py`: **4 check groups passed** (signing, event parsing, nonce, batch order).
+- Python compilation, `bash -n tests/test_accept_lane.sh`, `git diff --check`, and unchanged `leanfast.py`
+  comparison with `dc3e425`: passed.
+- `bash tests/test_accept_lane.sh` was attempted using the installed GNU date utilities. Its localhost mock servers
+  were denied socket binding by the sandbox (`PermissionError: Operation not permitted`), so **0 of 23 cases ran**.
+  No permission escalation, network access, dependency install, commit or push was performed.
+
+An eventual PR is infrastructure: title `[infra] ...`, with the relevant issue reference when supplied, and a
+maintainer/manual merge. No proof, statement, reduction, content or data file was changed.

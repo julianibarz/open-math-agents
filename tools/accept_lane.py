@@ -88,6 +88,11 @@ Every 429 from the site is logged on its own line, "site 429 rate_limited #<coun
 the status file).
 Logs: ids, paths, hashes, counts and status codes only; never a token, a file's text, or the server's reasons (they
 can quote the file); the reasons go to the site in the report, as every lane sends them.
+
+Opt-in box feeder: --loop adds durable cooldowns, heartbeat, STOP-file handling and release recovery.
+OMA_ACCEPT_LANE_KEYS=1 selects box defaults (4 claims, idle-only off, normal server order).
+See FEEDER-NOTES.md for the strictly validated OMA_ACCEPT_LANE_* settings. Without either opt-in,
+the legacy defaults, clamps, retry handling and output above are unchanged.
 """
 import base64, calendar, hashlib, importlib.util, json, os, re, secrets, signal, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
@@ -100,11 +105,20 @@ LIVE_RETRY_MAX = 21000   # (the site refuses a lane's retryAt past 6 h)
 EXIT = {"code": 0}
 CLAIM_LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
+FEEDER = None
+FEEDER_LIB = None
+REDACTIONS = ()
+
+
+def redacted(msg):
+    for value in REDACTIONS:
+        msg = msg.replace(value, "[redacted]")
+    return msg
 
 
 def log(msg: str):
     with LOG_LOCK:
-        print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " accept_lane: " + msg, flush=True)
+        print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " accept_lane: " + redacted(msg), flush=True)
 
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
@@ -113,7 +127,7 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 def safe(v, n: int = 40) -> str:
     """A string the site (or anything outside the box) controls, made fit for the log: only [A-Za-z0-9_.:-] kept (any
     other character "?"), at most n characters. Never a newline, a control character or an escape sequence."""
-    return _UNSAFE.sub("?", v if isinstance(v, str) else str(v))[:n]
+    return _UNSAFE.sub("?", redacted(v if isinstance(v, str) else str(v)))[:n]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -141,6 +155,10 @@ def _load_leanfast():
 
 
 LF = _load_leanfast()
+
+
+def gateway_call(*args, **kwargs):
+    return LF.call(*args, **kwargs) if FEEDER is None else FEEDER.gateway_call(LF, *args, **kwargs)
 
 # --- Ed25519 verification (RFC 8032 section 6, the reference verifier; `cryptography` used instead when installed) ----
 _P = 2 ** 255 - 19
@@ -458,6 +476,8 @@ class Site:
         """(status, answer) of POST /api/queue; 429 waits its retry_after, no answer or a 5xx is tried again (3 tries;
         must, a give-back: 8, and within the stop budget once stopping). 401/403 raise SiteRefused; the kill switch's
         errors raise SiteKilled."""
+        if FEEDER is not None:
+            return self.feeder_post(body, timeout, must)
         data = json.dumps(body, separators=(",", ":")).encode()
         st, ans = 0, None
         for t in range(8 if must else tries):
@@ -488,6 +508,30 @@ class Site:
                 break
             if t + 1 >= (8 if must else tries) or not pause(wait, must):
                 break
+        return st, ans
+
+    def feeder_post(self, body, timeout, must):
+        def on_limit(status):
+            if status == 429:
+                with self.lock:
+                    self.stats["site_429"] = self.stats.get("site_429", 0) + 1
+        def send():
+            req = urllib.request.Request(self.base + "/api/queue", data=json.dumps(body, separators=(",", ":")).encode(), method="POST")
+            req.add_header("Content-Type", "application/json")
+            token = self._token()
+            global REDACTIONS
+            REDACTIONS = tuple(set(REDACTIONS) | {token}) if token else REDACTIONS
+            req.add_header("Authorization", "Bearer " + token)
+            limit = min(timeout, max(1, stop_left())) if STOP.is_set() else timeout
+            with OPENER.open(req, timeout=limit) as r:
+                return r.status, r.read(), r.headers
+        result = FEEDER.request("site", send, must=must, on_limit=on_limit)
+        st, ans = result["status"], result["body"]
+        err = ans.get("error", "") if isinstance(ans, dict) else ""
+        if err in KILL_ERRORS:
+            raise SiteKilled(err)
+        if st in (401, 403) and not result.get("rate_limited"):
+            raise SiteRefused(f"HTTP {st}", err, st)
         return st, ans
 
 
@@ -666,12 +710,16 @@ def classify(res: dict):
 
 def run_claim(cfg, site: Site, slot: int, stats: dict) -> str:
     """One cycle; returns "idle", "busy" (worked), "shadow" (a sample taken: wait the shadow interval), "error"."""
-    h = LF.call("GET", "/v1/health", timeout=30)
+    if FEEDER is not None and FEEDER.stopping():
+        return "idle"
+    h = gateway_call("GET", "/v1/health", timeout=30)
     pct, txt = busy_of(h)
     stats["busy_pct"] = pct
     log(f"slot {slot}: {txt}")
     with CLAIM_LOCK:
-        cap = LF.call("GET", "/v1/capacity", timeout=30)
+        if FEEDER is not None and FEEDER.stopping():
+            return "idle"
+        cap = gateway_call("GET", "/v1/capacity", timeout=30)
         n = room_of(cap, cfg)
         if n < 0:
             log(f"slot {slot}: capacity: HTTP {cap.get('status')}: nothing claimed")
@@ -702,14 +750,38 @@ def run_claim(cfg, site: Site, slot: int, stats: dict) -> str:
             n = min(n, cfg.shadow_files, free if free is not None else n)
         # (the site's claim-time form c<14 digits>, so holdBlocked applies; "hzl" + hex: never a GitHub lane's id)
         claim = "c" + time.strftime("%Y%m%d%H%M%S", time.gmtime()) + "hzl" + secrets.token_hex(4)
-        st, ans = site.post({"action": "claim", "claim": claim, "n": n, **({"newPaths": True} if cfg.new_paths else {})})
+        if FEEDER is not None:
+            FEEDER.remember(claim, mode, [])   # Intent first: a lost claim response is recoverable via renew.
+        try:
+            st, ans = site.post({"action": "claim", "claim": claim, "n": n, **({"newPaths": True} if cfg.new_paths else {})})
+        except Exception as ex:
+            if FEEDER is not None:
+                if isinstance(ex, (FEEDER_LIB.CoolingDown, FEEDER_LIB.Stopped, SiteRefused, SiteKilled)):
+                    FEEDER.released(claim, [])
+                else:
+                    EXIT["code"] = 3
+                    STOP.set()
+            raise
     files = (ans or {}).get("files") if isinstance(ans, dict) else None
     if cfg.new_paths and st == 200 and isinstance(ans, dict) and ans.get("newPaths") is not True:
         log(f"slot {slot}: claim {claim}: the site did not apply newPaths (an older site): files on main may be in it")
     if st != 200 or not isinstance(files, list):
+        if FEEDER is not None:
+            if 400 <= st < 500:
+                FEEDER.released(claim, [])
+            else:
+                EXIT["code"] = 3
+                STOP.set()   # Ambiguous response: renew/release this intent on restart, never claim again now.
         log(f"slot {slot}: claim {claim}: HTTP {st}: nothing claimed")
         return "error"
+    if FEEDER is not None and any(not isinstance(f, dict) or type(f.get("seq")) is not int for f in files):
+        EXIT["code"] = 3
+        STOP.set()
+        log(f"slot {slot}: claim response malformed; intent retained for recovery; stopping")
+        return "error"
     if not files:
+        if FEEDER is not None:
+            FEEDER.released(claim, [])
         log(f"slot {slot}: claim {claim}: empty ({safe((ans or {}).get('claimState', '?'), 40)})")
         return "idle"
     log(f"slot {slot}: claim {claim} ({mode}): {len(files)} files (receipts {safe(files[0].get('seq'), 12)}..{safe(files[-1].get('seq'), 12)}), oma_commit {safe(commit, 12)}")
@@ -729,8 +801,12 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
     held = [f.get("seq") for f in files if isinstance(f.get("seq"), int)]
     bid, done_batch = None, False
     try:
+        if FEEDER is not None:
+            FEEDER.remember(claim, mode, held)
         paths = {f.get("path") for f in files}
         for f in files:
+            if FEEDER is not None and FEEDER.stopping():
+                break
             seq, path = f.get("seq"), f.get("path")
             if not isinstance(seq, int) or not isinstance(path, str):
                 continue
@@ -767,14 +843,18 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
             by_id[f"s{s}"] = s
         payload = {"files": [{"id": i, "path": rows[s]["path"], "order": rows[s]["order"], "content": rows[s]["data"].decode("utf-8")} for i, s in by_id.items()],
                    "oma_commit": commit, "client_batch_id": f"{claim}-p1", "try_timeout_s": cfg.try_timeout, "lease_s": cfg.lease}
+        if not getattr(cfg, "order_last", True):
+            for f in payload["files"]:
+                del f["order"]   # Normal order: the gateway assigns it, as in leanfast.py batch().
         ans = {"status": 0}
-        for t in range(3):   # (the same client_batch_id: a retried POST never queues twice)
-            ans = LF.call("POST", "/v1/batches", payload, timeout=120)
+        for t in range(1 if FEEDER is not None else 3):   # (the same client_batch_id: a retried POST never queues twice)
+            ans = gateway_call("POST", "/v1/batches", payload, timeout=120)
             if ans.get("status") in (200, 202) and isinstance((ans.get("body") or {}).get("batch_id"), str):
                 break
             if ans.get("status") not in (0, 429) and ans.get("status", 0) < 500 or STOP.is_set():
                 break
-            STOP.wait(min(60, ans.get("retry_after") or 5 * (t + 1)))
+            if FEEDER is None:
+                STOP.wait(min(60, ans.get("retry_after") or 5 * (t + 1)))
         payload = None
         for r in rows.values():
             r["data"] = None   # (the bytes are not kept past the POST)
@@ -799,11 +879,13 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                 if st == 200 and isinstance((rn or {}).get("held"), list):
                     held = [s for s in rn["held"] if isinstance(s, int)]
             if now - last_lease >= cfg.lease / 3:
-                LF.call("POST", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/renew", {}, timeout=10)
+                gateway_call("POST", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/renew", {}, timeout=10)
                 last_lease = now
-            ev = LF.call("GET", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/events?after={after}&wait=20", timeout=30)
+            ev = gateway_call("GET", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/events?after={after}&wait=20", timeout=30)
             body = ev.get("body") if isinstance(ev.get("body"), dict) else {}
             if ev.get("status") != 200:
+                if FEEDER is not None:
+                    return "error"
                 STOP.wait(5)
                 continue
             for e in body.get("events") or []:
@@ -908,9 +990,14 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                     out[q] = skip(out[q], mode == "live")
             give_back(cfg, site, slot, claim, files, held, out, credited, stats, mode)
         finally:
+            if FEEDER is not None and claim in FEEDER.pending():
+                EXIT["code"] = 3
+                stop_left()
+                STOP.set()
+                log(f"slot {slot}: release incomplete; claim retained for recovery; stopping")
             if bid and not done_batch:
-                for _ in range(3):
-                    c = LF.call("DELETE", f"/v1/batches/{urllib.parse.quote(bid, safe='')}", timeout=10)
+                for _ in range(1 if FEEDER is not None else 3):
+                    c = gateway_call("DELETE", f"/v1/batches/{urllib.parse.quote(bid, safe='')}", timeout=10)
                     if c.get("status") in (200, 202, 204, 404) or (STOP.is_set() and stop_left() <= 2):
                         break
 
@@ -951,6 +1038,8 @@ def report_chunks(rows, max_bytes):
 
 
 def give_back(cfg, site, slot, claim, files, held, out, credited, stats, mode="shadow"):
+    if FEEDER is not None:
+        FEEDER.released(claim, credited)
     rows = []
     for f in files:
         s = f.get("seq")
@@ -977,8 +1066,13 @@ def give_back(cfg, site, slot, claim, files, held, out, credited, stats, mode="s
                     raise
             break
         okn = sum(1 for x in (ans or {}).get("results", []) if isinstance(x, dict) and x.get("ok") is True) if st == 200 else 0
+        if FEEDER is not None and st == 200:
+            FEEDER.released(claim, {x.get("seq") for x in (ans or {}).get("results", []) if isinstance(x, dict) and x.get("ok") is True})
         if okn < len(part):
             log(f"slot {slot}: claim {claim}: report HTTP {st}: {okn} of {len(part)} recorded (the rest return when the lease ends)")
+        if FEEDER is not None:
+            acknowledged = {x.get("seq") for x in (ans or {}).get("results", []) if isinstance(x, dict) and x.get("ok") is True} if st == 200 else set()
+            part = [r for r in part if r["seq"] in acknowledged]
         k = sum(1 for r in part if r["outcome"] == "rejected")
         stats["skipped"] = stats.get("skipped", 0) + sum(1 for r in part if r.get("laneSkip"))
         rej, given = rej + k, given + len(part) - k
@@ -1003,8 +1097,13 @@ def write_status(cfg, stats):
 
 
 def slot_loop(cfg, site, slot, stats):
+    failures = 0
     while not STOP.is_set():
         try:
+            if FEEDER is not None:
+                if not FEEDER.wait(FEEDER.cooldown_left()):
+                    return
+                FEEDER.heartbeat(state="working")
             r = run_claim(cfg, site, slot, stats)
         except SiteKilled as e:
             log(f"slot {slot}: the site's kill switch ({e}): stopping")
@@ -1020,6 +1119,21 @@ def slot_loop(cfg, site, slot, stats):
         except Exception as e:   # (never a file's text: the exception's type only)
             log(f"slot {slot}: error {type(e).__name__}: backing off")
             r = "error"
+        if FEEDER is not None:
+            failures = failures + 1 if r in ("idle", "error") else 0
+            w = FEEDER_LIB.backoff(cfg.backoff_base, cfg.backoff_max, failures) if failures else 0
+            if r in ("shadow", "sync") or stats.get("mode") == "shadow":
+                w = max(w, cfg.shadow_interval if stats.get("mode") == "shadow" else 0,
+                        sync_wait(cfg, slot) if r == "sync" else 0)
+            try:
+                FEEDER.heartbeat(state="backoff" if w else "working", result=r, force=True)
+            except OSError:
+                log("feeder heartbeat unavailable: stopping")
+                EXIT["code"] = 3
+                stop_left()
+                STOP.set()
+            FEEDER.wait(max(w, FEEDER.cooldown_left()))
+            continue
         w = {"idle": cfg.idle_s, "error": cfg.error_s, "shadow": cfg.shadow_interval}.get(r, 0)
         if r == "sync":   # (sync faults: this slot backs off, doubling; in shadow never sooner than the sample interval)
             w = max(sync_wait(cfg, slot), cfg.shadow_interval if stats.get("mode") == "shadow" else 0)
@@ -1030,7 +1144,8 @@ def slot_loop(cfg, site, slot, stats):
         STOP.wait(w)
 
 
-def config() -> "Cfg | None":
+def config(loop=False) -> "Cfg | None":
+    global FEEDER_LIB, REDACTIONS
     c = Cfg()
     e = os.environ
     allow_http = e.get("ACCEPT_LANE_ALLOW_HTTP") == "1"
@@ -1038,6 +1153,14 @@ def config() -> "Cfg | None":
     c.site_key = e.get("ACCEPT_LANE_SITE_KEY_FILE", "/etc/lts/site-lane.key").strip()
     lf = e.get("LEANFAST_URL", "").strip()
     errs = []
+    c.loop, c.key_mode, c.order_last = loop, e.get("OMA_ACCEPT_LANE_KEYS") == "1", True
+    if e.get("OMA_ACCEPT_LANE_KEYS", "0") not in ("0", "1"):
+        errs.append("OMA_ACCEPT_LANE_KEYS: 0 or 1 required (client switch, not the Worker's key map)")
+    if not (loop or c.key_mode) and any(name in e for name in (
+            "OMA_ACCEPT_LANE_INFLIGHT", "OMA_ACCEPT_LANE_IDLE_ONLY", "OMA_ACCEPT_LANE_ORDER",
+            "OMA_ACCEPT_LANE_BACKOFF_BASE", "OMA_ACCEPT_LANE_BACKOFF_MAX",
+            "OMA_ACCEPT_LANE_HEARTBEAT_FILE", "OMA_ACCEPT_LANE_STOP_FILE")):
+        errs.append("OMA_ACCEPT_LANE_* feeder settings require --loop or OMA_ACCEPT_LANE_KEYS=1")
     for name, u in (("ACCEPT_LANE_SITE", c.site), ("LEANFAST_URL", lf)):
         p = urllib.parse.urlsplit(u)
         if not (p.scheme == "https" or (allow_http and p.scheme == "http")) or not p.hostname:
@@ -1067,7 +1190,7 @@ def config() -> "Cfg | None":
     c.max_files = num("ACCEPT_LANE_MAX_FILES", 200, 1, 200)
     # one claim in flight, whatever ACCEPT_LANE_INFLIGHT says (Julian's box review of 310860f: clamped in code for now)
     c.inflight = 1
-    if os.environ.get("ACCEPT_LANE_INFLIGHT", "1").strip() not in ("", "1"):
+    if not (loop or c.key_mode) and os.environ.get("ACCEPT_LANE_INFLIGHT", "1").strip() not in ("", "1"):
         log("ACCEPT_LANE_INFLIGHT ignored: one claim in flight")
     c.idle_s = num("ACCEPT_LANE_IDLE_SECONDS", 60, 1, 3600)
     c.error_s = num("ACCEPT_LANE_ERROR_SECONDS", 300, 1, 3600)
@@ -1097,6 +1220,19 @@ def config() -> "Cfg | None":
     if np not in ("", "0", "1"):
         errs.append("ACCEPT_LANE_NEW_PATHS: 1 (new paths only) or 0")
     c.new_paths = np == "1"
+    if loop or c.key_mode:
+        spec = importlib.util.spec_from_file_location("accept_lane_feeder", os.path.join(HERE, "accept_lane_feeder.py"))
+        FEEDER_LIB = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(FEEDER_LIB)
+        try:
+            FEEDER_LIB.settings(c, e, loop, sd)
+        except ValueError as ex:
+            errs.append(str(ex))   # Locally generated setting names/ranges only, never the supplied value.
+        try:
+            with open(c.site_key, encoding="utf-8") as f:
+                REDACTIONS = tuple(v for v in (f.read().strip(), LF._secret_file()) if v)
+        except (UnicodeError, OSError):
+            errs.append("feeder credential files cannot be read")
     if errs:
         for x in errs:
             log("config: " + x)
@@ -1104,11 +1240,27 @@ def config() -> "Cfg | None":
     return c
 
 
-def main() -> int:
+def recover_claims(cfg, site, stats):
+    """Reconcile acknowledged/expired claims, then release the remainder before new work."""
+    for claim, row in FEEDER.pending().items():
+        st, ans = site.post({"action": "renew", "claim": claim}, timeout=30, must=True)
+        held = ans.get("held") if st == 200 and isinstance(ans, dict) else None
+        if not isinstance(held, list) or any(type(s) is not int for s in held):
+            return False
+        # renew also recovers a claim intent whose original response was lost.
+        FEEDER.remember(claim, row["mode"], held)
+        FEEDER.released(claim, [])   # Remove a journal entry if renew says nothing is held any more.
+        files = [{"seq": s} for s in held]
+        give_back(cfg, site, 0, claim, files, held, {}, set(), stats, row["mode"])
+    return not FEEDER.pending()
+
+
+def main(argv=None) -> int:
+    global FEEDER
     if os.environ.get("ACCEPT_LANE_ENABLED") != "1":
         log("off (ACCEPT_LANE_ENABLED is not 1): nothing claimed")
         return 0
-    cfg = config()
+    cfg = config(loop="--loop" in (argv or []))
     if cfg is None:
         return 2
     def on_stop(*_):
@@ -1118,20 +1270,61 @@ def main() -> int:
         signal.signal(s, on_stop)
     stats = {"credited": 0, "given_back": 0, "rejected": 0, "would_accept": 0, "site_429": 0, "busy_pct": None, "mode": None}
     site = Site(cfg.site, cfg.site_key, stats)
+    if cfg.loop:
+        try:
+            FEEDER = FEEDER_LIB.Feeder(cfg, STOP, stop_left, log)
+        except Exception:
+            log("config: feeder state/heartbeat unavailable, invalid, or already in use")
+            return 2
+        try:
+            while FEEDER.pending():
+                if recover_claims(cfg, site, stats):
+                    break
+                if not FEEDER.wait(cfg.backoff_max):
+                    break
+        except Exception as ex:
+            log(f"feeder recovery: {type(ex).__name__}; no new claims")
+            EXIT["code"] = 2 if isinstance(ex, SiteRefused) and ex.status == 401 else 3
+            STOP.set()
     log(f"on: live {cfg.inflight} claim(s) of at most {cfg.max_files} files; shadow {cfg.shadow_files} files every "
         f"{cfg.shadow_interval} s; {len(cfg.keys)} pinned receipt key(s) ({' '.join(sorted(cfg.keys))}); rejections {cfg.reject}; checks state "
         + ("kept" if cfg.checks.path else "in memory") + ("; new paths only (newPaths)" if cfg.new_paths else ""))
     threads = [threading.Thread(target=slot_loop, args=(cfg, site, k + 1, stats), daemon=True) for k in range(cfg.inflight)]
     for t in threads:
+        if FEEDER is not None and FEEDER.stopping():
+            break
         t.start()
         if cfg.inflight > 1:
-            STOP.wait(5)   # (staggered: the second claim sees the room the first left)
+            (FEEDER.wait if FEEDER is not None else STOP.wait)(5)   # (staggered: the second claim sees the room the first left)
     while any(t.is_alive() for t in threads):
         for t in threads:
-            t.join(timeout=1)
+            if t.ident is not None:
+                t.join(timeout=1 / cfg.inflight if FEEDER is not None else 1)
+        if FEEDER is not None:
+            try:
+                FEEDER.stopping()
+                FEEDER.heartbeat()
+            except OSError:
+                log("feeder heartbeat unavailable: stopping")
+                EXIT["code"] = 3
+                on_stop()
+    if FEEDER is not None:
+        pending = len(FEEDER.pending())
+        if FEEDER.failed:
+            EXIT["code"] = EXIT["code"] or 3
+        if pending:
+            log(f"feeder stopped with {pending} pending claim(s): release journal retained; recovery required")
+            EXIT["code"] = EXIT["code"] or 3
+        try:
+            FEEDER.heartbeat(state="stopped", result="release_pending" if pending else "stopped", force=True)
+        except OSError:
+            EXIT["code"] = EXIT["code"] or 3
+        finally:
+            FEEDER.close()
+            FEEDER = None
     log(f"stopped: {stats['credited']} credited, {stats['given_back']} given back, {stats['rejected']} rejected, {stats['site_429']} site 429s")
     return EXIT["code"]
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
