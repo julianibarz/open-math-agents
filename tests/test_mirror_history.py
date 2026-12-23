@@ -439,6 +439,26 @@ round_rows
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_non_string_content_is_skipped_before_hashing_or_requeue(self):
+        source = self.section("round_rows() {", "# Recover reports across")
+        for value in (None, False, 42, [], {}, "missing"):
+            with self.subTest(content=value):
+                row = self.row()
+                if value == "missing":
+                    del row["content"]
+                else:
+                    row["content"] = value
+                (self.base / "mirror.rows").write_text(json.dumps(row) + "\n")
+                result = self.run_shell(source, self.row_setup() + """
+unexpected() { echo unexpected >> "$BC/unexpected"; return 1; }
+G=(unexpected)
+sig_ok() { unexpected; }; mirror() { unexpected; }; queue_api() { unexpected; }
+round_rows
+[[ ${#SEQ[@]} == 0 && ${#ROW_HOLD[@]} == 0 && ${#SKIP_ID[@]} == 0 ]]
+[[ ! -e $BC/mirror.already-proved.jsonl && ! -e $BC/unexpected ]]
+""")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_mismatch_and_saved_mismatch_wait_for_recovery_before_requeue(self):
         source = self.section("round_rows() {", "# Recover reports across")
         source += self.section("report_already_proved() {", "# Same lint/length")
@@ -581,12 +601,11 @@ jq -e '.complete and (.commits | length == 125)' "$HISTORY_FILE" >/dev/null
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.api_calls(), [keys[0], keys[100]])
 
-    def test_history_stops_at_pushed_parent_environment_or_oldest_acceptance(self):
-        for stop in ("pushed", "parent", "env", "accepted"):
+    def test_history_stops_at_pushed_parent_or_signed_environment(self):
+        for stop in ("pushed", "parent", "env"):
             with self.subTest(stop=stop):
                 (self.base / "mirror.history" / (LIVE + ".json")).unlink(missing_ok=True)
-                pages = {LIVE: [commit(LIVE, [PARENT])], PARENT: [commit(PARENT, [ROOT_SHA],
-                         date="2026-12-22T23:59:59Z" if stop == "accepted" else "2026-12-23T00:00:00Z")]}
+                pages = {LIVE: [commit(LIVE, [PARENT])], PARENT: [commit(PARENT, [ROOT_SHA])]}
                 call = f"mirror_history {PARENT} {ROOT_SHA}" if stop == "pushed" else (
                        f"mirror_history {BRANCH} {PARENT}" if stop == "parent" else "mirror_history")
                 result = self.run_shell(self.history_api(pages), f"""
@@ -612,17 +631,78 @@ jq -e '.complete and (.commits | length == 23)' "$HISTORY_FILE" >/dev/null
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.api_calls(), keys, "the second pass resumes at parent[0], never repeats page one")
 
-    def test_history_keeps_walking_until_all_acceptance_times_are_covered(self):
+    def test_history_keeps_walking_until_all_signed_environments_are_reached(self):
         pages = {LIVE: [commit(LIVE, [PARENT])],
                  PARENT: [commit(PARENT, [ROOT_SHA], date="2026-12-22T23:59:59Z")],
                  ROOT_SHA: [commit(ROOT_SHA, [BRANCH], date="2026-12-22T23:59:57Z")]}
         result = self.run_shell(self.history_api(pages), f"""
-LIVE={LIVE}; SEQ=(1 2); SENV=({'e' * 40} {'f' * 40}); ACC=(1797984000 1797983998)
+LIVE={LIVE}; SEQ=(1 2); SENV=({PARENT} {ROOT_SHA}); ACC=(1797984000 1797983998)
 mirror_history
 jq -e '(.complete | not) and (.commits | length == 3)' "$HISTORY_FILE" >/dev/null
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.api_calls(), [LIVE, PARENT, ROOT_SHA])
+
+    def test_nonmonotonic_date_at_page_boundary_never_requeues_a_landing(self):
+        # Neon: M1 lands after acceptance, but its child M2 has an older clock.
+        # Ninety-nine newer commits put M2 at the end of page one and M1 on page two.
+        self.identity["acceptedAt"] = "2026-12-23T00:00:10Z"
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-23T00:00:11Z"
+        landing = self.make_landing()
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-23T00:00:08Z"
+        backwards = self.git("commit-tree", tree, "-p", landing, "-m", "M2 with an older clock")
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-23T00:00:12Z"
+        tip = backwards
+        for i in range(99):
+            tip = self.git("commit-tree", tree, "-p", tip, "-m", f"later {i}")
+        self.git("reset", "--hard", tip)
+        chain = [commit(c, self.git("show", "-s", "--format=%P", c).split(),
+                        self.git("show", "-s", "--format=%B", c), self.git("show", "-s", "--format=%cI", c))
+                 for c in self.git("rev-list", "--first-parent", "HEAD").splitlines()]
+        self.assertEqual([chain[99]["sha"], chain[100]["sha"]], [backwards, landing])
+        source = self.section("declare -A RECOVERED=", "# The files in ADD")
+        source += self.section("declare -A SKIP_ID=", "# One round's rows:")
+        source += self.section("plan_on_live() {", "# Return only the observed acceptance")
+        source += self.section("report_mirrored() {", "# Preserve the candidate")
+        for available in (False, True):
+            with self.subTest(second_page_available=available):
+                (self.base / "mirror.history" / (tip + ".json")).unlink(missing_ok=True)
+                pages = {tip: chain[:100], landing: chain[100:] if available else dict(status=503)}
+                result = self.run_shell(source + self.history_api(pages), """
+ACC=(1797984010); touch "$BC/mirror.skip"
+basis_on_live() { :; }; recheck_on_live() { :; }; basis_batch() { :; }; basis_hold() { :; }
+lag_of() { echo '{}'; }; save_cursor() { :; }
+queue_api() { printf '%s' "$1" > "$BC/report.json"; }
+plan_on_live
+[[ ${#CONFLICT[@]} == 0 && ${#ADD[@]} == 0 && ! -s $BC/mirror.skip && ! -e $BC/mirror.already-proved.jsonl ]]
+""" + (f"""
+[[ ${{RECOVERED[0]}} == {landing} && -z ${{RECOVERY_UNKNOWN[0]:-}} && ${{ALREADY[*]}} == 0 && ${{#HELD[@]}} == 0 ]]
+report_mirrored "${{RECOVERED[0]}}" true 0
+""" if available else """
+[[ -z ${RECOVERED[0]:-} && ${RECOVERY_UNKNOWN[0]} == 1 && ${HELD[*]} == 0 && ${#ALREADY[@]} == 0 ]]
+[[ ! -e $BC/report.json ]]
+"""))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.api_calls(), [tip, landing])
+                if available:
+                    report = json.loads((self.base / "report.json").read_text())
+                    self.assertEqual(report["mirror_sha"], landing)
+                    self.assertEqual(report["acceptances"], [self.identity])
+                    self.assertTrue(report["already"])
+
+    def test_incomplete_history_marks_only_unrecovered_unreached_environments_unknown(self):
+        pages = {LIVE: [commit(LIVE, [PARENT, BRANCH]), commit(BRANCH),
+                        commit(PARENT, [ROOT_SHA], date="2026-12-22T23:59:59Z")]}
+        source = self.section("declare -A RECOVERED=", "# The files in ADD")
+        result = self.run_shell(source + self.history_api(pages), f"""
+LIVE={LIVE}; SEQ=(1 2 3 4); SENV=({LIVE} {PARENT} {BRANCH} {ROOT_SHA}); ACC=(1797984000 1797984000 1797984000 '')
+recover_landings
+[[ ${{#RECOVERED[@]}} == 0 && ${{#RECOVERY_UNKNOWN[@]}} == 2 ]]
+[[ -z ${{RECOVERY_UNKNOWN[0]:-}} && -z ${{RECOVERY_UNKNOWN[1]:-}} && ${{RECOVERY_UNKNOWN[2]}} == 1 && ${{RECOVERY_UNKNOWN[3]}} == 1 ]]
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.api_calls(), [LIVE, ROOT_SHA])
 
     def test_later_history_rate_limit_keeps_evidence_and_honors_retry_after(self):
         for status, header, expected in ((403, "Retry-After: 120\r\n", 1797984120),
@@ -686,6 +766,61 @@ resume_push_pending
         self.assertEqual(report["mirror_sha"], landing)
         self.assertEqual(report["mergedAt"], self.git("show", "-s", "--format=%cI", landing))
         self.assertEqual(report["acceptances"], [self.identity])
+
+    def test_saved_push_recovers_after_depth_one_fetch_grafts_its_parent(self):
+        landing = self.make_landing()
+        # A large batch message must not break the raw-header pipe under pipefail.
+        message = self.git("show", "-s", "--format=%B", landing) + "\n" + "audit detail\n" * 20000
+        self.git("commit", "--amend", "-q", "-F", "-", input=message)
+        landing = self.git("rev-parse", "HEAD")
+        self.history()
+        origin = self.base / "origin.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.repo), str(origin)], check=True, env=self.env)
+        self.git("remote", "add", "origin", origin.as_uri())
+        self.git("push", "-q", "origin", f"{landing}:refs/heads/main")
+        source = self.section("fetch_main() {", "# Bounded first-parent pages")
+        source += self.section("save_push_pending() {", "# the merger's turn")
+        source += self.section("recover_pushed() {", "# .github/publisher-lanes")
+        source += self.section("report_mirrored() {", "# Preserve the candidate")
+        source += self.section("landed() {", 'REPORT_FAILED=0; PUSHED=""; KILL_STOP=0; C=""')
+        source += "\ntime_left() { :; }; lag_of() { echo '{}'; }; save_cursor() { :; }\n"
+        result = self.run_shell(source, f"""
+C={landing}; MID=m123; ADD=(0)
+save_push_pending
+cp "$BC/mirror.push-pending.json" "$BC/original-pending.json"
+fetch_main
+[[ $LIVE == {landing} ]]
+grep -qxF '{landing}' "$WS/.git/shallow"
+if GIT_NO_LAZY_FETCH=1 "${{G[@]}}" rev-parse --verify "$C^" >/dev/null 2>&1; then exit 1; fi
+queue_api() {{ printf '%s' "$1" > "$BC/tip-report.json"; }}
+resume_push_pending
+[[ ! -e $BC/mirror.push-pending.json && ! -e $BC/mirror.report-pending.json && -z $PUSHED ]]
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Once main advances, the old landing remains in shallow; another pass
+        # must still recover the original identities and timestamp, not the new tip.
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        descendant = subprocess.check_output(["git", "--git-dir", str(origin), "commit-tree", tree,
+                                              "-p", landing, "-m", "later main"], text=True, env=self.env).strip()
+        subprocess.run(["git", "--git-dir", str(origin), "update-ref", "refs/heads/main", descendant],
+                       check=True, env=self.env)
+        history = json.loads((self.base / "history.json").read_text())
+        history["commits"].insert(0, dict(sha=descendant, parents=[landing], message="later main", time=1797984001))
+        (self.base / "history.json").write_text(json.dumps(history))
+        result = self.run_shell(source, f"""
+cp "$BC/original-pending.json" "$BC/mirror.push-pending.json"
+queue_api() {{ printf '%s' "$1" > "$BC/descendant-report.json"; }}
+resume_push_pending
+[[ $LIVE == {descendant} && ! -e $BC/mirror.push-pending.json && ! -e $BC/mirror.report-pending.json && -z $PUSHED ]]
+grep -qxF '{landing}' "$WS/.git/shallow"
+if GIT_NO_LAZY_FETCH=1 "${{G[@]}}" rev-parse --verify '{landing}^' >/dev/null 2>&1; then exit 1; fi
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("tip-report.json", "descendant-report.json"):
+            report = json.loads((self.base / name).read_text())
+            self.assertEqual(report["mirror_sha"], landing)
+            self.assertEqual(report["mergedAt"], self.git("show", "-s", "--format=%cI", landing))
+            self.assertEqual(report["acceptances"], [self.identity])
 
     def test_saved_candidate_never_landed_is_not_reported(self):
         candidate = self.make_landing()

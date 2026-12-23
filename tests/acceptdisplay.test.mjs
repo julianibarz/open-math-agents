@@ -1,4 +1,4 @@
-// Receipt-link display (/r/<seq>): only the mirror's final mark can say credited.
+// Receipt-link display (/r/<seq>): landing is final before its credit settlement is final.
 // The store projection is exercised by acceptshadow.test.mjs; here the actual route renders each projection.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -37,22 +37,43 @@ const read = async (row) => {
 
 test("/r/<seq>: accepted stays checked, waiting to land without any credited wording", async () => {
   for (const mirrorState of [undefined, null, "pending"]) {
-    const body = await read({ state: "accepted", mirrorState });
-    assert.equal(body.final, undefined);
-    assert.equal(body.status, "checked, waiting to land");
-    assert.equal(body.landed, undefined);
-    assert.doesNotMatch(JSON.stringify(body), /credited|final/);
+    for (const credit of [undefined, null, "owed", "held", "withheld", "ok", "refused"]) {
+      const body = await read({ state: "accepted", mirrorState, credit });
+      assert.equal(body.final, undefined);
+      assert.equal(body.landingFinal, undefined);
+      assert.equal(body.status, "checked, waiting to land");
+      assert.equal(body.landed, undefined);
+      assert.doesNotMatch(JSON.stringify(body), /credited|final/);
+    }
   }
 });
 
-test("/r/<seq>: mirrored is final and credited on every read, independent of later catalogue edits", async () => {
-  const row = { state: "accepted", mirrorState: "done", landed: "e".repeat(40) };
+test("/r/<seq>: a mirrored receipt with successful settlement is final and credited on every read", async () => {
+  const row = { state: "accepted", mirrorState: "done", credit: "ok", landed: "e".repeat(40) };
   const body = await read(row);
+  assert.equal(body.landingFinal, true);
   assert.equal(body.final, true);
   assert.equal(body.credited, true);
+  assert.equal(body.credit, "ok");
   assert.equal(body.status, "credited");
   assert.equal(body.landed, row.landed);
-  assert.deepEqual(await read(row), body, "repeated display reads use the latched mirror mark");
+  assert.deepEqual(await read(row), body, "repeated display reads use the latched landing and settlement");
+});
+
+test("/r/<seq>: landed receipts expose pending, held, withheld and refused credit without claiming credit", async () => {
+  for (const [credit, status] of [[undefined, "landed, credit pending"], [null, "landed, credit pending"],
+    ["owed", "landed, credit pending"], ["held", "landed, credit held"], ["withheld", "landed, credit withheld"],
+    ["refused", "landed, credit refused"]]) {
+    const row = { state: "accepted", mirrorState: "done", credit, landed: "e".repeat(40) };
+    const body = await read(row);
+    assert.equal(body.landingFinal, true);
+    assert.equal(body.final, credit === "refused", "only settlement is final");
+    assert.equal(body.credited, false);
+    assert.equal(body.credit, credit ?? null);
+    assert.equal(body.status, status);
+    assert.equal(body.landed, row.landed);
+    assert.deepEqual(await read(row), body);
+  }
 });
 
 test("/r/<seq>: mirror-held rows and legacy switch-off states retain the ordinary queue response", async () => {
@@ -61,7 +82,7 @@ test("/r/<seq>: mirror-held rows and legacy switch-off states retain the ordinar
     assert.equal(body.state, row.state);
     assert.equal(body.reason, row.reason);
     assert.equal(body.landed, row.landed);
-    for (const key of ["final", "credited", "status", "mirrorState"]) assert.equal(body[key], undefined, key);
+    for (const key of ["final", "landingFinal", "credited", "credit", "status", "mirrorState"]) assert.equal(body[key], undefined, key);
   }
 });
 

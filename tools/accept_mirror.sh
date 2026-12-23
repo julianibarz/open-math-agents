@@ -197,10 +197,11 @@ mirror_history() {  # optional PUSHED and its parent: stop when either is reache
   local -a previous=()
   HISTORY_FILE="$BC/mirror.history/$LIVE.json"
   mkdir -p "$BC/mirror.history" || return 2
-  # Each unresolved row needs its signed env or history older than acceptance.
+  # Each unresolved row needs its signed env on first-parent main. Commit dates
+  # need not be monotonic and cannot establish that an earlier landing is absent.
   for i in "${!SEQ[@]}"; do
-    printf '%s\t%s\n' "${SENV[$i]:-}" "${ACC[$i]:-}"
-  done | jq -Rn '[inputs | split("\t") | {env:.[0], at:(.[1] | tonumber? // null)}]' > "$HISTORY_FILE.targets" || return 2
+    printf '%s\n' "${SENV[$i]:-}"
+  done | jq -Rn '[inputs]' > "$HISTORY_FILE.targets" || return 2
   while :; do
     if [[ -f $HISTORY_FILE ]]; then
       jq -e '.complete' "$HISTORY_FILE" >/dev/null && return 0
@@ -209,8 +210,7 @@ mirror_history() {  # optional PUSHED and its parent: stop when either is reache
           'any(.commits[]; .sha == $pushed or .sha == $parent)' "$HISTORY_FILE" >/dev/null && return 0
       else
         jq -e --slurpfile targets "$HISTORY_FILE.targets" '. as $h | all($targets[0][];
-          . as $t | any($h.commits[]; .sha == $t.env) or
-          ($t.at != null and $h.commits[-1].time < $t.at))' "$HISTORY_FILE" >/dev/null && return 0
+          . as $env | any($h.commits[]; .sha == $env))' "$HISTORY_FILE" >/dev/null && return 0
       fi
       cursor=$(jq -er '.commits[-1].parents[0]' "$HISTORY_FILE") || return 2
       previous=("$HISTORY_FILE")
@@ -265,7 +265,11 @@ recover_pushed() {
   local msg i line p meta commit parent
   local -a wanted=()
   local -A lines=() blobs=()
-  parent=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse "$PUSHED^") || return 2
+  # fetch_main may have made PUSHED a shallow graft. Its raw header still names
+  # the parent; consume the whole object so large batch messages cannot cause SIGPIPE.
+  parent=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file commit "$PUSHED" |
+    awk 'NF == 0 { body=1 } !body && /^parent / { if (!found++) print $2 }') || return 2
+  [[ $parent =~ ^[0-9a-f]{40}$ ]] || return 2
   [[ $LIVE != "$parent" ]] || return 1
   mirror_history "$PUSHED" "$parent" || return 2
   if ! jq -e --arg sha "$PUSHED" 'any(.commits[]; .sha == $sha)' "$HISTORY_FILE" >/dev/null; then
@@ -437,6 +441,7 @@ round_rows() {
     [[ $rend == END ]] || { log "a row that could not be parsed: skipped"; skipped=$(( skipped + 1 )); continue; }
     [[ $rseq =~ ^[1-9][0-9]{0,11}$ && $rpath =~ $SUB_RE ]] || { log "a row with no usable seq or path: skipped"; skipped=$(( skipped + 1 )); continue; }
     [[ $rcs != - ]] || { log "receipt $rseq ($rpath): no readable receipt record: skipped, left pending"; skipped=$(( skipped + 1 )); continue; }
+    [[ $ctype == string ]] || { log "receipt $rseq ($rpath): content is not a string: skipped, left pending"; skipped=$(( skipped + 1 )); continue; }
     jq -j '.content | strings' <<< "$row" > "$cf" || { log "receipt $rseq: its bytes could not be read: skipped"; skipped=$(( skipped + 1 )); continue; }
     if ! b=$("${G[@]}" hash-object -w -- "$cf"); then
       log "receipt $rseq ($rpath): local hash-object failed: left pending"
@@ -459,7 +464,6 @@ round_rows() {
     }
     SKIP_ID[$rseq]=$(printf '%s' "$identity" | sha256sum | cut -c1-64)
     why=""
-    [[ $ctype == string ]] || why+="no content; "
     # hz1 has its own counter. Bind it to the persisted claim as lib/hzreceipt.ts does.
     if ! jq -e '(.receipt.record | fromjson) as $r | .acceptance as $a |
         $a.seq == .seq and ($a.hzSeq == null or $a.hzSeq == $r.seq) and
@@ -528,7 +532,7 @@ receipt_holds() {
 # Missing history/trees is inconclusive, never permission to requeue an earlier landing.
 declare -A RECOVERED=() RECOVERY_UNKNOWN=() REQUEUED=()
 recover_landings() {
-  local i seq path sha c parent blob before meta author email committer cemail subject oldest complete=0
+  local i seq path sha c parent blob before meta author email committer cemail subject complete=0
   local -A wanted=() history=() checked=()
   RECOVERED=(); RECOVERY_UNKNOWN=()
   for (( i=0; i<${#SEQ[@]}; i++ )); do wanted[${SEQ[$i]}]=$i; done
@@ -539,7 +543,6 @@ recover_landings() {
     return 0
   fi
   jq -e '.complete' "$HISTORY_FILE" >/dev/null && complete=1
-  oldest=$(jq -r '.commits[-1].time' "$HISTORY_FILE")
   while IFS= read -r c; do history[$c]=1; done < <(jq -r '.commits[].sha' "$HISTORY_FILE")
   jq -r '.commits | reverse[] | select((.parents | length) == 1) as $c |
     select($c.message | split("\n")[0] | test("^\\[site\\] [0-9]+ files \\(claim m[0-9]+\\)$")) |
@@ -570,7 +573,7 @@ recover_landings() {
   if (( ! complete )); then
     for (( i=0; i<${#SEQ[@]}; i++ )); do
       [[ -z ${RECOVERED[$i]:-} && -z ${history[${SENV[$i]:-missing}]:-} && ${SENV[$i]} != "$LIVE" ]] || continue
-      if [[ ! ${ACC[$i]:-} =~ ^[0-9]{1,12}$ ]] || (( oldest >= 10#${ACC[$i]} )); then RECOVERY_UNKNOWN[$i]=1; fi
+      RECOVERY_UNKNOWN[$i]=1
     done
   fi
 }
@@ -624,7 +627,7 @@ plan_on_live() {
     # (the message from a file: 2000 files' lines are past the 128 KB a single argument may hold)
     message > "$BC/mirror.msg" || { rm -f "$idx"; return 1; }
     # The echoed identity is the persisted acceptance used by the site's landing-time bound.
-    # ACC is optional display/history metadata: its absence must not prevent a proven env landing.
+    # ACC is optional display metadata: its absence must not prevent a proven env landing.
     local stamp latest; stamp=$(date +%s)
     latest=$(for i in "${ADD[@]}"; do printf '%s\n' "${ACCEPTANCE[$i]}"; done | jq -sr '
       map((.acceptedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601? | floor) // null) |

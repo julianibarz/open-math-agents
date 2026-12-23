@@ -6,7 +6,7 @@ import { submitStore } from "@/lib/submitenv";
 /**
  * A receipt's public link (/r/<seq>, the ledger's link for a file landed from the site, with "#<path>"): the receipt's
  * line in the chain, its submission and, once live, where the file stands (queued, landed with the commit on main,
- * rejected with the reason). Accepted receipts are checked and waiting to land until the mirror makes them final.
+ * rejected with the reason). The mirror makes the landing final; credit is reported only after successful settlement.
  */
 async function get(_req: Request, ctx: { params: Promise<{ seq: string }> }) {
   const store = submitStore();
@@ -15,7 +15,7 @@ async function get(_req: Request, ctx: { params: Promise<{ seq: string }> }) {
   if (!Number.isSafeInteger(seq) || seq <= 0) return json({ error: "bad_request" }, 400);
   const [r] = await store.receiptsAfter(seq - 1, 1);
   if (!r || r.seq !== seq) return json({ error: "no_such_receipt" }, 404);
-  const sub = (await store.submission(r.submission)) as { receipts?: { seq: number; state?: string; landed?: string; reason?: string; mirrorState?: string | null }[] } | null;
+  const sub = (await store.submission(r.submission)) as { receipts?: { seq: number; state?: string; landed?: string; reason?: string; mirrorState?: string | null; credit?: string | null }[] } | null;
   const mine = sub?.receipts?.find((x) => x.seq === seq);
   return NextResponse.json({
     seq, line: receiptLine(r), entryHash: r.entryHash, handle: r.handle, path: r.path, receivedAt: r.receivedAt,
@@ -24,7 +24,11 @@ async function get(_req: Request, ctx: { params: Promise<{ seq: string }> }) {
     ...(mine?.state === "accepted" ? {
       mirrorState: mine.mirrorState ?? null,
       ...(mine.mirrorState === "done"
-        ? { final: true, credited: true, status: "credited" }
+        ? {
+          landingFinal: true, final: mine.credit === "ok" || mine.credit === "refused", credited: mine.credit === "ok", credit: mine.credit ?? null,
+          status: mine.credit === "ok" ? "credited" : mine.credit === "refused" ? "landed, credit refused"
+            : mine.credit === "held" ? "landed, credit held" : mine.credit === "withheld" ? "landed, credit withheld" : "landed, credit pending",
+        }
         : { status: "checked, waiting to land" }),
     } : {}),
   }, { headers: { "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=30" } });

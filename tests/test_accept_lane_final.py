@@ -85,7 +85,7 @@ class AcceptClientFinal(unittest.TestCase):
             self.assertGreaterEqual(landed_at, before - .001)
             self.assertLessEqual(landed_at, time.time())
 
-    def test_workflow_turnover_drains_saved_report_without_yaml_or_sockets(self):
+    def test_workflow_turnover_drains_saved_report_or_push_without_yaml_or_sockets(self):
         text = (ROOT / ".github/workflows/batch-pr.yml").read_text()
         step = text.split("      - name: Mirror the accepted files\n", 1)[1].split("      - name:", 1)[0]
         body = step.split("        run: |\n", 1)[1]
@@ -95,17 +95,25 @@ class AcceptClientFinal(unittest.TestCase):
             work = Path(tmp)
             (work / "tools").mkdir()
             (work / "tools/accept_mirror.sh").write_text('echo "call:${ACCEPT_MIRROR_REPORT_ONLY:-0}" >> "$WFLOG"; exit 5\n')
-            pending = work / "rt/mirror/bc/mirror.report-pending.json"
-            pending.parent.mkdir(parents=True)
-            pending.write_text("{}")
+            pending_dir = work / "rt/mirror/bc"
+            pending_dir.mkdir(parents=True)
             log = work / "log"
-            result = subprocess.run(["bash", "-eo", "pipefail"], input=clock + body, text=True,
-                                    capture_output=True, cwd=work, env={**os.environ, "WFLOG": str(log),
-                                    "MIRROR_T0": "1000000000", "RUNNER_TEMP": str(work / "rt")})
-            self.assertEqual(result.returncode, 0, result.stderr)
-            lines = log.read_text().splitlines()
-            self.assertEqual(lines[-1], "call:1")
-            self.assertEqual(lines.count("call:0"), lines.count("sleep"))
+            for pending_names in ((), ("report",), ("push",), ("report", "push")):
+                with self.subTest(pending=pending_names):
+                    log.unlink(missing_ok=True)
+                    for kind in ("report", "push"):
+                        pending = pending_dir / f"mirror.{kind}-pending.json"
+                        pending.unlink(missing_ok=True)
+                        if kind in pending_names:
+                            pending.write_text("{}")
+                    result = subprocess.run(["bash", "-eo", "pipefail"], input=clock + body, text=True,
+                                            capture_output=True, cwd=work, env={**os.environ, "WFLOG": str(log),
+                                            "MIRROR_T0": "1000000000", "RUNNER_TEMP": str(work / "rt")})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    lines = log.read_text().splitlines()
+                    self.assertEqual(lines[-1], "call:1" if pending_names else "sleep")
+                    self.assertEqual(lines.count("call:1"), int(bool(pending_names)))
+                    self.assertEqual(lines.count("call:0"), lines.count("sleep"))
 
     def run_claim(self, result, shadow=False):
         lane.STOP.clear()

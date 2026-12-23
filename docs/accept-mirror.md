@@ -305,9 +305,9 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   `GET /repos/{owner}/{repo}/commits?sha=LIVE&per_page=100`, cached per LIVE. `mirror_history.py`
   follows explicit first-parent links, excluding merged side branches regardless of API list order.
   Unresolved recovery continues from the last validated commit's first parent, up to 20 pages per call
-  within the shared time/rate-limit budget. It stops at the attempted push/parent or when every unresolved
-  acceptance's signed env or an older-than-acceptance commit is reached. Validated partial walks are kept
-  so later passes can resume at the missing first parent.
+  within the shared time/rate-limit budget. It stops at the root, the attempted push/parent or when every unresolved
+  acceptance's signed env is reached on first-parent main. Commit dates never establish that a landing is absent.
+  Validated partial walks are kept so later passes can resume at the missing first parent.
   Incomplete history is positive evidence only. A would-be basis skip, already-proved hit or path conflict
   with an unknown earlier landing remains HOLD, without credit. If the path is absent and all current basis
   and exact-parent checks pass, this pending row may receive a new actual landing and then finalize once. An absent lost landing is treated as unlanded only if the

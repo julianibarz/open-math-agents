@@ -1334,9 +1334,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     ).bind(id).first<Record<string, unknown>>();
     if (!s) return null;
     const [r, waste] = await Promise.all([this.db.prepare(
-      `SELECT r.*, q.state AS q_state, q.reason AS q_reason, q.landed_sha AS q_sha, COALESCE(sl.n, 0) AS q_slow FROM sub_receipts r
+      `SELECT r.*, q.state AS q_state, q.reason AS q_reason, q.landed_sha AS q_sha, q.credit AS q_credit, COALESCE(sl.n, 0) AS q_slow FROM sub_receipts r
        LEFT JOIN sub_queue q ON q.seq = r.seq LEFT JOIN sub_slow sl ON sl.seq = r.seq WHERE r.submission = ? ORDER BY r.seq`,
-    ).bind(id).all<ReceiptRow & { q_state: string | null; q_reason: string | null; q_sha: string | null; q_slow: number | null }>(), this.waste(String(s.handle), now)]);
+    ).bind(id).all<ReceiptRow & { q_state: string | null; q_reason: string | null; q_sha: string | null; q_credit: string | null; q_slow: number | null }>(), this.waste(String(s.handle), now)]);
     const mirrorStates = new Map<number, string | null>();
     const accepted = r.results.filter((x) => x.q_state === "accepted").map((x) => x.seq);
     if (accepted.length) {
@@ -1350,7 +1350,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       ...s, rejected: JSON.parse(String(s.rejected ?? "[]")), waste,
       receipts: r.results.map((x) => ({
         ...toReceipt(x),
-        ...(x.q_state === "accepted" ? { mirrorState: mirrorStates.get(x.seq) ?? null } : {}),
+        ...(x.q_state === "accepted" ? { mirrorState: mirrorStates.get(x.seq) ?? null, credit: x.q_credit } : {}),
         ...(x.q_state ? { state: x.q_state === "claimed" ? "queued" : x.q_state, ...(x.q_sha ? { landed: x.q_sha } : {}), ...(x.q_state === "rejected" || x.q_state === "quarantined" ? { reason: x.q_reason ?? "" }
           : (x.q_state === "queued" || x.q_state === "claimed") && /^(mirror:|already proved:)/.test(x.q_reason ?? "") ? { reason: x.q_reason! }
           : (x.q_state === "queued" || x.q_state === "claimed") && Number(x.q_slow ?? 0) > 0 ? { reason: SECOND_TRY_NOTE } : {}) } : {}),
@@ -1869,7 +1869,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * The desk's FINAL holds (lib/deskholds.ts, B(2)), one shared set for every asker, read through partial indexes only:
    *   accepted  (withAccepted) receipts accepted for mirroring whose mirror is pending (sub_accept_mirror_pending)
    *   checked   receipts still queued or claimed that the checking server accepted, by a verified receipt of a production
-   *             key (sig_ok, never hz1-test*, no 'not_accepted' among the refuse reasons), outcome still open
+   *             key (sig_ok, never hz1-test*, no 'not_accepted' or mirror requeue refusal), outcome still open
    *             (sub_accept_open)
    * Per path the earliest; accepted wins over checked. At most `limit` rows of each (truncated: true when reached). No
    * sub_accept table yet: none.
@@ -1898,7 +1898,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       `SELECT r.path, r.seq, r.handle, r.received_at FROM sub_accept ac INDEXED BY sub_accept_open
          CROSS JOIN sub_queue q ON q.seq = ac.seq CROSS JOIN sub_receipts r ON r.seq = ac.seq
        WHERE ac.outcome IS NULL AND ac.sig_ok = 1 AND ac.key_id IS NOT NULL AND substr(ac.key_id, 1, 8) != 'hz1-test'
-         AND (ac.refuse_reason IS NULL OR instr(ac.refuse_reason, 'not_accepted') = 0) AND q.state IN ('queued', 'claimed')
+         AND (ac.refuse_reason IS NULL OR (instr(ac.refuse_reason, 'not_accepted') = 0 AND substr(ac.refuse_reason, 1, 7) != 'mirror:'))
+         AND q.state IN ('queued', 'claimed')
        ORDER BY ac.seq LIMIT ?`, "checked");
     return { holds: out, truncated };
   }

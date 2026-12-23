@@ -1436,12 +1436,27 @@ async function requeueFixture(credit = 'owed', attempts = 1) {
 const requeueSnapshot = db => JSON.stringify(['sub_queue', 'sub_accept', 'sub_path_reserve', 'sub_lane_skip2', 'sub_accept_double']
   .map(name => db.prepare(`SELECT * FROM ${name}`).all()));
 
+test('submission exposes credit settlement independently of its final mirror landing', async () => {
+  for (const credit of ['owed', 'held', 'withheld', 'ok', 'refused']) {
+    const t = await requeueFixture(null);
+    const read = async () => (await t.store.submission('sub1', NOW)).receipts[0];
+    assert.equal((await read()).credit, null);
+    assert.equal((await read()).mirrorState, 'pending');
+    assert.equal(await t.store.mirrored(t.ids, 'a'.repeat(40), NOW, NOW.toISOString()), 1);
+    assert.equal((await read()).credit, 'owed');
+    assert.equal(await t.store.credit([{ seq: 800, credit }], NOW), 1);
+    assert.equal((await read()).credit, credit);
+    assert.equal((await read()).mirrorState, 'done');
+  }
+});
+
 test('mirror requeue restores one attempt, records the reason and clears pending credit and hypothetical audit', async () => {
   for (const credit of ['owed', 'held', 'withheld']) {
     const t = await requeueFixture(credit, 2);
     const creditRow = () => ({ ...t.db.prepare('SELECT credit, credit_due, landed_sha, landed_at FROM sub_queue').get() });
     t.db.exec("INSERT OR REPLACE INTO sub_accept_double (seq, credit_at) VALUES (800, '2026-12-18T00:00:00.000Z')");
     assert.equal((await t.store.acceptedUnmirrored([t.f.path])).size, 1);
+    assert.equal((await t.store.deskFinalHolds(true)).holds.get(t.f.path).accepted, true);
     assert.deepEqual(await t.store.owed(NOW, 10, true), [], 'pending legacy labels never enter the ledger');
     assert.equal(await t.store.mirrorRequeue([...t.ids, ...t.ids], 'already_proved:twin beta is on main', NOW), 1);
     assert.deepEqual({ ...t.db.prepare('SELECT state, claim, claim_until, attempts, retry_at, reason FROM sub_queue').get() },
@@ -1458,6 +1473,7 @@ test('mirror requeue restores one attempt, records the reason and clears pending
     assert.deepEqual({ ...t.db.prepare('SELECT mirror_state, would_credit, refuse_reason FROM sub_accept').get() },
       { mirror_state: null, would_credit: 0, refuse_reason: 'mirror:already_proved:twin beta is on main' });
     assert.equal((await t.store.acceptedUnmirrored([t.f.path])).size, 0);
+    for (const withAccepted of [false, true]) assert.equal((await t.store.deskFinalHolds(withAccepted)).holds.has(t.f.path), false);
     assert.deepEqual(await t.store.mirrorPending(10, 0, 1000), { more: false, files: [] });
     assert.deepEqual(await t.store.owed(NOW, 10, true), [], 'existing sweep selects only landed or accepted rows');
     assert.equal(await t.store.credit([{ seq: 800, credit: 'refused' }], NOW), 0);
@@ -1500,8 +1516,10 @@ test('mirror requeue compares every identity field inside the transaction, inclu
   assert.equal(await t.store.mirrorRequeue(t.ids, 'already_proved:first', NOW), 1);
   const claimB = 'c20261220000000abcd';
   t.db.prepare("UPDATE sub_queue SET state = 'claimed', claim = ?, claim_until = ?, attempts = 1").run(claimB, ISO(3600_000));
+  assert.equal((await t.store.deskFinalHolds(true)).holds.has(t.f.path), false, 'claiming a requeued row does not revalidate its old check');
   const files = [{ ...t.f, receipt: await receiptFor(t.k, t.f, { seq: 1713, client_batch_id: `${claimB}-p1` }) }];
   assert.equal((await acceptShadow(t.dbx, claimB, parseAcceptFiles(files), NOW, t.deps))[0].accepted, true);
+  assert.equal((await t.store.deskFinalHolds(true)).holds.get(t.f.path).accepted, true, 'a fresh acceptance restores its hold');
   const newer = (await t.store.mirrorPending(10, 0, 1000)).files.map(x => x.acceptance), snapshot = requeueSnapshot(t.db);
   assert.equal(await t.store.mirrorRequeue(t.ids, 'already_proved:replayed old report', NOW), 0);
   assert.equal(requeueSnapshot(t.db), snapshot, 'new acceptance, attempts and reservation untouched');

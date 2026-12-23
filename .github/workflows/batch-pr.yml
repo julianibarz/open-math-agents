@@ -1244,7 +1244,7 @@ jobs:
             sleep 300
           done
           # Best-effort drain at turnover; cancellation/crash recovery comes from main's Mirrored: commits.
-          if [[ -s $D/bc/mirror.report-pending.json ]]; then
+          if [[ -s $D/bc/mirror.report-pending.json || -s $D/bc/mirror.push-pending.json ]]; then
             WS="$D/ws" BC="$D/bc" ACCEPT_MIRROR_REPORT_ONLY=1 bash tools/accept_mirror.sh || true
           fi
           (( rc == 3 || rc == 5 )) && rc=0
