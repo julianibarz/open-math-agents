@@ -3,6 +3,7 @@
 Only --loop uses the runtime. All persisted data is scheduling metadata and claim/receipt
 identifiers, never credentials, submitted content, responses or exception messages.
 """
+import copy
 import email.utils
 import fcntl
 import http.client
@@ -15,6 +16,11 @@ import tempfile
 import threading
 import time
 import urllib.error
+
+# The site fixes claim_until from the request's start, including late assignments
+# (queue/route.ts and SubmitStore.claim/renew). Allow the full HTTP timeout too.
+SITE_LEASE = 3600
+SITE_TIMEOUT = 60
 
 
 class CoolingDown(Exception):
@@ -38,7 +44,10 @@ def settings(c, env, loop, state_dir):
             values.append(int(value))
         if len(set(values)) > 1:
             raise ValueError(f"{name} and {alias} disagree")
-        return values[0] if values else default
+        result = values[0] if values else default
+        if not lo <= result <= hi:
+            raise ValueError(f"{name}: integer {lo}..{hi} required")
+        return result
 
     c.inflight = integer("OMA_ACCEPT_LANE_INFLIGHT", 4 if c.key_mode else 1, 1, 32, "ACCEPT_LANE_INFLIGHT")
     c.idle_only = bool(integer("OMA_ACCEPT_LANE_IDLE_ONLY", 0 if c.key_mode else 1, 0, 1, "ACCEPT_LANE_IDLE_ONLY"))
@@ -135,7 +144,8 @@ class Feeder:
     def __init__(self, cfg, stop, stop_left, log):
         self.cfg, self.stop, self.stop_left, self.log = cfg, stop, stop_left, log
         self.lock = threading.RLock()
-        self.requests = {name: threading.Lock() for name in ("site", "gateway")}
+        self.probes = set()
+        self.expiring = set()
         self.state, self.last_result, self.last_beat = "starting", None, 0
         self.failed = False
         self.data = {"cooldowns": {}, "pending": {}}
@@ -159,15 +169,37 @@ class Feeder:
                 or not all(isinstance(v, dict) for v in self.data.values())):
             raise ValueError("invalid feeder state")
         for source, v in self.data["cooldowns"].items():
-            if (source not in self.requests or not isinstance(v, dict) or set(v) != {"until", "delay"}
+            if (source not in ("site", "gateway") or not isinstance(v, dict) or set(v) != {"until", "delay"}
                     or type(v["until"]) not in (int, float) or not math.isfinite(v["until"]) or v["until"] < 0
                     or v["delay"] not in (300, 600)):
                 raise ValueError("invalid cooldown")
         for claim, v in self.data["pending"].items():
+            # Upgrade the old journal conservatively once; persist before any HTTP.
+            if isinstance(v, dict) and set(v) == {"seqs", "mode"}:
+                v.update(intent_until=time.time() + SITE_TIMEOUT + SITE_LEASE if not v["seqs"] else 0,
+                         lease_until=time.time() + SITE_TIMEOUT + SITE_LEASE, renew_until=None, batch=None)
             if (not re.fullmatch(r"c[0-9]{14}hzl[0-9a-f]{8,16}", claim) or not isinstance(v, dict)
-                    or set(v) != {"seqs", "mode"} or v["mode"] not in ("live", "shadow")
+                    or set(v) != {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch"}
+                    or v["mode"] not in ("live", "shadow")
                     or not isinstance(v["seqs"], list) or any(type(n) is not int for n in v["seqs"])):
                 raise ValueError("invalid pending claim")
+            for key in ("intent_until", "lease_until", "renew_until"):
+                n = v[key]
+                if key == "renew_until" and n is None:
+                    continue
+                if type(n) not in (int, float) or not math.isfinite(n) or n < 0:
+                    raise ValueError("invalid pending deadline")
+            b = v["batch"]
+            if b is not None and (not isinstance(b, dict)
+                    or set(b) != {"id", "commit", "seqs", "lease", "try_timeout", "order_last", "counted"}
+                    or (b["id"] is not None and (not isinstance(b["id"], str)
+                        or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", b["id"])))
+                    or not isinstance(b["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", b["commit"])
+                    or not isinstance(b["seqs"], list) or any(type(n) is not int for n in b["seqs"])
+                    or type(b["lease"]) is not int or not 60 <= b["lease"] <= 7200
+                    or type(b["try_timeout"]) is not int or not 60 <= b["try_timeout"] <= 3600
+                    or type(b["order_last"]) is not bool or type(b["counted"]) is not bool):
+                raise ValueError("invalid pending batch")
 
     def _save(self):
         try:
@@ -232,10 +264,43 @@ class Feeder:
             })
             self.last_beat = now
 
-    def remember(self, claim, mode, seqs):
+    def remember(self, claim, mode, seqs, uncertain=False):
         with self.lock:
-            self.data["pending"][claim] = {"mode": mode, "seqs": list(seqs)}
+            row = self.data["pending"].setdefault(claim, {
+                "mode": mode, "seqs": [], "intent_until": 0,
+                "lease_until": time.time() + SITE_TIMEOUT + SITE_LEASE, "renew_until": None, "batch": None})
+            row["seqs"] = list(seqs)
+            row["intent_until"] = time.time() + SITE_TIMEOUT + SITE_LEASE if uncertain else 0
             self._save()
+
+    def batch(self, claim, batch):
+        with self.lock:
+            self.data["pending"][claim]["batch"] = copy.deepcopy(batch)
+            self._save()
+
+    def renew(self, claim, recovery=False):
+        """Journal the longest possible lease BEFORE sending even a lost renewal."""
+        with self.lock:
+            row = self.data["pending"][claim]
+            now = time.time()
+            if recovery:
+                if row["renew_until"] is None:
+                    row["renew_until"] = now + self.cfg.recovery_budget
+                    self._save()
+                if now >= row["renew_until"]:
+                    if claim not in self.expiring:
+                        self.log("feeder recovery renewal deadline reached; letting the site lease expire")
+                        self.expiring.add(claim)
+                    return False
+            row["lease_until"] = max(row["lease_until"], now + SITE_TIMEOUT + SITE_LEASE)
+            self._save()
+            return True
+
+    def reconciled(self, claim, held):
+        with self.lock:
+            self.data["pending"][claim]["seqs"] = list(held)
+            self._save()
+        self.released(claim, [])
 
     def released(self, claim, seqs):
         with self.lock:
@@ -243,7 +308,7 @@ class Feeder:
             if row is None:
                 return
             row["seqs"] = [s for s in row["seqs"] if s not in seqs]
-            if not row["seqs"]:
+            if not row["seqs"] and not row["batch"] and time.time() >= row["intent_until"]:
                 del self.data["pending"][claim]
             try:
                 self._save()
@@ -252,34 +317,40 @@ class Feeder:
 
     def pending(self):
         with self.lock:
-            return {k: {"mode": v["mode"], "seqs": list(v["seqs"])} for k, v in self.data["pending"].items()}
+            return copy.deepcopy(self.data["pending"])
 
-    def request(self, source, send, must=False, on_limit=None):
-        """One request normally; cleanup retries obey the same persisted gate, even on STOP.
+    def request(self, source, send, must=False, on_limit=None, wait_cooldown=True):
+        """Lock only gate transitions. Network calls and retry sleeps are concurrent.
 
-        Each service serializes its requests, including the response and durable reservation.
-        An expired cooldown reserves the next window BEFORE probing, so a restart cannot
-        produce a second probe. A successful probe reopens normal traffic.
+        A probe reserves its next window on disk before sending. Only that probe
+        may clear its reservation; an older successful request cannot erase a new
+        cooldown established by a sibling. DELETE never waits through a cooldown.
         """
-        with self.requests[source]:
-            for attempt in range(8 if must else 1):
-                if self.stopping() and (not must or self.stop_left() <= 2):
-                    if must:
-                        return {"status": 0, "body": None}
-                    raise Stopped()
+        attempts = (8 if wait_cooldown else 3) if must else 1
+        status, body, limited = 0, None, False
+        for attempt in range(attempts):
+            if self.stopping() and (not must or self.stop_left() <= 2):
+                if must:
+                    return {"status": 0, "body": None}
+                raise Stopped()
+            while True:
                 with self.lock:
                     cd = self.data["cooldowns"].get(source)
                     wait = max(0, cd["until"] - time.time()) if cd else 0
-                if wait:
-                    if not must:
-                        raise CoolingDown()
-                    if not self.wait(wait, must=True):
-                        return {"status": 429, "body": None}
-                with self.lock:
-                    if cd:
-                        cd["until"] = time.time() + cd["delay"]
-                        self._save()
-                headers = {}
+                    probing = source in self.probes
+                    if not wait and not probing:
+                        if cd:
+                            cd = {"until": time.time() + cd["delay"], "delay": cd["delay"]}
+                            self.data["cooldowns"][source] = cd
+                            self._save()
+                            self.probes.add(source)
+                        break
+                if not must:
+                    raise CoolingDown()
+                if not wait_cooldown or not self.wait(max(wait, 0.25), must=True):
+                    return {"status": 429, "body": None, "rate_limited": True}
+            headers = {}
+            try:
                 try:
                     status, raw, headers = send()
                 except urllib.error.HTTPError as e:
@@ -297,31 +368,42 @@ class Feeder:
                 except (ValueError, UnicodeError):
                     body = None
                 limited = rate_limited(status, headers, body)
-                if limited:
-                    with self.lock:
-                        delay = min(600, cd["delay"] * 2) if cd else 300
-                        wait = max(delay, retry_after(headers, body, time.time()))
+                with self.lock:
+                    current = self.data["cooldowns"].get(source)
+                    if limited:
+                        delay = min(600, current["delay"] * 2) if current else 300
+                        wait = max(delay, retry_after(headers, body, time.time()),
+                                   current["until"] - time.time() if current else 0)
                         self.data["cooldowns"][source] = {"until": time.time() + wait, "delay": delay}
                         self._save()
-                    if on_limit is not None:
-                        on_limit(status)
-                    self.log(f"feeder {source}: HTTP {status}, cooldown {math.ceil(wait)} s")
-                    self.heartbeat(result="rate_limited", force=True)
-                    if not must:
-                        raise CoolingDown()
-                elif cd and 200 <= status < 300:
-                    with self.lock:
+                    elif cd is not None and current is cd and 0 < status < 500:
                         self.data["cooldowns"].pop(source, None)
                         self._save()
-                if not must or (not limited and status != 0 and status < 500):
-                    return {"status": status, "body": body}
-                if attempt < 7 and not self.wait(wait if limited else backoff(
-                        self.cfg.backoff_base, self.cfg.backoff_max, attempt + 1), must=True):
-                    break
-            return {"status": status, "body": body, "rate_limited": limited}
+            finally:
+                if cd is not None:
+                    with self.lock:
+                        self.probes.discard(source)
+            if limited:
+                if on_limit is not None:
+                    on_limit(status)
+                self.log(f"feeder {source}: HTTP {status}, cooldown {math.ceil(wait)} s")
+                self.heartbeat(result="rate_limited", force=True)
+                if not must:
+                    raise CoolingDown()
+            if (not must or (not limited and status != 0 and status < 500)
+                    or (limited and not wait_cooldown)):
+                return {"status": status, "body": body, "rate_limited": limited}
+            delay = wait if limited else backoff(self.cfg.backoff_base, self.cfg.backoff_max, attempt + 1)
+            if not wait_cooldown:
+                delay = min(2, delay)
+            if attempt + 1 < attempts and not self.wait(delay, must=True):
+                break
+        return {"status": status, "body": body, "rate_limited": limited}
 
-    def gateway_call(self, lf, method, path, payload=None, timeout=90):
+    def gateway_call(self, lf, method, path, payload=None, timeout=90, before_send=None):
         def send():
             limit = min(timeout, max(1, self.stop_left())) if self.stop.is_set() else timeout
+            if before_send is not None:
+                before_send()
             return lf._signed(method, path, payload, timeout=limit)
-        return self.request("gateway", send, must=method == "DELETE")
+        return self.request("gateway", send, must=method == "DELETE", wait_cooldown=False)

@@ -1,38 +1,42 @@
-# Accept-lane feeder summary
+# Accept-lane feeder round 2
 
-Implemented locally on `claude/tenx-accept-lane-feeder` at base `dc3e425`. No external network access, dependency
-installation, commit, push or deployment was performed.
+Addressed all three P1s and seven P2s locally on the verified branch
+`claude/tenx-accept-lane-feeder`, HEAD `a84b7f869a6`. No network access, installs,
+commit or push; the requested localhost test could not bind its sockets.
 
 Files changed:
 
-- `tools/accept_lane.py`: opt-in settings and feeder integration; legacy behavior/output preserved.
-- `tools/accept_lane_feeder.py`: bounded jittered backoff, persisted rate cooldowns, atomic heartbeat, STOP handling,
-  single-process lock and durable claim-release recovery.
-- `tests/test_accept_lane_feeder.py`: socket-free regression tests, including real subprocess SIGTERM.
-- `FEEDER-NOTES.md`: settings table, box setup and Guillaume's upstream requirements.
+- `tools/accept_lane.py`: preserve uncertain claims/batches, bound recovery renewals,
+  reserve capacity, retry transient events, validate configuration, synchronize stats/status.
+- `tools/accept_lane_feeder.py`: durable deadlines and batch journal; concurrent HTTP
+  without locks across calls/sleeps; safe probe clearing and bounded cancellation retries.
+- `tests/test_accept_lane_feeder.py`: 22 added regressions; updated opt-in cleanup expectations.
+- `FEEDER-NOTES.md`: updated recovery, settings and operating limitations.
 - `NOTES.md`: this summary.
 
-Switches/defaults: everything remains off behind the existing `ACCEPT_LANE_ENABLED` switch. `--loop` enables the
-durable runtime; `OMA_ACCEPT_LANE_KEYS=1` selects four live claims, idle-only off and normal gateway order.
-Without either opt-in, defaults remain one claim, idle-only on and `ORDER_LAST`. The new settings and their existing
-inflight/idle-only aliases are validated in opt-in mode; conflicting values refuse startup.
-`tools/leanfast.py` and workflows are unchanged. Backoff defaults to a 5-second ceiling growing to 60 seconds with
-jitter; rate cooldowns start at 300 seconds and grow to 600, extended when Retry-After requires it. Failed shutdown
-releases remain journaled, are explicitly reported with exit 3, and are recovered before new work after restart.
+Switches/defaults: `ACCEPT_LANE_ENABLED` remains off; `--loop` remains off;
+`OMA_ACCEPT_LANE_KEYS` remains `0`. Runtime fixes use these existing opt-ins.
+Recovery renewals stop at a persisted deadline based on `ACCEPT_LANE_STOP_BUDGET`
+(default 90 seconds). Backoff remains 5–60 seconds; a base above 60 now requires
+an explicit valid maximum. Backoff/heartbeat/STOP settings require `--loop`;
+unknown CLI arguments are refused. Actions/OIDC, signing, receipt verification
+and workflows remain unchanged.
 
 Validation:
 
-- New feeder suite: **41 tests passed**.
-- Existing Node acceptance suites: **253 tests passed** (20 accept-lane, 233 related acceptance tests).
-- Leanfast signing/event/nonce/order suite: **4 check groups passed**.
-- Python compilation, shell syntax, `git diff --check` and unchanged-Leanfast comparison: passed.
-- Existing `tests/test_accept_lane.sh`: attempted, but sandbox policy denied localhost mock-server socket binding;
-  **0 of 23 cases ran**. No permissions were escalated.
+- `python3 -I tests/test_accept_lane_feeder.py`: **63/63 passed**, including the
+  byte-for-byte legacy cycle comparison.
+- Nine offline Node acceptance suites: **253/253 passed**.
+- `python3 tests/test_leanfast_sign.py`: **4/4 check groups passed**.
+- Python compilation, shell syntax, `git diff --check`, and unchanged
+  `tools/leanfast.py`, `.github/`, `lib/`, `app/` comparison against `dc3e425`: passed.
+- `bash tests/test_accept_lane.sh`: **0/23 ran**; sandbox denied binding
+  `127.0.0.1` (`PermissionError: Operation not permitted`). Needs your rerun outside
+  this sandbox to verify 23/23.
 
-Open deployment questions: Guillaume must provision the Worker's lane-key hash map, select shadow/live mode and
-confirm gateway quotas, receipt keys and the accept-to-main publisher/mirror workflow. The Worker's
-`OMA_ACCEPT_LANE_KEYS` secret map is distinct from the box's boolean switch. No mirror script/workflow is present
-in this checkout. The blocked shell suite still needs a host that permits localhost sockets.
+Open limitation: if an uncertain checker batch's original site files are gone,
+recovery retains its journal and blocks new work until operator reconciliation;
+renewals still stop at the durable deadline. Check-counter/journal writes are
+separate, so a crash between them can conservatively overcount a check.
 
-An eventual `[infra]` PR requires a maintainer/manual merge. No PR was created and no proof, statement, reduction,
-content or data file was changed.
+No PR was created. An eventual `[infra]` PR needs maintainer/manual merge.

@@ -88,6 +88,7 @@ class FeederTests(unittest.TestCase):
         lane.STOP.clear()
         lane.STOP_AT.update(t=None, budget=90)
         lane.EXIT["code"] = 0
+        lane.RESERVED_ROOM.clear()
         lane.FEEDER = None
         lane.REDACTIONS = ()
         self.addCleanup(setattr, lane, "FEEDER", None)
@@ -102,12 +103,427 @@ class FeederTests(unittest.TestCase):
     def feeder(self, cfg=None):
         feeder = F.Feeder(cfg or self.cfg(), lane.STOP, lane.stop_left, lane.log)
         self.addCleanup(feeder.close)
+        lane.FEEDER_LIB = F
         return feeder
 
     def test_actions_defaults_unchanged(self):
         for loop in (False, True):
             cfg = self.cfg(loop=loop)
             self.assertEqual((cfg.inflight, cfg.idle_only, cfg.order_last), (1, True, True))
+
+    def files(self, count=1):
+        return [{"seq": n, "path": f"proofs/fixture{n}.lean", "content": "fixture",
+                 "gitBlob": lane.git_blob(b"fixture")} for n in range(1, count + 1)]
+
+    def test_backoff_default_max_cannot_clamp_explicit_base(self):
+        self.assertIsNone(configure(self.directory, loop=True, OMA_ACCEPT_LANE_BACKOFF_BASE="120"))
+        cfg = self.cfg(OMA_ACCEPT_LANE_BACKOFF_BASE="120", OMA_ACCEPT_LANE_BACKOFF_MAX="120")
+        self.assertEqual((cfg.backoff_base, cfg.backoff_max), (120, 120))
+
+    def test_unknown_cli_arguments_refused_without_echo(self):
+        with mock.patch.object(lane, "config") as config:
+            for args in (["--lop"], ["--loop=1"], ["--loop", "--loop"], [TOKEN]):
+                self.assertEqual(lane.main(args), 2)
+        config.assert_not_called()
+        self.assertNotIn(TOKEN, self.output.getvalue())
+
+    def test_loop_only_settings_refused_in_key_mode_without_loop(self):
+        for name in ("OMA_ACCEPT_LANE_BACKOFF_BASE", "OMA_ACCEPT_LANE_BACKOFF_MAX",
+                     "OMA_ACCEPT_LANE_HEARTBEAT_FILE", "OMA_ACCEPT_LANE_STOP_FILE"):
+            self.assertIsNone(configure(self.directory, OMA_ACCEPT_LANE_KEYS="1", **{name: TOKEN}))
+        self.assertNotIn(TOKEN, self.output.getvalue())
+
+    def test_late_assignment_survives_empty_renew_restart_and_consumes_slot(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            lane.FEEDER = f
+            site = mock.Mock()
+            site.post.return_value = (200, {"held": []})
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            f.close()
+            f = self.feeder()
+            lane.FEEDER = f
+            site.post.reset_mock()
+            with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {"room": 10}}):
+                self.assertEqual(lane.run_claim(f.cfg, site, 1, stats()), "idle")
+            site.post.assert_not_called()
+            now[0] += 10
+            site.post.side_effect = [(200, {"held": [7]}), (200, {"results": [{"seq": 7, "ok": True}]})]
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            self.assertIn(CLAIM, f.pending())  # More assignments may still follow this partial observation.
+            now[0] = f.pending()[CLAIM]["lease_until"] + 1
+            site.post.reset_mock()
+            self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+            site.post.assert_not_called()
+
+    def test_recovery_renewal_deadline_survives_repeated_restarts(self):
+        now = [1000.0]
+        site = mock.Mock()
+        site.post.side_effect = lambda b, **kw: ((200, {"held": [1]}) if b["action"] == "renew" else (503, {}))
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [1])
+            for instant in (1000, 1050, 1091, 1200):
+                now[0] = instant
+                lane.FEEDER = f
+                site.post.reset_mock()
+                self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+                self.assertEqual(f.pending()[CLAIM]["renew_until"], 1090)
+                actions = [c.args[0]["action"] for c in site.post.call_args_list]
+                self.assertEqual(actions.count("renew"), int(instant < 1090))
+                f.close()
+                f = self.feeder()
+            lane.FEEDER = f
+            now[0] = f.pending()[CLAIM]["lease_until"] + 1
+            site.post.reset_mock()
+            self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+            site.post.assert_not_called()
+        self.assertIn("renewal deadline reached", self.output.getvalue())
+
+    def test_old_uncertain_journal_upgraded_once(self):
+        cfg = self.cfg()
+        Path(cfg.feeder_state).write_text(json.dumps({"cooldowns": {}, "pending": {CLAIM: {"mode": "live", "seqs": []}}}))
+        f = self.feeder(cfg)
+        before = f.pending()
+        self.assertGreater(before[CLAIM]["intent_until"], time.time() + 3600)
+        f.close()
+        self.assertEqual(self.feeder(cfg).pending(), before)
+
+    def test_concurrent_gateway_poll_does_not_block_renew_or_cancel(self):
+        f = self.feeder()
+        entered, unblock = threading.Event(), threading.Event()
+        errors, completed = [], []
+
+        def send(method, path, payload=None, **kw):
+            if "events" in path:
+                entered.set()
+                unblock.wait(3)
+            return 200, b'{}', {}
+
+        def call(method, path):
+            try:
+                f.gateway_call(lane.LF, method, path)
+                completed.append(path)
+            except BaseException as ex:
+                errors.append(type(ex).__name__)
+
+        with mock.patch.object(lane.LF, "_signed", side_effect=send):
+            slow = threading.Thread(target=call, args=("GET", "/events"))
+            slow.start()
+            self.assertTrue(entered.wait(1))
+            peers = [threading.Thread(target=call, args=args) for args in (("POST", "/renew"), ("DELETE", "/batch"))]
+            try:
+                for t in peers:
+                    t.start()
+                for t in peers:
+                    t.join(1)
+                self.assertEqual(set(completed), {"/renew", "/batch"})
+            finally:
+                unblock.set()
+                slow.join(3)
+                for t in peers:
+                    t.join(3)
+        self.assertFalse(errors)
+
+    def test_cleanup_retry_sleep_does_not_block_sibling_release(self):
+        f = self.feeder()
+        sleeping, unblock, released = threading.Event(), threading.Event(), threading.Event()
+
+        def wait(*a, **kw):
+            sleeping.set()
+            unblock.wait(3)
+            return False
+
+        with mock.patch.object(f, "wait", side_effect=wait):
+            slow = threading.Thread(target=lambda: f.request("site", lambda: (503, b'{}', {}), must=True))
+            slow.start()
+            self.assertTrue(sleeping.wait(1))
+            lane.STOP.set()
+            peer = threading.Thread(target=lambda: (f.request("site", lambda: (200, b'{}', {}), must=True), released.set()))
+            peer.start()
+            try:
+                self.assertTrue(released.wait(1))
+            finally:
+                unblock.set()
+                slow.join(3)
+                peer.join(3)
+
+    def test_delete_skips_cooldown_and_bounds_transient_retries(self):
+        f = self.feeder()
+        f.data["cooldowns"]["gateway"] = {"until": time.time() + 1200, "delay": 300}
+        with mock.patch.object(f, "wait") as wait, mock.patch.object(lane.LF, "_signed") as send:
+            self.assertEqual(f.gateway_call(lane.LF, "DELETE", "/batch")["status"], 429)
+            wait.assert_not_called()
+            send.assert_not_called()
+        f.data["cooldowns"].clear()
+        with mock.patch.object(f, "wait", return_value=True) as wait, \
+             mock.patch.object(lane.LF, "_signed", return_value=(503, b'{}', {})) as send:
+            self.assertEqual(f.gateway_call(lane.LF, "DELETE", "/batch")["status"], 503)
+        self.assertEqual(send.call_count, 3)
+        self.assertTrue(all(c.args[0] <= 2 for c in wait.call_args_list))
+
+    def test_nonrate_probe_responses_clear_reservation(self):
+        f = self.feeder()
+        for source, status, body in (("site", 403, b'{"error":"lane_outcome_refused"}'),
+                                     ("gateway", 404, b'{}')):
+            f.data["cooldowns"][source] = {"until": 0, "delay": 300}
+            self.assertEqual(f.request(source, lambda: (status, body, {}))["status"], status)
+            self.assertNotIn(source, f.data["cooldowns"])
+            self.assertEqual(f.request(source, lambda: (200, b'{}', {}))["status"], 200)
+
+    def test_old_success_cannot_clear_sibling_rate_limit(self):
+        f = self.feeder()
+        def send():
+            with self.assertRaises(F.CoolingDown):
+                f.request("gateway", lambda: (429, b'{}', {}))
+            return 200, b'{}', {}
+        f.request("gateway", send)
+        self.assertGreater(f.cooldown_left(), 299)
+
+    def test_expired_gate_has_one_probe_even_while_network_is_blocked(self):
+        f = self.feeder()
+        f.data["cooldowns"]["gateway"] = {"until": 0, "delay": 300}
+        entered, unblock = threading.Event(), threading.Event()
+        def send():
+            entered.set()
+            unblock.wait(3)
+            return 200, b'{}', {}
+        slow = threading.Thread(target=lambda: f.request("gateway", send))
+        slow.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            for _ in range(4):
+                with self.assertRaises(F.CoolingDown):
+                    f.request("gateway", lambda: self.fail("second probe"))
+        finally:
+            unblock.set()
+            slow.join(3)
+
+    def test_lost_batch_response_retries_same_payload_and_counts_once(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        submissions, actions = [], []
+        site = mock.Mock()
+        site.post.side_effect = lambda b, **kw: (actions.append(b["action"]) or (200, {"results": [{"seq": 1, "ok": True}]}))
+        def send(method, path, payload=None, **kw):
+            if method == "POST":
+                self.assertIsNotNone(f.pending()[CLAIM]["batch"])
+                submissions.append(json.loads(json.dumps(payload)))
+                return (0, b'', {}) if len(submissions) == 1 else (200, b'{"batch_id":"fixture"}', {})
+            if method == "DELETE":
+                actions.append("cancel")
+                return 202, b'{}', {}
+            return 200, b'{"batch_done":true}', {}
+        with mock.patch.object(lane.LF, "_signed", side_effect=send), mock.patch.object(f, "wait", return_value=True):
+            lane.check_claim(f.cfg, site, 1, CLAIM, "a" * 40, self.files(), stats(), "live")
+        self.assertEqual(submissions[0], submissions[1])
+        self.assertEqual(f.cfg.checks.count(1, "live"), 1)
+        self.assertEqual(actions, ["cancel", "report"])
+        self.assertFalse(f.pending())
+
+    def test_uncertain_batch_survives_restart_until_idempotent_recovery_and_cancel(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        site = mock.Mock()
+        with mock.patch.object(lane.LF, "_signed", return_value=(503, b'{}', {})) as send, \
+             mock.patch.object(f, "wait", return_value=True):
+            self.assertEqual(lane.check_claim(f.cfg, site, 1, CLAIM, "a" * 40, self.files(), stats(), "live"), "error")
+        self.assertEqual(send.call_count, 3)
+        site.post.assert_not_called()
+        self.assertIsNone(f.pending()[CLAIM]["batch"]["id"])
+        self.assertNotIn('"content"', Path(f.cfg.feeder_state).read_text())
+        f.close()
+        lane.STOP.clear()
+        f = self.feeder()
+        lane.FEEDER = f
+        actions = []
+        def post(b, **kw):
+            actions.append(b["action"])
+            if b["action"] == "renew":
+                return 200, {"held": [1]}
+            if b["action"] == "claim":
+                return 200, {"files": self.files()}
+            return 200, {"results": [{"seq": 1, "ok": True}]}
+        site.post.side_effect = post
+        def send(method, path, payload=None, **kw):
+            actions.append(method)
+            if method == "POST":
+                self.assertEqual(payload["client_batch_id"], CLAIM + "-p1")
+                self.assertEqual(payload["files"][0]["content"], "fixture")
+                return 200, b'{"batch_id":"fixture","duplicate":true}', {}
+            return 202, b'{}', {}
+        with mock.patch.object(lane.LF, "_signed", side_effect=send):
+            self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+        self.assertEqual(actions, ["renew", "claim", "POST", "DELETE", "report"])
+        self.assertEqual(f.cfg.checks.count(1, "live"), 1)
+
+    def test_failed_batch_cancel_keeps_site_claim(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        site = mock.Mock()
+        def send(method, path, payload=None, **kw):
+            if method == "POST":
+                return 202, b'{"batch_id":"fixture"}', {}
+            return (503, b'{}', {}) if method == "DELETE" else (404, b'{}', {})
+        with mock.patch.object(lane.LF, "_signed", side_effect=send), mock.patch.object(f, "wait", return_value=True):
+            lane.check_claim(f.cfg, site, 1, CLAIM, "a" * 40, self.files(), stats(), "live")
+        site.post.assert_not_called()
+        self.assertEqual(f.pending()[CLAIM]["batch"]["id"], "fixture")
+        self.assertTrue(lane.STOP.is_set())
+
+    def test_uncertain_batch_missing_original_files_is_never_released(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        f.remember(CLAIM, "live", [1])
+        f.batch(CLAIM, {"id": None, "commit": "a" * 40, "seqs": [1], "lease": 900,
+                        "try_timeout": 1800, "order_last": True, "counted": False})
+        site = mock.Mock()
+        site.post.side_effect = [(200, {"held": []}), (200, {"files": []})]
+        with mock.patch.object(lane.LF, "_signed") as send:
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+        send.assert_not_called()
+        self.assertEqual([c.args[0]["action"] for c in site.post.call_args_list], ["renew", "claim"])
+        self.assertIsNotNone(f.pending()[CLAIM]["batch"])
+
+    def test_known_batch_cancel_recovery_does_not_double_count(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        f.remember(CLAIM, "live", [1])
+        f.batch(CLAIM, {"id": "fixture", "commit": "a" * 40, "seqs": [1], "lease": 900,
+                        "try_timeout": 1800, "order_last": True, "counted": False})
+        site = mock.Mock()
+        site.post.side_effect = lambda b, **kw: ((200, {"held": [1]}) if b["action"] == "renew"
+                                               else (200, {"results": [{"seq": 1, "ok": True}]}))
+        with mock.patch.object(lane.LF, "_signed", return_value=(503, b'{}', {})), \
+             mock.patch.object(f, "wait", return_value=True):
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+        self.assertEqual(f.cfg.checks.count(1, "live"), 1)
+        f.close()
+        f = self.feeder()
+        lane.FEEDER = f
+        with mock.patch.object(lane.LF, "_signed", return_value=(404, b'{}', {})):
+            self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+        self.assertEqual(f.cfg.checks.count(1, "live"), 1)
+
+    def test_events_retry_preserves_completed_results_and_cursor(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        polls, accepts = [], []
+        site = mock.Mock()
+        def post(b, **kw):
+            if b["action"] == "accept":
+                accepts.extend(x["seq"] for x in b["files"])
+                return 200, {"results": [{"seq": x["seq"], "credited": True} for x in b["files"]]}
+            return 200, {"results": [{"seq": 2, "ok": True}]}
+        site.post.side_effect = post
+        event = {"type": "job.done", "data": {"id": "s1", "result": {"verdict": "accepted"}}}
+        replies = iter([(200, {"events": [event], "next_after": 7}), (0, {}), (502, {}), (200, {"batch_done": True})])
+        def send(method, path, payload=None, **kw):
+            if method == "POST":
+                return 202, b'{"batch_id":"fixture"}', {}
+            if method == "DELETE":
+                return 202, b'{}', {}
+            polls.append(path)
+            status, body = next(replies)
+            return status, json.dumps(body).encode(), {}
+        with mock.patch.object(lane.LF, "_signed", side_effect=send), \
+             mock.patch.object(f, "wait", return_value=True) as wait, \
+             mock.patch.object(lane, "verify_receipt", return_value=(True, "", {})):
+            lane.check_claim(f.cfg, site, 1, CLAIM, "a" * 40, self.files(2), stats(), "live")
+        self.assertEqual(accepts, [1])
+        self.assertEqual(len(polls), 4)
+        self.assertTrue(all("after=7" in p for p in polls[1:]))
+        self.assertEqual(wait.call_count, 2)
+        self.assertFalse(f.pending())
+
+    def test_events_transient_retries_are_bounded(self):
+        f = self.feeder()
+        lane.FEEDER = f
+        site = mock.Mock()
+        site.post.return_value = 200, {"results": [{"seq": 1, "ok": True}]}
+        polls = []
+        def send(method, path, payload=None, **kw):
+            if method == "POST":
+                return 202, b'{"batch_id":"fixture"}', {}
+            if method == "DELETE":
+                return 202, b'{}', {}
+            polls.append(path)
+            return 503, b'{}', {}
+        with mock.patch.object(lane.LF, "_signed", side_effect=send), mock.patch.object(f, "wait", return_value=True):
+            lane.check_claim(f.cfg, site, 1, CLAIM, "a" * 40, self.files(), stats(), "live")
+        self.assertEqual(len(polls), 3)
+        self.assertFalse(f.pending())
+
+    def test_capacity_reserves_claims_until_batch_submission(self):
+        for loop in (False, True):
+            cfg = self.cfg(loop=loop, OMA_ACCEPT_LANE_KEYS="1")
+            entered, unblock = threading.Event(), threading.Event()
+            claims, outcomes = [], []
+            site = mock.Mock()
+            def post(b, **kw):
+                if b["action"] == "main_state":
+                    return 200, {"state": {"commit": "a" * 40}, "acceptMode": "live"}
+                claims.append(b)
+                return 200, {"files": self.files(2)}
+            site.post.side_effect = post
+            def check(*a):
+                entered.set()
+                unblock.wait(3)
+                return "busy"
+            with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {"room": 2}}), \
+                 mock.patch.object(lane, "check_claim", side_effect=check):
+                slow = threading.Thread(target=lambda: outcomes.append(lane.run_claim(cfg, site, 1, stats())))
+                slow.start()
+                try:
+                    self.assertTrue(entered.wait(1))
+                    self.assertEqual(lane.run_claim(cfg, site, 2, stats()), "idle")
+                    self.assertEqual(len(claims), 1)
+                finally:
+                    unblock.set()
+                    slow.join(3)
+            self.assertEqual(outcomes, ["busy"])
+            self.assertFalse(lane.RESERVED_ROOM)
+
+    def test_capacity_reservations_apply_before_per_claim_cap(self):
+        cfg = self.cfg(OMA_ACCEPT_LANE_KEYS="1")
+        cap = {"status": 200, "body": {"room": 500, "key": {"room": 400}}}
+        self.assertEqual(lane.room_of(cap, cfg, reserved=200), 200)
+        self.assertEqual(lane.room_of(cap, cfg, reserved=350), 50)
+        self.assertEqual(lane.room_of(cap, cfg, reserved=400), 0)
+
+    def test_concurrent_stats_and_status_writes_are_serialized_and_atomic(self):
+        cfg = self.cfg(ACCEPT_LANE_STATUS_FILE=str(self.directory / "status.json"))
+        st, temps, errors = stats(), [], []
+        barrier = threading.Barrier(8)
+        replace = os.replace
+        def recording_replace(src, dst):
+            self.assertNotEqual(src, cfg.status_file + ".tmp")
+            temps.append(src)
+            self.assertIsInstance(json.loads(Path(src).read_text()), dict)
+            replace(src, dst)
+        site = lane.Site("https://site.invalid", "unused", st)
+        def worker():
+            try:
+                barrier.wait(3)
+                for _ in range(10):
+                    lane.give_back(cfg, site, 1, CLAIM, [], [], {}, {1}, st, "live")
+                    site._on_429("report", {})
+            except BaseException as ex:
+                errors.append(type(ex).__name__)
+        with mock.patch.object(lane.FEEDER_LIB.os, "replace", side_effect=recording_replace):
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+                self.assertFalse(t.is_alive())
+        lane.write_status(cfg, st)
+        self.assertFalse(errors)
+        self.assertEqual((st["credited"], st["site_429"]), (80, 80))
+        self.assertEqual(len(set(temps)), 80)
+        self.assertEqual(json.loads(Path(cfg.status_file).read_text())["credited"], 80)
 
     def test_legacy_clamp_and_output_unchanged(self):
         cfg = self.cfg(loop=False, ACCEPT_LANE_INFLIGHT="9")
@@ -235,6 +651,7 @@ class FeederTests(unittest.TestCase):
 
     def test_concurrent_slots_make_only_one_probe(self):
         f = self.feeder()
+        f.data["cooldowns"]["site"] = {"until": 0, "delay": 300}
         send = mock.Mock(return_value=(429, b'{}', {}))
         barrier = threading.Barrier(8)
         errors = []
@@ -430,12 +847,13 @@ class FeederTests(unittest.TestCase):
 
     def test_lost_claim_response_recovered_from_intent(self):
         f = self.feeder()
-        f.remember(CLAIM, "shadow", [])
+        f.remember(CLAIM, "shadow", [], uncertain=True)
         lane.FEEDER = f
         site = mock.Mock()
         site.post.side_effect = [(200, {"held": [7]}), (200, {"results": [{"seq": 7, "ok": True}]})]
-        self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+        self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
         self.assertEqual([x["seq"] for x in site.post.call_args.args[0]["results"]], [7])
+        self.assertIn(CLAIM, f.pending())
 
     def test_no_secrets_in_logs_or_persisted_state(self):
         cfg = self.cfg(OMA_ACCEPT_LANE_KEYS="1")
@@ -469,6 +887,7 @@ class FeederTests(unittest.TestCase):
                 active += 1
                 peak = max(peak, active)
             barrier.wait(timeout=5)
+            lane.FEEDER.remember(claim, mode, [])
             lane.FEEDER.released(claim, [])
             lane.STOP.set()
             with lock:
@@ -567,17 +986,17 @@ class FeederTests(unittest.TestCase):
         actions = [r["action"] for r in records]
         self.assertEqual(actions.count("claim"), 1)
         self.assertEqual(actions.count("report"), 1)
-        self.assertLess(actions.index("report"), actions.index("cancel"))
+        self.assertLess(actions.index("cancel"), actions.index("report"))
         heartbeat = json.loads((self.directory / "heartbeat.json").read_text())
         self.assertEqual(heartbeat["state"], "stopped")
         self.assertEqual(heartbeat["pending_claims"], int(mechanism == "limited"))
         if mechanism == "limited":
             self.assertIn("recovery required", stdout)
 
-    def test_stop_file_releases_inflight_before_cancel(self):
+    def test_stop_file_cancels_before_releasing_inflight(self):
         self.child_stop("stop")
 
-    def test_sigterm_releases_inflight_before_cancel(self):
+    def test_sigterm_cancels_before_releasing_inflight(self):
         self.child_stop("signal")
 
     def test_sigterm_rate_limited_release_is_journaled_not_abandoned(self):

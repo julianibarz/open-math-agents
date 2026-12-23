@@ -1,6 +1,7 @@
 # Accept-lane box feeder
 
-Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`. Nothing is deployed or enabled upstream.
+Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; round 2 fixes start at `a84b7f869a6`.
+Nothing is deployed or enabled upstream. The working branch was verified locally; it is not `claude/tenx-publisher-mirror`.
 
 Files changed: `tools/accept_lane.py` integrates the opt-in settings and runtime;
 `tools/accept_lane_feeder.py` supplies durable scheduling, heartbeat, stop handling and release recovery;
@@ -17,7 +18,9 @@ its exact output and calls. No new default is applied to Actions/OIDC workflows.
 All new settings are environment variables, except `--loop`. Invalid values refuse startup with exit 2; numeric
 values are validated, never clamped. Names and permitted ranges are logged, never supplied values.
 New `OMA_ACCEPT_LANE_*` controls require `--loop` or `OMA_ACCEPT_LANE_KEYS=1`; supplying them without an opt-in
-refuses startup. Existing `ACCEPT_LANE_*` settings otherwise retain their legacy parsing and defaults.
+refuses startup. Backoff, heartbeat and STOP settings specifically require `--loop`, even in key mode.
+The only accepted arguments are no arguments or a single `--loop`; unknown/duplicate arguments exit 2 without
+echoing them. Existing `ACCEPT_LANE_*` settings otherwise retain their legacy parsing and defaults.
 
 | Setting | Default | Accepted values / effect |
 | --- | --- | --- |
@@ -28,11 +31,11 @@ refuses startup. Existing `ACCEPT_LANE_*` settings otherwise retain their legacy
 | `OMA_ACCEPT_LANE_IDLE_ONLY` | `1`; key mode `0` | Strict `0` or `1`; require an empty checker queue and available slots when `1`. Signed capacity still caps every claim. |
 | `OMA_ACCEPT_LANE_ORDER` | `last`; key mode `normal` | Exactly `last` or `normal`. `last` sends `ORDER_LAST + position`; `normal` omits `order` so the gateway assigns it. |
 | `OMA_ACCEPT_LANE_BACKOFF_BASE` | `5` seconds | Integer `1..3600`; initial ceiling for consecutive errors or empty/no-room cycles under `--loop`. |
-| `OMA_ACCEPT_LANE_BACKOFF_MAX` | `60` seconds | Integer from the base through `3600`; maximum exponential backoff ceiling. |
+| `OMA_ACCEPT_LANE_BACKOFF_MAX` | `60` seconds | Integer from the base through `3600`; maximum exponential backoff ceiling. Base above 60 with max unset refuses startup. |
 | `ACCEPT_LANE_STATE_DIR` | First directory in `STATE_DIRECTORY` | Under `--loop`, must be an existing absolute directory writable by the service user. Holds `feeder.json`, `feeder.lock` and the existing check/sync counters. |
 | `OMA_ACCEPT_LANE_HEARTBEAT_FILE` | State directory `/heartbeat.json` | Under `--loop`, absolute file path with an existing parent; atomic JSON replacement, mode `0600`. |
 | `OMA_ACCEPT_LANE_STOP_FILE` | State directory `/STOP` | Under `--loop`, absolute file path with an existing parent. Its existence stops new work. |
-| `ACCEPT_LANE_STOP_BUDGET` | `90` seconds | Existing cleanup budget; applies to STOP/SIGTERM cleanup. |
+| `ACCEPT_LANE_STOP_BUDGET` | `90` seconds | Existing cleanup budget; also bounds the renewal window starting at first recovery, persisted across restarts under `--loop`. |
 | Existing credential settings | Existing defaults | `ACCEPT_LANE_SITE_KEY_FILE`, `LEANFAST_SECRET_FILE`, `LEANFAST_KEY_ID`, `ACCEPT_LANE_RECEIPT_KEYS`: unchanged; see `docs/accept-lane.md`. |
 
 The old `ACCEPT_LANE_INFLIGHT` clamp and `ACCEPT_LANE_IDLE_ONLY` remain on the legacy path. On an opted-in path,
@@ -51,9 +54,14 @@ with rate/secondary-limit evidence, start a **300-second** cooldown; repeated li
 then stay there. `Retry-After` seconds, HTTP dates, JSON `retry_after`, and exhausted `X-RateLimit-Reset` windows can
 extend that deadline beyond 600 seconds: the server's instruction is never shortened. Ordinary authentication or
 scope refusals still stop the lane. Site 429s remain counted in the existing status counters.
+The gate locks shared state only: HTTP calls, long polls and retry/cooldown sleeps run outside it. A gateway DELETE
+skips an active cooldown and makes at most three transient attempts, with at most two seconds between attempts;
+its ten-second request timeout is shortened to the remaining stop budget when stopping.
 
 Only one request can probe a service at the end of a cooldown. The next window is reserved on disk **before**
-that probe, so restarting during it cannot issue another early attempt. A successful probe reopens ordinary
+that probe, so restarting during it cannot issue another early attempt. Any non-rate HTTP response below 500 clears
+that probe's reservation, including a mode-reshape 403 or an already-gone 404. A sibling's newer cooldown cannot be
+cleared by an older successful request. A successful probe reopens ordinary
 traffic. One process may use a state directory at a time, enforced with a file lock; use the same state directory
 across restarts, and one feeder per credential. Do not delete `feeder.json` to clear a cooldown.
 
@@ -62,13 +70,36 @@ approximately 10 seconds during waits/normal operation, and on result/state chan
 items and at intervals of at most 250 ms during feeder sleeps; an outstanding HTTP request remains bounded by
 its existing timeout. SIGTERM and SIGINT use the same stop event and cleanup budget.
 
-Uncredited claim items are reported back before cancelling the checker batch. Claim intent is journaled before
-the claim request, so even a lost claim response can be reconciled with `renew`. If release cannot be acknowledged
-within the stop budget, the feeder logs the pending count, retains the journal, and exits **3**, not a successful
-clean-stop status. On restart it renews/reconciles and releases those claims before acquiring new work. A server
-outage cannot guarantee immediate release; the durable journal and the server's existing lease expiry cover that
-case. Configuration/state corruption or a competing process refuses startup with **2**. Secrets and submitted
-file contents are never stored in feeder state or heartbeat files.
+Under `--loop`, incomplete checker batches must be cancelled successfully before uncredited items are reported back.
+If cancellation or release cannot be acknowledged within the stop budget, the feeder logs the pending count,
+retains the journal, and exits **3**. Legacy Actions cleanup order remains unchanged.
+
+Claim intent is journaled before the claim request. An empty or partial `renew` response cannot finish an uncertain
+assignment: its journal entry continues to consume an inflight slot until the original request's maximum possible
+lease expires. This follows the site's fixed 3600-second lease anchored to request start, with an additional
+60-second HTTP allowance. Known claim responses finish the intent; an `unconfirmed` response does not. Recovery
+records its renewal deadline once (default 90 seconds) and the longest possible lease **before** each renewal,
+including attempts whose response is lost. Once the deadline passes it logs that renewal has stopped, continues
+release attempts, and lets the lease expire. Restarting never resets these deadlines. Old journals are upgraded
+conservatively and saved before requests. Startup recovery finishes before any new work; admission also counts
+pending intents against inflight and reserves checker room until batch submission is acknowledged.
+
+Each batch submission is journaled before sending and retried at most three times using the same client batch id.
+Uncertain submissions retain their site claim. Recovery replays that already assigned site claim to retrieve its
+original bytes in memory, reconstructs the submission with its persisted settings, retries idempotently, then
+cancels the returned batch before releasing files. Known batch ids survive failed cancellation and restarts; check
+counts are recorded once on normal retry/recovery paths. A crash between the separate check-counter and journal
+writes can conservatively overcount a check. If original files are no longer available, an uncertain batch remains
+journaled and blocks new work, requiring operator reconciliation; it is never assumed absent from lease expiry
+alone, since running checker work may outlive its queue lease. Recovery never calls `accept`.
+
+Transient `/events` failures (transport failure or 5xx) allow two jittered retries, within the existing wait window;
+success resets the failure streak. Retry exhaustion processes collected results before cleanup. Nontransient
+responses stop polling immediately; rate cooldowns and STOP still interrupt polling. Stats updates and opt-in
+status snapshots share a lock, and status writes use unique atomic temporary files.
+
+A server outage cannot guarantee immediate release. Configuration/state corruption or a competing process refuses
+startup with **2**. Secrets and submitted file contents are never stored in feeder state or heartbeat files.
 
 ## Run on a box
 
@@ -139,16 +170,17 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
 
 ## Offline validation
 
-- `python3 -I tests/test_accept_lane_feeder.py`: **41 tests passed**, including the baseline comparison, strict
-  settings, three concurrent live claims, jitter bounds, persistent 429/403 cooldowns, Retry-After, atomic heartbeat,
-  process locking, STOP between items/during sleep, real subprocess SIGTERM, release recovery and secret exclusion.
+- `python3 -I tests/test_accept_lane_feeder.py`: **63 tests passed** (41 original tests plus 22 round 2 regressions).
+  Includes the byte-for-byte legacy comparison, late assignment/empty renewal, deadlines across restarts, uncertain
+  batch recovery and cancellation, concurrent requests/cleanup, capacity reservation, probe clearing, strict config,
+  bounded event retries with retained results, stats/status concurrency, SIGTERM/STOP and secret exclusion.
 - `node --experimental-strip-types --no-warnings --test tests/acceptlane.test.mjs`: **20 passed**.
 - The same Node command with `acceptadmit`, `acceptaudit`, `acceptenv`, `acceptledger9`, `acceptledger10`,
   `acceptledger12`, `acceptroute` and `acceptshadow` test files: **233 passed**. Total acceptance Node tests: **253**.
 - `python3 tests/test_leanfast_sign.py`: **4 check groups passed** (signing, event parsing, nonce, batch order).
 - Python compilation, `bash -n tests/test_accept_lane.sh`, `git diff --check`, and unchanged `leanfast.py`
   comparison with `dc3e425`: passed.
-- `bash tests/test_accept_lane.sh` was attempted using the installed GNU date utilities. Its localhost mock servers
+- `bash tests/test_accept_lane.sh` was attempted. Its localhost mock servers
   were denied socket binding by the sandbox (`PermissionError: Operation not permitted`), so **0 of 23 cases ran**.
   No permission escalation, network access, dependency install, commit or push was performed.
 
