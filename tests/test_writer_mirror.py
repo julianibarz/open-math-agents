@@ -116,6 +116,57 @@ class MirrorTest(unittest.TestCase):
             self.m.refresh()
         self.assertEqual(self.m.tips(), self.tips)
 
+    def test_idle_bootstrap_and_refresh_import_only_private_bundle_refs(self):
+        publisher = self.publisher()
+        publisher.repo = self.root / 'cold/repo'
+        publisher.mirror = mirror.Mirror(publisher.repo)
+        publisher.drained = publisher.admission_closed = True
+        now = time.time()
+        real_git = mirror.git
+        remote_refs = self.g(self.remote, 'show-ref')
+
+        def git(repo, *args, **kwargs):
+            return (self.remote.as_uri() if Path(repo) == self.root / 'base'
+                    else real_git(repo, *args, **kwargs))
+
+        with patch.object(writer, 'publisher_control', return_value=None), \
+                patch.object(writer, 'current_plan', return_value=None), \
+                patch.object(writer, 'store', side_effect=AssertionError('warm-up SQL')), \
+                patch.object(writer, 'mirror_barrier', side_effect=AssertionError('warm-up deadline')), \
+                patch.object(publisher, 'barrier', side_effect=AssertionError('warm-up barrier')), \
+                patch.object(publisher, 'recover', side_effect=AssertionError('warm-up recovery')), \
+                patch.object(publisher, 'turn', side_effect=AssertionError('warm-up publication')), \
+                patch.object(mirror, 'inherit_auth', side_effect=AssertionError('warm-up auth')), \
+                patch.object(publisher.mirror, 'sync', side_effect=AssertionError('warm-up live refs')), \
+                patch.object(writer.writer_finalize, 'record_push', side_effect=AssertionError('warm-up receipts')), \
+                patch.object(mirror.time, 'time', return_value=now) as clock, \
+                patch.object(mirror, 'git', side_effect=git) as commands:
+            self.assertEqual(publisher.step(), 5)
+            self.assertTrue(mirror.present(publisher.repo, [self.main]))
+            refs = self.g(publisher.repo, 'show-ref')
+            self.assertEqual(publisher.mirror.tips(), dict.fromkeys(writer.REFS))
+            next_tip = self.commit('idle delta')
+            self.bundle('idle.bundle', next_tip, self.main)
+            self.manifest['chain'] = [dict(url='idle.bundle', sha256=self.digest('idle.bundle'),
+                                           **{'from': self.main, 'to': next_tip})]
+            self.save_manifest()
+            clock.return_value = now + 59
+            publisher.step()
+            self.assertFalse(mirror.present(publisher.repo, [next_tip]))
+            clock.return_value = now + 60
+            publisher.step()
+            self.assertTrue(mirror.present(publisher.repo, [next_tip]))
+            # Only the bundle namespace advances; bootstrap's local main stays put.
+            self.assertEqual(self.g(publisher.repo, 'rev-parse', 'refs/heads/main'), self.main)
+            self.assertEqual(self.g(publisher.repo, 'rev-parse', 'HEAD'), self.main)
+            self.assertNotEqual(self.g(publisher.repo, 'show-ref'), refs)
+            self.assertFalse(any('push' in c.args or 'ls-remote' in c.args for c in commands.call_args_list))
+            self.assertFalse(any('fetch' in c.args and 'origin' in c.args for c in commands.call_args_list))
+        self.assertFalse((self.root / 'writer-block-main').exists())
+        self.assertFalse((self.root / writer.HANDOFF_DEADLINE).exists())
+        self.assertFalse((publisher.repo / '.git/publisher-finalization.sqlite3').exists())
+        self.assertEqual(self.g(self.remote, 'show-ref'), remote_refs)
+
     def test_cold_control_off_checkout_can_resume_after_bundle_refresh(self):
         publisher = self.publisher()
         publisher.repo = self.root / 'cold/repo'

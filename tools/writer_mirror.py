@@ -21,12 +21,14 @@ import time
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
 import urllib.request
+import urllib.error
 
 OID = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
 PREFIX = 'refs/oma-publisher/'
 REFS = ('refs/heads/main', 'refs/heads/merger-writer-receipts', 'refs/heads/merger-writer-owner')
 MAX_AGE = 6 * 3600
+USER_AGENT = 'oma-publisher/1 (+lefttosolve)'
 
 
 def enabled():
@@ -35,6 +37,13 @@ def enabled():
 
 class Hold(RuntimeError):
     """Unavailable or untrusted input; leave every offer undecided."""
+
+
+class DownloadFailure(Hold):
+    """Safe classification for persisted backoff; never retain URLs or headers."""
+    def __init__(self, kind):
+        super().__init__('input download unavailable')
+        self.kind = kind
 
 
 class GitFailure(subprocess.CalledProcessError):
@@ -200,6 +209,8 @@ def download(url, target, limit, digest=None, *, seconds=900):
     base = urlparse(os.environ.get('OMA_MIRROR_URL', ''))
     auth = token and urlparse(url).scheme == 'https' and urlparse(url).netloc == base.netloc
     request = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'} if auth else {})
+    if enabled():
+        request.add_header('User-Agent', USER_AGENT)
     count, sha, started = 0, hashlib.sha256(), time.monotonic()
     try:
         with urllib.request.build_opener(NoRedirect).open(request, timeout=min(30, seconds)) as response, open(target, 'wb') as out:
@@ -220,7 +231,14 @@ def download(url, target, limit, digest=None, *, seconds=900):
             raise Hold('input checksum mismatch')
     except Hold:
         raise
-    except Exception:
+    except Exception as error:
+        if enabled():
+            code = error.code if isinstance(error, urllib.error.HTTPError) else None
+            kind = ('rate' if code in (403, 429) else 'server' if code and code >= 500 else
+                    'error' if code else 'network')
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            raise DownloadFailure(kind) from None
         raise Hold('input download unavailable') from None
 
 

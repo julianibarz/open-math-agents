@@ -854,7 +854,7 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
             drain.assert_called_once()
             self.assertEqual([call.args[0] for call in events.call_args_list], [False])
             auth.assert_not_called()
-            refresh.assert_not_called()
+            refresh.assert_called_once_with()
             self.assertFalse(publisher.auth_ready)
 
     def test_idle_mirror_resumes_recovery_and_drains_again_after_reenable(self):

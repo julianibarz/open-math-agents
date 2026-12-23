@@ -574,16 +574,28 @@ def landed(repo, plan, tips, deep=False):
         if observed != expected:
             depth, timeout = FIRST_DEPTH, 25
             while True:
-                if not writer_mirror.enabled():
-                    fetch_refs(repo, [ref], depth=depth, timeout=timeout)
-                elif observed not in local_commits(repo, {observed}):
-                    raise writer_mirror.Hold('recovery history is not local; waiting for mirror')
-                chain = git(repo, 'log', '--first-parent', f'--max-count={depth}', '--format=%H', observed,
-                            timeout=timeout).splitlines()
-                if expected in chain:
-                    break
-                if not deep or len(chain) < depth or depth >= RECOVERY_DEPTH:
-                    return False
+                try:
+                    if not writer_mirror.enabled():
+                        fetch_refs(repo, [ref], depth=depth, timeout=timeout)
+                    elif observed not in local_commits(repo, {observed}):
+                        raise writer_mirror.Hold('recovery history is not local; waiting for mirror')
+                    chain = git(repo, 'log', '--first-parent', f'--max-count={depth}', '--format=%H', observed,
+                                timeout=timeout).splitlines()
+                    if expected in chain:
+                        break
+                    if not deep or len(chain) < depth or depth >= RECOVERY_DEPTH:
+                        if writer_mirror.enabled():
+                            # A capped scan (or a shallow boundary) is not proof of absence.
+                            if not chain or len(chain) >= depth:
+                                raise writer_mirror.Hold('recovery first-parent scan incomplete; attempt retained')
+                            header = git(repo, 'cat-file', '-p', chain[-1], timeout=timeout).split('\n\n', 1)[0]
+                            if any(line.startswith('parent ') for line in header.splitlines()):
+                                raise writer_mirror.Hold('recovery first-parent scan incomplete; attempt retained')
+                        return False
+                except (OSError, subprocess.SubprocessError):
+                    if writer_mirror.enabled():
+                        raise writer_mirror.Hold('recovery history unavailable; attempt retained') from None
+                    raise
                 depth, timeout = RECOVERY_DEPTH, 60
     return True
 
@@ -2336,6 +2348,8 @@ def site_blob_read(url, token, deadline):
     timer.daemon = True
     timer.start()
     request = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'} if token else {})
+    if writer_mirror.enabled():
+        request.add_header('User-Agent', writer_mirror.USER_AGENT)
     try:
         with urllib.request.build_opener(Handler, NoRedirect).open(request, timeout=left) as answer:
             if getattr(answer, 'status', None) != 200 or over():
@@ -2943,6 +2957,7 @@ class SolePublisher:
         self.recovering = False
         self.pending_finalization = None
         self.mirror_waits_at = 0
+        self.mirror_warm_at = 0
 
     def log(self, message):
         print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: {message}', flush=True)
@@ -2984,6 +2999,7 @@ class SolePublisher:
                     delay = self.step()
                 except writer_mirror.Hold as error:
                     self.log(f'held ({error})')
+                    self.remote_failed(error)
                     self.deferred_pass(str(error))
                     self.not_before = max(self.not_before, time.time() + 30)
                     delay = 30
@@ -3022,9 +3038,10 @@ class SolePublisher:
         command = error.cmd if isinstance(getattr(error, 'cmd', None), (list, tuple)) else str(
             getattr(error, 'cmd', '') or '').split()
         pushed = getattr(error, 'fence_push', False)
-        if getattr(error, 'fetch_noted', False) or not ({'ls-remote', 'fetch'} & set(command) or pushed):
+        download = isinstance(error, writer_mirror.DownloadFailure)
+        if getattr(error, 'fetch_noted', False) or not (download or {'ls-remote', 'fetch'} & set(command) or pushed):
             return
-        kind = fetch_error(error)
+        kind = error.kind if download else fetch_error(error)
         # (a push that timed out says nothing of the fetch chunk's size: backed off as a transport failure, the chunk
         # left as it is)
         self.note_fetch(['network' if pushed and kind == 'timeout' else kind], 1)
@@ -3109,7 +3126,8 @@ class SolePublisher:
             self.hold_offline(config[0])
             self.mirror_waits_at = time.time()
             self.retire_packs()
-        if self.mirror is not None and (plan or config) and not (self.repo / '.git').exists():
+        if (self.mirror is not None and (plan or config) and not (self.repo / '.git').exists()
+                and time.time() >= self.fetch_not_before):
             origin = writer_mirror.git(self.root / 'base', 'config', '--get', 'remote.origin.url')
             if config is None:
                 self.repo.mkdir(parents=True, exist_ok=True)
@@ -3135,6 +3153,7 @@ class SolePublisher:
             if self.mirror is not None:
                 if not self.drained:
                     self.drain()
+                self.warm_mirror()
                 # Stay alive after draining: restarting every 30s used to pulse
                 # writer-block-main inside ordinary writers' spacing windows.
                 return 5
@@ -3170,6 +3189,27 @@ class SolePublisher:
             return max(0.5, min(5, max(self.clock.due(gap), self.not_before) - time.time()))
         self.turn(width, gap, kill)
         return 1
+
+    def warm_mirror(self):
+        """Idle work in the background publisher, under its private checkout lock.
+
+        Only bundle imports: no live-ref sync, auth, publication barrier, SQL or
+        receipt/journal work. Existing download, chain and cache bounds apply.
+        """
+        if time.time() < max(self.mirror_warm_at, self.fetch_not_before, self.not_before):
+            return
+        try:
+            if (self.repo / '.git').exists():
+                self.mirror.refresh()
+            else:
+                origin = writer_mirror.git(self.root / 'base', 'config', '--get', 'remote.origin.url')
+                self.mirror.refresh(origin)
+            # Importing bundles does not establish that a throttled GitHub recovered.
+        except (writer_mirror.Hold, OSError, ValueError, subprocess.SubprocessError) as error:
+            self.remote_failed(error)
+            self.log('idle mirror refresh deferred')
+        finally:
+            self.mirror_warm_at = time.time() + 60
 
     def observe(self, width=None):
         """The tips (ls-remote), and this publisher's fence when it has none. width (step()): a failed ls-remote still
@@ -3247,7 +3287,9 @@ class SolePublisher:
             # A warm checkout can still confirm an exact landing during outage.
             try:
                 self.mirror.refresh()
-            except writer_mirror.Hold:
+            except writer_mirror.Hold as error:
+                if isinstance(error, writer_mirror.DownloadFailure) and error.kind == 'rate':
+                    raise  # Do not follow a throttled download with live remote reads.
                 self.log('recovery mirror refresh deferred; trying live confirmation')
         with exclusive(self.main_lock or MAIN_LOCK) as locked:
             if not locked:
