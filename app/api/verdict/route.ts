@@ -124,7 +124,7 @@ async function post(req: Request) {
     // (a body kept in the files' bucket that could not be read now: GitHub's copy only, never an empty payload)
     claimed = rec.bodyUnavailable ? null : { source: rec.content, blob: rec.gitBlob };
     // the landing commit's time (tools/site_batch.sh), else when the site recorded the landing
-    // (accepted: when the mirror finalized the landing, its landed_at, whatever the caller sends)
+    // Accepted receipts persist the mirror commit's authenticated time in landed_at, independent of report delay.
     mergedAt = acceptedAt ? mergeTime(rec.landedAt) : mergeTime(b.mergedAt) ?? mergeTime(rec.landedAt);
   } else {
     const n = Number(b.pr);

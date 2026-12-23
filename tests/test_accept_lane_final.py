@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
+from datetime import datetime
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -59,7 +61,8 @@ class AcceptClientFinal(unittest.TestCase):
                 handler.send = lambda status, result: replies.append((status, result))
                 handler.do_POST()
                 return replies[0]
-            a = dict(seq=40, claim="claim0001", hzKeyId="production", hzSeq=1712, acceptedAt="now")
+            # Persisted acceptance times are ISO timestamps; keep identity/replay checks realistic.
+            a = dict(seq=40, claim="claim0001", hzKeyId="production", hzSeq=1712, acceptedAt="2026-12-19T00:00:00.000Z")
             b = {**a, "claim": "claim0002", "hzSeq": 1713}
             pending_file = Path(tmp, "mirror_pending.json")
             pending_file.write_text(json.dumps([{"seq": 40, "acceptance": a}]))
@@ -72,7 +75,15 @@ class AcceptClientFinal(unittest.TestCase):
             self.assertEqual(post(report), (200, {"ok": True, "updated": 0}))
             self.assertEqual(post({**report, "action": "mirrored", "mirror_sha": "a"*40}), (200, {"ok": True, "updated": 0}))
             self.assertEqual(post({"action": "mirror_pending"})[1]["files"][0]["acceptance"], b)
-            self.assertEqual(post({**report, "action": "mirrored", "acceptances": [b], "mirror_sha": "b"*40}), (200, {"ok": True, "updated": 1}))
+            newer = {**report, "action": "mirrored", "acceptances": [b], "mirror_sha": "b"*40}
+            for invalid_time in (None, "", "not-a-date", "2026-12-18T23:59:59Z", "2999-01-01T00:00:00Z"):
+                self.assertEqual(post({**newer, "mergedAt": invalid_time})[0], 400)
+            before = time.time()
+            self.assertEqual(post(newer), (200, {"ok": True, "updated": 1}))
+            saved = json.loads(Path(tmp, "mirrored.log").read_text().splitlines()[-1])
+            landed_at = datetime.fromisoformat(saved["mergedAt"].replace("Z", "+00:00")).timestamp()
+            self.assertGreaterEqual(landed_at, before - .001)
+            self.assertLessEqual(landed_at, time.time())
 
     def test_workflow_turnover_drains_saved_report_without_yaml_or_sockets(self):
         text = (ROOT / ".github/workflows/batch-pr.yml").read_text()

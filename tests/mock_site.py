@@ -19,6 +19,7 @@ GitHub mirror API GET fixtures: github_compare.json / github_commits.json, githu
 github_headers.json (optional response headers). Requests are also logged to github_requests.log; only the bounded
 compare page (per_page=1&page=2) and commits page (sha=<LIVE>&per_page=100) are accepted."""
 import json, os, re, sys, time, urllib.parse
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 D = os.environ["MOCK_SITE"]
@@ -85,6 +86,11 @@ class H(BaseHTTPRequestHandler):
             else:
                 return self.send(404, {"error": "mock: unknown GitHub path"})
             if not valid: return self.send(400, {"error": "mock: unbounded or invalid GitHub page"})
+            if fixture == "github_commits.json":
+                # Per-first-parent responses support branch-heavy pagination and later-page failures.
+                response = json.loads(read("github_commits_by_sha.json", "{}")).get(q["sha"])
+                if response is not None:
+                    return self.send(response.get("status", 200), response.get("body", []), response.get("headers", {}))
             return self.send(int(read("github_status", "200").strip()), json.loads(read(fixture, default)),
                              json.loads(read("github_headers.json", "{}")))
         if u.path == "/api/queue":   # counts.json (optional): the public counts, e.g. {"queued": 12000}
@@ -323,17 +329,29 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, {"error": "bad_request"})
             if a == "mirrored" and (not isinstance(b.get("mirror_sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", b["mirror_sha"])):
                 return self.send(400, {"error": "bad_request"})
+            if a == "mirrored":
+                try:
+                    reported_at = time.time()
+                    # Older clients omit the landing time; report time is its safe upper bound.
+                    value = b.get("mergedAt", datetime.fromtimestamp(reported_at, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+                    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", value):
+                        raise ValueError("invalid mergedAt")
+                    stamp = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+                    if stamp > reported_at or any(datetime.fromisoformat(x["acceptedAt"].replace("Z", "+00:00")).timestamp() > stamp for x in identities):
+                        raise ValueError("mergedAt outside acceptance/report bounds")
+                except (ValueError, TypeError, OverflowError):
+                    return self.send(400, {"error": "bad_request"})
             identities = [{k: x[k] for k in ("seq", "claim", "hzKeyId", "hzSeq", "acceptedAt")} for x in identities]
             current = json.loads(read("mirror_pending.json", "[]"))
             completed = json.loads(read("mirror_identities.done", "[]"))
             landed = {int(x) for x in read("mirrored.done", "").split()}
             matching = []
             for x in identities:
-                if x not in matching and x not in completed and x["seq"] not in landed and any(isinstance(r, dict) and r.get("acceptance") == x for r in current): matching.append(x)
+                if x not in matching and x not in completed and x["seq"] not in landed and any(isinstance(r, dict) and r.get("acceptance") == x and (a != "mirror_requeue" or r.get("credit") not in ("ok", "refused")) for r in current): matching.append(x)
             if os.path.exists(os.path.join(D, "mirrored_fail" if a == "mirrored" else "mirror_requeue_fail")): return self.send(503, {"error": "unavailable"})
             seqs = [x["seq"] for x in matching]
             if a == "mirrored":
-                log("mirrored.log", {"seqs": seqs, "acceptances": matching, "mirror_sha": b["mirror_sha"], "already": b.get("already", False), "lagSeconds": b.get("lagSeconds")})
+                log("mirrored.log", {"seqs": seqs, "acceptances": matching, "mirror_sha": b["mirror_sha"], "mergedAt": value, "already": b.get("already", False), "lagSeconds": b.get("lagSeconds")})
                 with open(os.path.join(D, "mirrored.done"), "a") as f: f.write(" ".join(str(x) for x in seqs) + "\n")
                 return self.send(200, {"ok": True, "updated": len(seqs)})
             with open(os.path.join(D, "mirror_identities.done"), "w") as f: json.dump(completed + matching, f)

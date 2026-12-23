@@ -237,7 +237,7 @@ const readLine = () => cachedJSON<SiteLine>("work-site-line:v1", 600, async () =
 }, { staleFor: 1800, global: true });
 
 const hoursSql = (final: string) => `SELECT 'l' AS k, substr(landed_at, 1, 13) AS hour, COUNT(*) AS n FROM sub_queue q
-  WHERE (state = 'landed' OR (state = 'accepted' AND ${final})) AND landed_at >= ?1 GROUP BY 2
+  WHERE state IN ('landed', 'accepted') AND (state = 'landed' OR ${final}) AND landed_at >= ?1 GROUP BY 2
 UNION ALL SELECT 'r', substr(updated_at, 1, 13), COUNT(*) FROM sub_queue WHERE state = 'rejected' AND updated_at >= ?1 GROUP BY 2`;
 export const HOURS_SQL = hoursSql("0"), HOURS_MIRROR_SQL = hoursSql(mirrorFinal);
 const readHours = () => cachedJSON<SiteHour[]>("work-site-hours:v2", 600, async () => {

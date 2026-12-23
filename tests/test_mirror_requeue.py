@@ -65,19 +65,20 @@ class MirrorRequeueMock(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         source = (ROOT / "tools/accept_mirror.sh").read_text()
         functions = source[source.index("round_rows() {"):source.index("# Recover reports across")]
-        functions += source[source.index("report_requeue_identity() {"):source.index("# Same lint/length rules")]
+        functions += source[source.index("report_already_proved() {"):source.index("# Same lint/length rules")]
         functions += source[source.index("drop_done() {"):source.index("landed() {")]
         script = f"""set -euo pipefail
 BC={shlex.quote(str(self.site))}; G=(git -C {shlex.quote(str(repo))})
 GOT={len(rows)}; MORE=0; REPORT_FAILED=0; KILL_STOP=0
 SUB_RE='^(proofs|reductions|statements)/[A-Za-z0-9_.-]+[.]lean$'
 SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ACCEPTANCE=(); HELD=(); ADD=(); ALREADY=(); CONFLICT=()
-declare -A SKIP_ID=()
+declare -A SKIP_ID=() ROW_HOLD=() RECOVERED=() RECOVERY_UNKNOWN=() REQUEUED=()
 log() {{ printf '%s\\n' "$*" >&2; }}
 # This test covers the queue contract; signature verification has its own shell cases.
 sig_ok() {{ jq -e '.sig != ""' <<< "$1" >/dev/null; }}
 queue_api() {{ printf '%s\\n' "$1" >> "$BC/reports.jsonl"; }}
-mirror() {{ printf '%s\\n' "${{SEQ[@]}}"; }}
+# Empty local main has no earlier landings in this protocol-only fixture.
+mirror() {{ receipt_holds; drop_done; (( ${{#SEQ[@]}} == 0 )) || printf '%s\\n' "${{SEQ[@]}}"; }}
 """
         result = subprocess.run(["bash"], input=script + functions + "\nround_rows\n", text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -146,13 +147,42 @@ mirror() {{ printf '%s\\n' "${{SEQ[@]}}"; }}
             (self.site / marker).touch()
             self.assertEqual(self.report()[0], code)
             (self.site / marker).unlink()
-        self.assertEqual(self.post(dict(action="mirrored", seqs=[1], acceptances=[self.identity], mirror_sha="a" * 40))[0], 200)
+        self.assertEqual(self.post(dict(action="mirrored", seqs=[1], acceptances=[self.identity], mirror_sha="a" * 40, mergedAt="2026-12-23T00:00:01Z"))[0], 200)
         self.assertEqual(self.report(), [200, dict(ok=True, updated=0)])
 
-    def test_mirrored_identity_and_finality_are_latched(self):
+    def test_mirror_timestamp_bounds_and_original_report_time(self):
         body = dict(action="mirrored", seqs=[1], acceptances=[self.identity], mirror_sha="a" * 40)
+        for stamp in (None, "bad", "2026-12-22T23:59:59Z", "2999-01-01T00:00:00Z"):
+            self.assertEqual(self.post({**body, "mergedAt": stamp})[0], 400)
+            self.assertFalse((self.site / "mirrored.done").exists())
+        stamp = "2026-12-23T00:00:01Z"
+        self.assertEqual(self.post({**body, "mergedAt": stamp}), [200, dict(ok=True, updated=1)])
+        report = json.loads((self.site / "mirrored.log").read_text())
+        self.assertEqual(report["mergedAt"], stamp)
+
+    def test_requeue_preserves_legacy_settled_credit(self):
+        for credit in ("ok", "refused"):
+            (self.site / "mirror_pending.json").write_text(json.dumps([
+                dict(seq=1, acceptance=self.identity, credit=credit)]))
+            self.assertEqual(self.report(), [200, dict(ok=True, updated=0)])
+            self.assertEqual(len(self.post(dict(action="mirror_pending", limit=10))[1]["files"]), 1)
+
+    def test_github_history_pages_and_later_rate_limit(self):
+        fixtures = {"a" * 40: dict(body=[dict(sha="a" * 40, parents=[dict(sha="b" * 40)])]),
+                    "b" * 40: dict(status=429, body=dict(message="rate limited"), headers={"Retry-After": "600"})}
+        (self.site / "github_commits_by_sha.json").write_text(json.dumps(fixtures))
+        for sha, expected in fixtures.items():
+            request = object.__new__(self.handler)
+            request.path = f"/repos/fixture/repo/commits?sha={sha}&per_page=100"
+            result = []
+            request.send = lambda status, value, headers: result.extend((status, value, headers))
+            request.do_GET()
+            self.assertEqual(result, [expected.get("status", 200), expected["body"], expected.get("headers", {})])
+
+    def test_mirrored_identity_and_finality_are_latched(self):
+        body = dict(action="mirrored", seqs=[1], acceptances=[self.identity], mirror_sha="a" * 40, mergedAt="2026-12-23T00:00:01Z")
         self.assertEqual(self.post({**body, "acceptances": []})[0], 400)
-        for change in ({"claim": "new"}, {"hzKeyId": "new"}, {"hzSeq": 99}, {"acceptedAt": "later"}):
+        for change in ({"claim": "new"}, {"hzKeyId": "new"}, {"hzSeq": 99}, {"acceptedAt": "2026-12-22T00:00:00Z"}):
             self.assertEqual(self.post({**body, "acceptances": [{**self.identity, **change}]}),
                              [200, dict(ok=True, updated=0)])
         self.assertEqual(self.post(body), [200, dict(ok=True, updated=1)])

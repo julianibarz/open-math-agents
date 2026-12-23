@@ -27,10 +27,15 @@ class MirrorHistory(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.input = Path(self.tmp.name, "page.json")
 
-    def run_helper(self, page, live=LIVE, raw=False):
+    def run_helper(self, page, live=LIVE, raw=False, previous=None):
         self.input.write_text(page if raw else json.dumps(page), encoding="utf-8")
+        extra = []
+        if previous is not None:
+            prior = Path(self.tmp.name, "previous.json")
+            prior.write_text(json.dumps(previous))
+            extra.append(str(prior))
         return subprocess.run([sys.executable, "-I", str(ROOT / "tools/mirror_history.py"), live,
-                               str(self.input)], capture_output=True, text=True)
+                               str(self.input), *extra], capture_output=True, text=True)
 
     def parsed(self, page, live=LIVE):
         result = self.run_helper(page, live)
@@ -52,6 +57,20 @@ class MirrorHistory(unittest.TestCase):
         result = self.parsed([commit(LIVE, [PARENT]), commit(BRANCH)])
         self.assertFalse(result["complete"])
         self.assertEqual([c["sha"] for c in result["commits"]], [LIVE])
+
+    def test_continuation_extends_only_the_missing_first_parent(self):
+        prior = self.parsed([commit(LIVE, [PARENT, BRANCH]), commit(BRANCH)])
+        result = self.run_helper([commit(BRANCH), commit(PARENT, [ROOT_SHA]), commit(ROOT_SHA)], previous=prior)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        combined = json.loads(result.stdout)
+        self.assertTrue(combined["complete"])
+        self.assertEqual([c["sha"] for c in combined["commits"]], [LIVE, PARENT, ROOT_SHA])
+        for page in ([commit(BRANCH)], [commit(PARENT, [LIVE]), commit(LIVE, [PARENT])],
+                     [commit(PARENT, [LIVE])]):
+            result = self.run_helper(page, previous=prior)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+        self.assertNotEqual(self.run_helper([commit(PARENT)], live=BRANCH, previous=prior).returncode, 0)
 
     def cadence(self, parsed, *, now=1797984000, yielding=600, waits=0):
         history = Path(self.tmp.name, "mirror.history", LIVE + ".json")
@@ -152,7 +171,8 @@ class MirrorCreditRecovery(unittest.TestCase):
         self.env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_AUTHOR_NAME": "github-actions[bot]", "GIT_COMMITTER_NAME": "github-actions[bot]",
                     "GIT_AUTHOR_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
-                    "GIT_COMMITTER_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com"}
+                    "GIT_COMMITTER_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
+                    "GIT_AUTHOR_DATE": "2026-12-23T00:00:01Z", "GIT_COMMITTER_DATE": "2026-12-23T00:00:01Z"}
         self.git("init", "-q")
         self.path = "proofs/example.lean"
         (self.repo / "proofs").mkdir()
@@ -171,6 +191,7 @@ class MirrorCreditRecovery(unittest.TestCase):
                                        input=input, text=True).strip()
 
     def make_landing(self, *, bot=True, change=True):
+        (self.repo / self.path).parent.mkdir(exist_ok=True)
         (self.repo / self.path).write_text(self.content)
         self.git("add", "-A")
         if not change:
@@ -192,15 +213,20 @@ class MirrorCreditRecovery(unittest.TestCase):
         q = shlex.quote
         header = f"""set -euo pipefail
 WS={q(str(self.repo))}; BC={q(str(self.base))}; LIVE={q(self.git('rev-parse', 'HEAD'))}; G=(git -C {q(str(self.repo))})
+ROOT={q(str(ROOT))}
 BOT_NAME='github-actions[bot]'; BOT_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
 SEQ=(1); PATHS=({q(self.path)}); SHA=({q(self.sha)}); BLOB=({q(self.blob)}); SENV=({q(self.env_commit)})
 ENV=({q(self.env_commit)}); ACC=(1797984000); ACCEPTANCE=({q(json.dumps(self.identity))})
+ADD=(); ALREADY=(); CONFLICT=(); HELD=(); PREREQS=('')
+declare -A ROW_HOLD=() RECOVERED=() RECOVERY_UNKNOWN=() REQUEUED=()
+REPORT_FAILED=0; KILL_STOP=0; CURSOR=99; MORE=0; C=''
 HISTORY_FILE=$BC/history.json
 mirror_history() {{ return 0; }}
 basis_recover() {{ GIT_NO_LAZY_FETCH=1 git -C {q(str(self.repo))} cat-file -e "$1^{{tree}}"; }}
 log() {{ :; }}
 """
-        return subprocess.run(["bash"], input=header + source + "\n" + tail, text=True,
+        holds = self.source[self.source.index("receipt_holds() {"):self.source.index("# Recover reports across")]
+        return subprocess.run(["bash"], input=header + holds + source + "\n" + tail, text=True,
                               capture_output=True, env=self.env)
 
     def recovered(self):
@@ -242,13 +268,14 @@ log() {{ :; }}
         self.assertEqual(self.recovered(), "|1")
 
     def test_saved_report_binds_2000_identities_without_one_large_argument(self):
+        landing = self.make_landing()
         source = self.source[self.source.index("report_mirrored() {"):self.source.index("# the merger's turn, all of its waits")]
         tail = """
 lag_of() { echo '{}'; }; save_cursor() { :; }; killed() { :; }
 queue_api() { printf '%s' "$1" > "$BC/report.json"; return 1; }
 REPORT_FAILED=0; KILL_STOP=0; CURSOR=99
 indexes=(); for ((i=0; i<2000; i++)); do SEQ[$i]=$((i+1)); ACCEPTANCE[$i]='{"seq":1,"claim":"claim0001","hzKeyId":"production","hzSeq":1712,"acceptedAt":"2026-12-23T00:00:00.000Z"}'; indexes+=("$i"); done
-report_mirrored aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa false "${indexes[@]}"
+report_mirrored "$LIVE" false "${indexes[@]}"
 [[ $REPORT_FAILED == 1 && $CURSOR == 0 && -s $BC/mirror.report-pending.json ]]
 """
         result = self.run_shell(source, tail)
@@ -256,6 +283,8 @@ report_mirrored aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa false "${indexes[@]}"
         report = json.loads((self.base / "report.json").read_text())
         self.assertEqual(len(report["acceptances"]), 2000)
         self.assertEqual(report["seqs"], list(range(1, 2001)))
+        self.assertEqual(report["mirror_sha"], landing)
+        self.assertEqual(report["mergedAt"], self.git("show", "-s", "--format=%cI", landing))
         self.assertEqual(json.loads((self.base / "mirror.report-pending.json").read_text()), report)
 
     def test_skip_cache_is_bound_to_acceptance(self):
@@ -286,7 +315,9 @@ SKIP_ID[1]=acceptance_b
 GOT=1; MORE=0; REPORT_FAILED=0; KILL_STOP=0; SUB_RE='^(proofs|reductions|statements)/[A-Za-z0-9_.-]+[.]lean$'
 SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ACCEPTANCE=(); HELD=()
 declare -A SKIP_ID=()
-sig_ok() { return 0; }; mirror() { echo mirrored; }
+sig_ok() { return 0; }
+mirror() { receipt_holds; [[ ${#HELD[@]} != 0 ]] || echo mirrored; }
+report_already_proved() { echo "$2"; }
 report_requeue_identity() { echo "$5"; }
 round_rows
 """)
@@ -308,6 +339,28 @@ plan_on_live
 [[ $(skip_reason 2 "${BLOB[1]}") == pending_conflict ]]
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_commit_time_uses_persisted_identity_when_display_date_is_missing(self):
+        plan = self.section("plan_on_live() {", "# Return only the observed acceptance")
+        self.git("hash-object", "-w", "--stdin", input=self.content)
+        for accepted_at, expected in ((self.identity["acceptedAt"], "landed"),
+                                      ("not-a-date", "held"), ("2999-01-01T00:00:00Z", "held")):
+            with self.subTest(accepted_at=accepted_at):
+                identity = {**self.identity, "acceptedAt": accepted_at}
+                result = self.run_shell(plan, f"""
+ACC=(''); ACCEPTANCE=({shlex.quote(json.dumps(identity))})
+recover_landings() {{ :; }}; basis_on_live() {{ :; }}; recheck_on_live() {{ :; }}; basis_batch() {{ :; }}
+skip_reason() {{ :; }}; message() {{ echo '[site] 1 files (claim m1)'; }}
+plan_on_live
+if [[ -n $C ]]; then
+  [[ $(git -C "$WS" ls-tree "$C" -- "${{PATHS[0]}}") == "100644 blob ${{BLOB[0]}}"$'\\t'"${{PATHS[0]}}" ]]
+  echo landed
+else
+  [[ $DEFERRED == 1 ]]; echo held
+fi
+""")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
 
     def test_recheck_report_kill_stops_plan_before_other_rows_are_classified(self):
         plan = self.source[self.source.index("plan_on_live() {"):self.source.index("# Return only the observed acceptance")]
@@ -332,12 +385,346 @@ plan_on_live
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads((self.base / "requeue.json").read_text())["acceptances"], [self.identity])
 
+    def row(self, **record_changes):
+        record = dict(seq=1712, client_batch_id="claim0001-p1", key_id="production", path=self.path,
+                      verdict="accepted", sha256=self.sha, git_blob=self.blob, env_commit=self.env_commit,
+                      prereqs=[])
+        record.update(record_changes)
+        row = dict(seq=1, path=self.path, sha256=self.sha, gitBlob=self.blob, content=self.content,
+                   acceptedAt=self.identity["acceptedAt"], acceptance=self.identity,
+                   receipt=dict(record=json.dumps(record), sig="AAAA", key_id="production"))
+        (self.base / "mirror.rows").write_text(json.dumps(row) + "\n")
+        return row
+
+    def section(self, start, end):
+        return self.source[self.source.index(start):self.source.index(end, self.source.index(start))]
+
+    def row_setup(self):
+        return """
+GOT=1; MORE=0; SUB_RE='^(proofs|reductions|statements)/[A-Za-z0-9_.-]+[.]lean$'
+SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ACCEPTANCE=(); HELD=()
+declare -A SKIP_ID=()
+"""
+
+    def test_unknown_key_is_distinct_from_a_bad_signature_under_a_known_key(self):
+        keydir = self.base / "keys"
+        keydir.mkdir()
+        private = self.base / "fixture-key"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private)],
+                       capture_output=True, check=True)
+        subprocess.run(["openssl", "pkey", "-in", str(private), "-pubout", "-out", str(keydir / "production.pem")],
+                       capture_output=True, check=True)
+        row = self.row()
+        (self.base / "receipt.json").write_text(json.dumps(row["receipt"]))
+        source = self.section("sig_ok() {", "# --- the site")
+        result = self.run_shell(source, """
+KEYDIR=$BC/keys
+rc=0; sig_ok "$(cat "$BC/receipt.json")" || rc=$?; [[ $rc == 1 ]]
+mv "$KEYDIR/production.pem" "$KEYDIR/rotated.pem"
+rc=0; sig_ok "$(cat "$BC/receipt.json")" || rc=$?; [[ $rc == 2 ]]
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_local_hash_failure_leaves_pending_without_saved_requeue(self):
+        self.row()
+        source = self.section("round_rows() {", "# Recover reports across")
+        result = self.run_shell(source, self.row_setup() + """
+failing_git() { [[ $1 != hash-object ]] || return 1; command git -C "$WS" "$@"; }
+G=(failing_git)
+sig_ok() { return 0; }
+mirror() { echo unexpected > "$BC/unexpected"; }
+queue_api() { echo unexpected > "$BC/unexpected"; }
+round_rows
+[[ ${#SEQ[@]} == 0 && ! -e $BC/mirror.already-proved.jsonl && ! -e $BC/unexpected ]]
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_mismatch_and_saved_mismatch_wait_for_recovery_before_requeue(self):
+        source = self.section("round_rows() {", "# Recover reports across")
+        source += self.section("report_already_proved() {", "# Same lint/length")
+        source += self.section("plan_on_live() {", "# Return only the observed acceptance")
+        source += self.section("declare -A SKIP_ID=", "# One round's rows:")
+        for mismatch in ("signature", "blob", "saved"):
+            saved = mismatch == "saved"
+            for unknown in (False, True):
+                with self.subTest(mismatch=mismatch, unknown=unknown):
+                    self.row(**({"git_blob": "0" * 40} if mismatch == "blob" else {}))
+                    audit = self.base / "mirror.already-proved.jsonl"
+                    audit.unlink(missing_ok=True)
+                    if saved:
+                        audit.write_text(json.dumps(dict(seq=1, acceptance=self.identity, reason="receipt_mismatch")) + "\n")
+                    (self.base / "ordering").unlink(missing_ok=True)
+                    result = self.run_shell(source, self.row_setup() + f"""
+touch "$BC/mirror.skip"
+sig_ok() {{ return {1 if mismatch == 'signature' else 0}; }}
+recover_landings() {{ echo recovered >> "$BC/ordering"; {'RECOVERY_UNKNOWN[0]=1;' if unknown else ':;'} }}
+mirror() {{ [[ ! -e $BC/ordering ]]; plan_on_live; }}
+basis_on_live() {{ :; }}; recheck_on_live() {{ :; }}; basis_batch() {{ :; }}
+queue_api() {{ [[ $(cat "$BC/ordering") == recovered ]]; echo requeued >> "$BC/ordering"; printf '%s' "$1" > "$BC/requeue.json"; }}
+round_rows
+[[ ${{#HELD[@]}} == 1 ]]
+""")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((self.base / "ordering").read_text().splitlines(),
+                                     ["recovered"] if unknown else ["recovered", "requeued"])
+                    self.assertEqual(audit.exists(), saved or not unknown)
+                    if not unknown:
+                        self.assertEqual(json.loads((self.base / "requeue.json").read_text())["reason"], "receipt_mismatch")
+                        self.assertEqual(len(audit.read_text().splitlines()), 1, "saved evidence is retried without duplicating it")
+
+    def test_unknown_key_holds_unlanded_and_recovers_an_existing_landing(self):
+        row_source = self.section("round_rows() {", "# Recover reports across")
+        recovery = self.section("declare -A RECOVERED=", "# The files in ADD")
+        plan = self.section("plan_on_live() {", "# Return only the observed acceptance")
+        cache = self.section("declare -A SKIP_ID=", "# One round's rows:")
+        reporting = self.section("report_mirrored() {", "# Preserve the candidate")
+        for landed in (False, True):
+            with self.subTest(landed=landed):
+                landing = self.make_landing() if landed else None
+                self.row(); self.history()
+                result = self.run_shell(row_source + recovery + cache + plan + reporting, self.row_setup() + """
+touch "$BC/mirror.skip"
+sig_ok() { return 2; }; basis_on_live() { :; }; recheck_on_live() { :; }; basis_batch() { :; }
+lag_of() { echo '{}'; }; save_cursor() { :; }
+queue_api() { printf '%s' "$1" > "$BC/report.json"; }
+mirror() {
+  plan_on_live
+  if [[ ${#ALREADY[@]} == 1 ]]; then report_mirrored "${RECOVERED[0]}" true 0;
+  else [[ ${#HELD[@]} == 1 && ${#ADD[@]} == 0 && -z $C ]]; fi
+}
+round_rows
+[[ ! -e $BC/mirror.already-proved.jsonl ]]
+""")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if landed:
+                    report = json.loads((self.base / "report.json").read_text())
+                    self.assertEqual(report["mirror_sha"], landing)
+                    self.assertEqual(report["mergedAt"], self.git("show", "-s", "--format=%cI", landing))
+                    self.assertTrue(report["already"])
+                else:
+                    self.assertFalse((self.base / "report.json").exists())
+
+    def test_pending_conflict_is_not_cached_while_history_is_unknown(self):
+        cache = self.section("declare -A SKIP_ID=", "# One round's rows:")
+        plan = self.section("plan_on_live() {", "# Return only the observed acceptance")
+        recheck = self.section("recheck_on_live() {", "# The signed env_commit")
+        for via_recheck in (False, True):
+            with self.subTest(via_recheck=via_recheck):
+                (self.base / "mirror.skip").write_text("")
+                (self.base / "recheck-fixture.json").write_text(json.dumps([
+                    dict(index=0, held_by=None, reason=None), dict(index=1, held_by=0, reason=None)]))
+                source = cache + plan + (recheck if via_recheck else "")
+                result = self.run_shell(source, """
+SEQ+=(2); PATHS+=("${PATHS[0]}"); BLOB+=("${BLOB[0]}"); SHA+=("${SHA[0]}"); ACC+=("${ACC[0]}")
+SKIP_ID[1]=identity_a; SKIP_ID[2]=identity_b
+recover_landings() { RECOVERY_UNKNOWN[1]=1; }; basis_on_live() { :; }; basis_batch() { :; }; basis_hold() { :; }
+message() { echo '[site] 1 files (claim m1)'; }
+timeout() { cat "$BC/recheck-fixture.json"; }
+report_already_proved() { echo unexpected > "$BC/unexpected"; }
+""" + ("" if via_recheck else "recheck_on_live() { :; }\n") + """
+plan_on_live
+[[ ${#ADD[@]} == 1 && ${ADD[0]} == 0 && ${#HELD[@]} == 1 && ${HELD[0]} == 1 ]]
+[[ ! -s $BC/mirror.skip && ! -e $BC/unexpected ]]
+""")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def history_api(self, pages):
+        """The real shell pager with a file-backed curl double: no socket or Git fetch."""
+        (self.base / "api-pages.json").write_text(json.dumps(pages))
+        (self.base / "api-calls").unlink(missing_ok=True)
+        (self.base / "fake-curl.py").write_text(r"""
+import json, pathlib, sys, urllib.parse
+base = pathlib.Path(sys.argv[1]); args = sys.argv[2:]
+url = next(x for x in args if x.startswith('https://'))
+sha = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)['sha'][0]
+with (base / 'api-calls').open('a') as out: out.write(sha + '\n')
+pages = json.loads((base / 'api-pages.json').read_text())
+reply = pages.get(sha, {'status': 500, 'body': {'unexpected': sha}})
+if isinstance(reply, list): reply = {'status': 200, 'body': reply}
+pathlib.Path(args[args.index('--output') + 1]).write_text(json.dumps(reply.get('body', {})))
+pathlib.Path(args[args.index('--dump-header') + 1]).write_text(reply.get('headers', ''))
+print(reply.get('status', 200), end='')
+""")
+        return self.section("mirror_history() {", "# The latest merger") + self.section("compare_paused() {", "compare_proven() {") + """
+COMPARE_STOP=0; COMPARE_REPO=owner/repo; COMPARE_API=https://github.test; GH_TOKEN=fixture
+BASIS_COMPARE_LEFT=90; BASIS_LEFT=1000; BASIS_ENV_S=1
+basis_budget() { :; }; basis_cap() { BASIS_CAP=$1; }
+timeout() { shift 3; "$@"; }
+curl() { python3 -I "$BC/fake-curl.py" "$BC" "$@"; }
+"""
+
+    def api_calls(self):
+        path = self.base / "api-calls"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_history_jumps_over_branch_heavy_page_to_first_parent(self):
+        branches = [f"{i:040x}" for i in range(1, 100)]
+        pages = {LIVE: [commit(LIVE, [PARENT, branches[0]])] + [commit(b) for b in branches],
+                 PARENT: [commit(PARENT, [ROOT_SHA]), commit(ROOT_SHA)]}
+        result = self.run_shell(self.history_api(pages), f"""
+LIVE={LIVE}; SENV=({ROOT_SHA}); ACC=(1797984000)
+mirror_history
+jq -e '.complete and ([.commits[].sha] == ["{LIVE}","{PARENT}","{ROOT_SHA}"])' "$HISTORY_FILE" >/dev/null
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.api_calls(), [LIVE, PARENT])
+
+    def test_history_walks_past_one_hundred_linear_commits(self):
+        keys = [f"{i:040x}" for i in range(1000, 1125)]
+        pages = {keys[0]: [commit(keys[i], [keys[i + 1]]) for i in range(100)],
+                 keys[100]: [commit(keys[i], [keys[i + 1]]) for i in range(100, 124)] + [commit(keys[-1])]}
+        result = self.run_shell(self.history_api(pages), f"""
+LIVE={keys[0]}; SENV=({keys[-1]}); ACC=(1797984000)
+mirror_history
+jq -e '.complete and (.commits | length == 125)' "$HISTORY_FILE" >/dev/null
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.api_calls(), [keys[0], keys[100]])
+
+    def test_history_stops_at_pushed_parent_environment_or_oldest_acceptance(self):
+        for stop in ("pushed", "parent", "env", "accepted"):
+            with self.subTest(stop=stop):
+                (self.base / "mirror.history" / (LIVE + ".json")).unlink(missing_ok=True)
+                pages = {LIVE: [commit(LIVE, [PARENT])], PARENT: [commit(PARENT, [ROOT_SHA],
+                         date="2026-12-22T23:59:59Z" if stop == "accepted" else "2026-12-23T00:00:00Z")]}
+                call = f"mirror_history {PARENT} {ROOT_SHA}" if stop == "pushed" else (
+                       f"mirror_history {BRANCH} {PARENT}" if stop == "parent" else "mirror_history")
+                result = self.run_shell(self.history_api(pages), f"""
+LIVE={LIVE}; SENV=({PARENT if stop == 'env' else ROOT_SHA}); ACC=(1797984000)
+{call}
+jq -e '(.complete | not) and (.commits | length == 2)' "$HISTORY_FILE" >/dev/null
+""")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.api_calls(), [LIVE, PARENT])
+
+    def test_history_page_cap_preserves_cursor_for_a_later_pass(self):
+        keys = [f"{i:040x}" for i in range(2000, 2023)]
+        pages = {keys[i]: [commit(keys[i], [keys[i + 1]])] for i in range(22)}
+        pages[keys[-1]] = [commit(keys[-1])]
+        result = self.run_shell(self.history_api(pages), f"""
+LIVE={keys[0]}; SENV=({keys[-1]}); ACC=(1797984000)
+mirror_history
+[[ $(wc -l < "$BC/api-calls" | tr -d ' ') == 20 ]]
+jq -e '(.complete | not) and (.commits | length == 20)' "$HISTORY_FILE" >/dev/null
+mirror_history
+jq -e '.complete and (.commits | length == 23)' "$HISTORY_FILE" >/dev/null
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.api_calls(), keys, "the second pass resumes at parent[0], never repeats page one")
+
+    def test_history_keeps_walking_until_all_acceptance_times_are_covered(self):
+        pages = {LIVE: [commit(LIVE, [PARENT])],
+                 PARENT: [commit(PARENT, [ROOT_SHA], date="2026-12-22T23:59:59Z")],
+                 ROOT_SHA: [commit(ROOT_SHA, [BRANCH], date="2026-12-22T23:59:57Z")]}
+        result = self.run_shell(self.history_api(pages), f"""
+LIVE={LIVE}; SEQ=(1 2); SENV=({'e' * 40} {'f' * 40}); ACC=(1797984000 1797983998)
+mirror_history
+jq -e '(.complete | not) and (.commits | length == 3)' "$HISTORY_FILE" >/dev/null
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.api_calls(), [LIVE, PARENT, ROOT_SHA])
+
+    def test_later_history_rate_limit_keeps_evidence_and_honors_retry_after(self):
+        for status, header, expected in ((403, "Retry-After: 120\r\n", 1797984120),
+                (429, "Retry-After: Wed, 23 Dec 2026 00:03:00 GMT\r\n", 1797984180)):
+            with self.subTest(status=status):
+                (self.base / "mirror.history" / (LIVE + ".json")).unlink(missing_ok=True)
+                (self.base / "mirror.api-until").unlink(missing_ok=True)
+                pages = {LIVE: [commit(LIVE, [PARENT])], PARENT: dict(status=status, headers=header)}
+                result = self.run_shell(self.history_api(pages), f"""
+LIVE={LIVE}; SENV=({ROOT_SHA}); ACC=(1797984000); now=1797984000
+date() {{ echo "$now"; }}
+mirror_history
+[[ $COMPARE_STOP == 1 && $(cat "$BC/mirror.api-until") == {expected} ]]
+jq -e '(.complete | not) and (.commits | length == 1)' "$HISTORY_FILE" >/dev/null
+COMPARE_STOP=0; mirror_history
+[[ $(wc -l < "$BC/api-calls" | tr -d ' ') == 2 ]]
+now={expected}
+jq --arg p "{PARENT}" '.[$p] = [{{sha:$p, parents:[], commit:{{message:"root",committer:{{date:"2026-12-23T00:00:00Z"}}}}}}]' "$BC/api-pages.json" > "$BC/api-pages.tmp"
+mv "$BC/api-pages.tmp" "$BC/api-pages.json"
+mirror_history
+jq -e '.complete and (.commits | length == 2)' "$HISTORY_FILE" >/dev/null
+""")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.api_calls(), [LIVE, PARENT, PARENT], "after Retry-After only the missing page is fetched")
+
+    def test_saved_push_survives_unknown_recovery_then_reports_original_landing(self):
+        landing = self.make_landing()
+        (self.repo / self.path).write_text("later replacement")
+        self.git("add", "-A"); self.git("commit", "-qm", "replacement")
+        self.history(complete=False, only_tip=True)
+        pending = self.section("save_push_pending() {", "# the merger's turn")
+        recovery = self.section("recover_pushed() {", "# .github/publisher-lanes")
+        reporting = self.section("report_mirrored() {", "# Preserve the candidate")
+        landed = self.section("landed() {", 'REPORT_FAILED=0; PUSHED=""; KILL_STOP=0; C=""')
+        source = pending + recovery + reporting + landed
+        result = self.run_shell(source, f"""
+C={landing}; MID=m123; ADD=(0)
+save_push_pending
+cp "$BC/mirror.push-pending.json" "$BC/original-pending.json"
+SEQ=(999); ACCEPTANCE=('{{"seq":999}}')
+fetch_main() {{ :; }}
+rc=0; resume_push_pending || rc=$?
+[[ $rc == 2 && -f $BC/mirror.push-pending.json && ! -e $BC/mirror.report-pending.json ]]
+cmp "$BC/original-pending.json" "$BC/mirror.push-pending.json"
+[[ $PUSHED == {landing} && $MID == m123 && ${{SEQ[0]}} == 1 ]]
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads((self.base / "mirror.push-pending.json").read_text())
+        self.assertEqual(evidence["pushed"], landing)
+        self.assertEqual(evidence["mergedAt"], self.git("show", "-s", "--format=%cI", landing))
+        self.assertEqual(evidence["rows"][0]["acceptance"], self.identity)
+        self.history()
+        result = self.run_shell(source, """
+fetch_main() { :; }; lag_of() { echo '{}'; }; save_cursor() { :; }
+queue_api() { printf '%s' "$1" > "$BC/recovered-report.json"; }
+resume_push_pending
+[[ ! -e $BC/mirror.push-pending.json && ! -e $BC/mirror.report-pending.json && -z $PUSHED ]]
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((self.base / "recovered-report.json").read_text())
+        self.assertEqual(report["mirror_sha"], landing)
+        self.assertEqual(report["mergedAt"], self.git("show", "-s", "--format=%cI", landing))
+        self.assertEqual(report["acceptances"], [self.identity])
+
+    def test_saved_candidate_never_landed_is_not_reported(self):
+        candidate = self.make_landing()
+        self.git("reset", "--hard", self.env_commit)
+        source = self.section("save_push_pending() {", "# the merger's turn")
+        source += self.section("recover_pushed() {", "# .github/publisher-lanes")
+        result = self.run_shell(source, f"""
+C={candidate}; MID=m123; ADD=(0)
+save_push_pending
+fetch_main() {{ :; }}
+landed() {{ echo unexpected > "$BC/unexpected"; }}
+resume_push_pending
+[[ ! -e $BC/mirror.push-pending.json && ! -e $BC/unexpected && -z $PUSHED ]]
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_old_report_file_is_upgraded_with_commit_time_before_retry(self):
+        landing = self.make_landing()
+        report = dict(action="mirrored", seqs=[1], acceptances=[self.identity], mirror_sha=landing)
+        (self.base / "mirror.report-pending.json").write_text(json.dumps(report))
+        block = self.section('REPORT_FAILED=0; PUSHED=""; KILL_STOP=0; C=""', 'log "rounds of at most')
+        result = self.run_shell("", """
+ACCEPT_MIRROR_REPORT_ONLY=1
+save_cursor() { :; }
+queue_api() { printf '%s' "$1" > "$BC/upgraded-report.json"; return 1; }
+""" + block)
+        self.assertEqual(result.returncode, 5, result.stderr)
+        report["mergedAt"] = self.git("show", "-s", "--format=%cI", landing)
+        self.assertEqual(json.loads((self.base / "upgraded-report.json").read_text()), report)
+        self.assertEqual(json.loads((self.base / "mirror.report-pending.json").read_text()), report)
+
     def test_report_only_drain_retries_exact_report_without_new_rows(self):
         start = self.source.index('REPORT_FAILED=0; PUSHED=""; KILL_STOP=0; C=""')
         end = self.source.index('log "rounds of at most', start)
         block = self.source[start:end]
         saved = self.base / "mirror.report-pending.json"
-        report = dict(action="mirrored", seqs=[1], acceptances=[self.identity], mirror_sha="a" * 40)
+        landing = self.make_landing()
+        report = dict(action="mirrored", seqs=[1], acceptances=[self.identity], mirror_sha=landing,
+                      mergedAt=self.git("show", "-s", "--format=%cI", landing))
         for code in (1, 0):
             with self.subTest(code=code):
                 saved.write_text(json.dumps(report))

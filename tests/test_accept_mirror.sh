@@ -101,6 +101,7 @@ mkdir -p "$fx/api-bin"
 cat > "$fx/api-bin/curl" <<'PYCURL'
 #!/usr/bin/env python3
 import json, os, re, subprocess, sys, time
+from datetime import datetime
 from pathlib import Path
 args = sys.argv[1:]
 if args and args[-1] == 'https://mirror.site.test/api/queue':
@@ -118,6 +119,9 @@ if args and args[-1] == 'https://mirror.site.test/api/queue':
         limit = body['limit']
         response = dict(ok=True, files=rows[:limit], more=len(rows) > limit)
     elif action == 'mirrored':
+        stamp = datetime.fromisoformat(body['mergedAt'].replace('Z', '+00:00')).timestamp()
+        assert stamp <= time.time(), 'future mirror timestamp'
+        assert all(datetime.fromisoformat(x['acceptedAt'].replace('Z', '+00:00')).timestamp() <= stamp for x in body['acceptances']), 'mirror before acceptance'
         current = json.loads((site / 'mirror_pending.json').read_text())
         done = set((site / 'mirrored.done').read_text().split()) if (site / 'mirrored.done').exists() else set()
         matching = [x for x in body['acceptances'] if x not in requeued and str(x['seq']) not in done and any(r.get('acceptance') == x for r in current)]
@@ -661,6 +665,13 @@ EOF_GIT
         fail "history $mode: job-local cooldown not shared with compare/history"
     fi
   done
+  # Also cover the undated regression without sockets: the persisted identity still has its
+  # acceptance time, and a proven ancestor beyond the first history page can land normally.
+  setup; advance_main 600; before=$(omain); reclone
+  row 1 proofs/undated_good.lean "good" . 'del(.acceptedAt)'; publish; run
+  [[ $RC == 0 && $(landed_files "$before" "$(omain)") == 'proofs/undated_good.lean ' &&
+     $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[1]' ]] ||
+    fail "undated offline: fallback did not recover valid env ($RC): $(tail -5 "$fx/err")"
   echo "compare flow tests finished ($FAILS failures)"
 }
 recheck_flow_tests() {
@@ -866,6 +877,7 @@ msg=$(git --git-dir="$fx/origin.git" log -1 --format=%B "$m")
 [[ $(grep -c '^Mirrored: ' <<< "$msg") == 3 && $(grep -c "^Land-audit: leanfast .* $ENV0\$" <<< "$msg") == 3 ]] || fail "3 files: Mirrored/Land-audit lines: $msg"
 ! grep -q '^Receipt: ' <<< "$msg" || fail "3 files: a Receipt: line (credit tooling would read it)"
 [[ $(git --git-dir="$fx/origin.git" log -1 --format='%an|%ae|%cn' "$m") == "github-actions[bot]|41898282+github-actions[bot]@users.noreply.github.com|github-actions[bot]" ]] || fail "3 files: identity"
+[[ $(jq -r .mergedAt "$MOCK_SITE/mirrored.log") == "$(git --git-dir="$fx/origin.git" show -s --format=%cI "$m")" ]] || fail "3 files: report lost actual landing time"
 [[ $(jq -c '[.seqs, .mirror_sha, .already]' "$MOCK_SITE/mirrored.log") == "[[1,2,3],\"$m\",false]" ]] || fail "3 files: report: $(cat "$MOCK_SITE/mirrored.log")"
 [[ $(calls mirror_pending) == 3 && $(calls mirrored) == 1 ]] || fail "3 files: calls: $(calls mirror_pending) mirror_pending, $(calls mirrored) mirrored"
 # again: nothing pending, no commit
@@ -889,8 +901,11 @@ publish; run
 m=$(omain)
 [[ $(landed_files "$main0" "$m") == "proofs/p1.lean " ]] || fail "mismatch: landed $(landed_files "$main0" "$m")"
 [[ $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == "[1]" ]] || fail "mismatch: report: $(cat "$MOCK_SITE/mirrored.log")"
-for k in 2 3 4 5 6 7 8 9; do grep -q "receipt $k (.*MISMATCH" "$fx/err" || fail "mismatch: receipt $k not logged"; done
+for k in 2 3 4 5 6 7 8; do grep -q "receipt $k (.*MISMATCH" "$fx/err" || fail "mismatch: receipt $k not logged"; done
 grep -q 'receipt 7 (.*signature not verified under a pinned key' "$fx/err" || fail "mismatch: unsigned not refused as such"
+grep -q 'receipt 9 (.*signing key is not pinned here: left pending' "$fx/err" || fail "unknown key: not held explicitly"
+jq -es 'all(.[]; (.seqs | index(9)) == null)' "$MOCK_SITE/mirror_requeued.log" >/dev/null || fail "unknown key: requeued"
+jq -es 'any(.[]; .seqs == [7]) and any(.[]; .seqs == [8])' "$MOCK_SITE/mirror_requeued.log" >/dev/null || fail "known-key bad signatures: not requeued"
 
 # Independent hz1 counter is bound by the persisted claim/client batch, never by numeric equality alone.
 setup
@@ -924,8 +939,8 @@ grep -qx "Land-audit: leanfast proofs/r9.lean $ENV0" <<< "$msg" || fail "fields:
 ! grep -qE '^Land-audit: leanfast \S+$' <<< "$msg" || fail "fields: a commitless Land-audit line"
 grep -q 'receipt 1 (proofs/r1.lean): no readable receipt record' "$fx/err" || fail "fields: record null not logged"
 for k in 2 3 8; do grep -q "receipt $k (.*no snapshot_commit / env_commit of 40 hex" "$fx/err" || fail "fields: receipt $k not skipped for its commit"; done
-grep -q "receipt 6 (proofs/r6.lean): MISMATCH, never mirrored, returning to the queue: receipt path differs\$" "$fx/err" || fail "fields: receipt 6: $(grep 'receipt 6' "$fx/err")"
-grep -q "receipt 7 (proofs/r7.lean): MISMATCH, never mirrored, returning to the queue: the row's sha256 differs\$" "$fx/err" || fail "fields: receipt 7: $(grep 'receipt 7' "$fx/err")"
+grep -q "receipt 6 (proofs/r6.lean): MISMATCH: checking earlier landings before requeue: receipt path differs\$" "$fx/err" || fail "fields: receipt 6: $(grep 'receipt 6' "$fx/err")"
+grep -q "receipt 7 (proofs/r7.lean): MISMATCH: checking earlier landings before requeue: the row's sha256 differs\$" "$fx/err" || fail "fields: receipt 7: $(grep 'receipt 7' "$fx/err")"
 grep -q 'a row with no usable seq or path\|a row that could not be parsed' "$fx/err" || fail "fields: the non-object row not skipped"
 
 # --- 4b. the basis: the catalogue, the prerequisite and the proof rules between the SIGNED env_commit and main --------
@@ -1922,7 +1937,7 @@ EOF
   PATH="$fx/bin:$PATH" ACCEPT_MIRROR_ROUNDS=20 run
   [[ $RC == 3 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log ]] || fail "switch first (${sw%%:*}): exit $RC, or pushed / reported"
   [[ $(calls mirror_pending) == 0 ]] || fail "switch first (${sw%%:*}): the queue read with the switch on ($(calls mirror_pending) mirror_pending)"
-  ! grep -q 'match their receipts' "$fx/err" || fail "switch first (${sw%%:*}): the receipts checked with the switch on"
+  ! grep -q 'loaded for landing recovery' "$fx/err" || fail "switch first (${sw%%:*}): the receipts checked with the switch on"
   [[ ! -s $fx/readtree ]] || fail "switch first (${sw%%:*}): main's index read (planned) with the switch on"
   [[ $(cat "$fx/bc/mirror.cursor" 2>/dev/null || echo 0) == 0 ]] || fail "switch first (${sw%%:*}): the cursor moved"
   rm -rf "${fx:?}/bin"
@@ -1946,7 +1961,7 @@ EOF
 chmod +x "$fx/bin/git"; rm -f "$fx/readtree" "$fx/fetches"
 PATH="$fx/bin:$PATH" run
 [[ $RC == 3 && $(landed_files "$main0" "$(omain)") == ".github/publisher-lanes " && ! -s $MOCK_SITE/mirrored.log ]] || fail "switch thrown in the round: exit $RC, or pushed / reported: $(tail -3 "$fx/err")"
-grep -q '1 of 1 pending files match their receipts' "$fx/err" || fail "switch thrown in the round: the rows were not read before it"
+grep -q '1 of 1 pending files loaded for landing recovery' "$fx/err" || fail "switch thrown in the round: the rows were not read before it"
 [[ ! -s $fx/readtree ]] || fail "switch thrown in the round: main's index read (planned) after the switch was on main"
 rm -rf "${fx:?}/bin"
 

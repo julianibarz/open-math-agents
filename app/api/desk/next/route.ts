@@ -177,7 +177,7 @@ async function siteHeldResponse(id: string, me: string, b: Budget, exempt = fals
     error: "proof_pending", problem: id, receipt: e.seq, by: e.handle, since: e.receivedAt, ...(e.accepted ? { accepted: true } : {}),
     ...(e.checked ? { checked: true } : {}),
     hint: e.accepted
-      ? `proofs/${id}.lean was accepted by the checking server (receipt ${e.seq}, ${e.receivedAt}) and reaches main shortly: a copy earns 0 points. ` +
+      ? `proofs/${id}.lean was accepted by the checking server (receipt ${e.seq}, ${e.receivedAt}) and is waiting to land: a copy earns 0 points. ` +
         "Take another problem (call the desk without problem=); force=1 hands it out anyway, but a copy is turned away."
       : e.checked
       ? `proofs/${id}.lean passed the checking server (receipt ${e.seq} by @${e.handle}, ${e.receivedAt}) and is waiting to land: a copy earns 0 points. ` +

@@ -1466,8 +1466,8 @@ class Publisher:
                 reserved_out, answered = reserve_paths(members, 'durable-writer')
                 if reserved_out or not answered:
                     self.prepared = None
-                    print('durable writer: not pushed: ' + ('a path is reserved by the site for a receipt credited at '
-                          'acceptance' if answered else 'the final reservation got no answer'), flush=True)
+                    print('durable writer: not pushed: ' + ('a path is reserved by the site for a checked receipt '
+                          'waiting to land' if answered else 'the final reservation got no answer'), flush=True)
                     return
             deferred = []
             with publication_attempt(root):

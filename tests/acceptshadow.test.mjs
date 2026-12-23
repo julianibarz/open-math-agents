@@ -281,9 +281,9 @@ test("live: accepted waits without credit; mirrored latches final credit, indepe
   // the mirror's report: done at its sha (only the accepted, pending row: 62 and 61 are not), a retry or another sha
   // changes nothing; only the first report makes credit due
   const m = "a".repeat(40);
-  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [60, 62, 61]), m, NOW), 1);
-  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [60]), m, NOW), 0);
-  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [60]), "b".repeat(40), NOW), 0);
+  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [60, 62, 61]), m, NOW, NOW.toISOString()), 1);
+  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [60]), m, NOW, NOW.toISOString()), 0);
+  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [60]), "b".repeat(40), NOW, NOW.toISOString()), 0);
   assert.deepEqual(await t.store.mirrorPending(10, 0, 1_000_000), { more: false, files: [] });
   assert.equal((await t.store.firstReceipts([{ sha256: sha(60), path: "proofs/a.lean" }], { handle: "bob", live: true })).get(`${sha(60)} proofs/a.lean`)?.landed, true);
   const done = t.db.prepare("SELECT mirror_state, mirror_sha FROM sub_accept WHERE seq = 60").get();
@@ -309,7 +309,7 @@ test("live: accepted waits without credit; mirrored latches final credit, indepe
   t.db.exec("UPDATE sub_queue SET landed_sha = NULL WHERE seq = 60");
   assert.deepEqual(await due(), [[60, "accepted", m]]);
   assert.equal(await t.store.credit([{ seq: 60, credit: "ok" }], NOW), 1);
-  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [60]), "b".repeat(40), new Date(NOW.getTime() + 1000)), 0);
+  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [60]), "b".repeat(40), new Date(NOW.getTime() + 1000), ISO(1000)), 0);
   assert.equal(t.db.prepare("SELECT credit FROM sub_queue WHERE seq = 60").get().credit, "ok", "replay cannot reopen settled credit");
   assert.deepEqual(await due(), []);
 });
@@ -877,13 +877,13 @@ test("a re-check mismatch sets the kill switch in D1: nothing more is credited a
   assert.deepEqual(res.map((x) => [x.seq, x.credited]), [[111, false]]);
   assert.equal(t.db.prepare("SELECT state FROM sub_queue WHERE seq = 111").get().state, "claimed");
   t.db.prepare("UPDATE sub_accept SET mirror_state = 'pending' WHERE seq = 110").run();
-  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [110]), "a".repeat(40), NOW), 0);
+  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [110]), "a".repeat(40), NOW, NOW.toISOString()), 0);
   assert.deepEqual({ ...t.db.prepare("SELECT state, credit FROM sub_queue WHERE seq = 110").get() }, { state: "accepted", credit: null });
   // a second mismatch keeps the first record; an operator's delete lifts the switch
   await acceptRecheck(t.dbx, [{ seq: 112, match: false, detail: "again" }], NOW);
   assert.equal(JSON.parse(await acceptKillRecord(t.dbx)).seq, 110);
   t.db.prepare("DELETE FROM sub_meta WHERE k = 'accept_kill'").run();
-  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [110]), "a".repeat(40), NOW), 1);
+  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [110]), "a".repeat(40), NOW, NOW.toISOString()), 1);
 });
 
 // --- 'accepted' holds its path as landed until mirrored (the merger's earliest view, the claim) ------------------------
@@ -902,7 +902,7 @@ test("an accepted receipt not mirrored yet answers for its path in the earliest 
   assert.deepEqual(Object.fromEntries(await t.store.earliestOutstanding(["proofs/a.lean"], "alice", true)), { "proofs/a.lean": { ...hit(120), accepted: true } });
   assert.deepEqual(Object.fromEntries(await t.store.earliestOutstanding(["proofs/a.lean"], "alice")), {});
   // mirrored: main holds it now; the view is today's again
-  await t.store.mirrored(mirrorAcceptances(t.db, [120]), "a".repeat(40), NOW);
+  await t.store.mirrored(mirrorAcceptances(t.db, [120]), "a".repeat(40), NOW, NOW.toISOString());
   assert.deepEqual(Object.fromEntries(await t.store.earliestOutstandingAll(["proofs/a.lean"], true)), { "proofs/a.lean": hit(121) });
 });
 
@@ -920,7 +920,7 @@ test("the claim: a later receipt of an accepted, unmirrored path (another submis
   const snap = t.db.prepare("SELECT seq, state, claim FROM sub_queue ORDER BY seq").all().map((x) => ({ ...x }));
   assert.deepEqual(await claimed({ acceptedHolds: true }), [], "held behind the accepted receipt");
   assert.deepEqual(t.db.prepare("SELECT seq, state, claim FROM sub_queue ORDER BY seq").all().map((x) => ({ ...x })), snap);
-  await t.store.mirrored(mirrorAcceptances(t.db, [130]), "a".repeat(40), NOW);
+  await t.store.mirrored(mirrorAcceptances(t.db, [130]), "a".repeat(40), NOW, NOW.toISOString());
   assert.deepEqual(await claimed({ acceptedHolds: true }), [131], "mirrored: main has it, the lane decides (already on main, or shorter)");
 });
 
@@ -937,7 +937,7 @@ test("P2: the claim's hold of an accepted, unmirrored path covers an EARLIER rec
   t.db.prepare("UPDATE sub_queue SET state = 'queued' WHERE seq = 140").run();
   const claimed = async (o) => (await t.store.claim(10, 8_000_000, `cX${Math.random().toString(36).slice(2, 12)}`, 3600, NOW, ISO(0), o)).map((x) => x.seq);
   assert.deepEqual(await claimed({ acceptedHolds: true }), [], "held behind the later accepted receipt");
-  await t.store.mirrored(mirrorAcceptances(t.db, [141]), "a".repeat(40), NOW);
+  await t.store.mirrored(mirrorAcceptances(t.db, [141]), "a".repeat(40), NOW, NOW.toISOString());
   assert.deepEqual(await claimed({ acceptedHolds: true }), [140]);
 });
 
@@ -1437,7 +1437,7 @@ const requeueSnapshot = db => JSON.stringify(['sub_queue', 'sub_accept', 'sub_pa
   .map(name => db.prepare(`SELECT * FROM ${name}`).all()));
 
 test('mirror requeue restores one attempt, records the reason and clears pending credit and hypothetical audit', async () => {
-  for (const credit of ['owed', 'held', 'withheld', 'ok', 'refused']) {
+  for (const credit of ['owed', 'held', 'withheld']) {
     const t = await requeueFixture(credit, 2);
     const creditRow = () => ({ ...t.db.prepare('SELECT credit, credit_due, landed_sha, landed_at FROM sub_queue').get() });
     t.db.exec("INSERT OR REPLACE INTO sub_accept_double (seq, credit_at) VALUES (800, '2026-12-18T00:00:00.000Z')");
@@ -1463,8 +1463,18 @@ test('mirror requeue restores one attempt, records the reason and clears pending
     assert.equal(await t.store.credit([{ seq: 800, credit: 'refused' }], NOW), 0);
     const after = requeueSnapshot(t.db);
     assert.equal(await t.store.mirrorRequeue(t.ids, 'already_proved:replay', NOW), 0);
-    assert.equal(await t.store.mirrored(t.ids, 'a'.repeat(40), NOW), 0);
+    assert.equal(await t.store.mirrored(t.ids, 'a'.repeat(40), NOW, NOW.toISOString()), 0);
     assert.equal(requeueSnapshot(t.db), after);
+  }
+});
+
+test('mirror requeue preserves settled legacy credit and all of its acceptance state', async () => {
+  for (const credit of ['ok', 'refused']) {
+    const t = await requeueFixture(credit, 2);
+    t.db.exec("INSERT OR REPLACE INTO sub_accept_double (seq, credit_at) VALUES (800, '2026-12-18T00:00:00.000Z')");
+    const before = requeueSnapshot(t.db);
+    assert.equal(await t.store.mirrorRequeue(t.ids, 'already_proved:twin beta is on main', NOW), 0);
+    assert.equal(requeueSnapshot(t.db), before, `${credit}: settled credit, attempts, audit, reservations and acceptance stay intact`);
   }
 });
 
@@ -1509,7 +1519,7 @@ test('mirror requeue rolls back all changes together, honors kill, and leaves co
   assert.equal(await t.store.mirrorRequeue(t.ids, 'already_proved:test', NOW), 0);
   assert.equal(requeueSnapshot(t.db), before);
   t.db.exec("DELETE FROM sub_meta WHERE k = 'accept_kill'");
-  assert.equal(await t.store.mirrored(t.ids, 'a'.repeat(40), NOW), 1);
+  assert.equal(await t.store.mirrored(t.ids, 'a'.repeat(40), NOW, NOW.toISOString()), 1);
   const done = requeueSnapshot(t.db);
   assert.equal(await t.store.mirrorRequeue(t.ids, 'already_proved:test', NOW), 0);
   assert.equal(requeueSnapshot(t.db), done);
@@ -1544,7 +1554,7 @@ test("definitively skipped mirror rows requeue without credit and release reserv
     assert.equal((await t.store.acceptedUnmirrored([f.path])).size, 0);
     assert.deepEqual(await t.store.mirrorPending(10, 0, 1000), { more: false, files: [] });
     assert.deepEqual(await t.store.owed(NOW, 10, true), []);
-    assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [800]), "a".repeat(40), NOW), 0);
+    assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [800]), "a".repeat(40), NOW, NOW.toISOString()), 0);
     assert.equal(t.db.prepare("SELECT mode FROM sub_lane_skip2 WHERE seq = 800").get().mode, "live");
   }
 });
@@ -1557,7 +1567,7 @@ test("mirror finalization and requeue roll back atomically on failure", async ()
   t.db.exec("CREATE TRIGGER refuse_accept_update BEFORE UPDATE ON sub_accept BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
   const snap = () => JSON.stringify(["sub_queue", "sub_accept", "sub_path_reserve", "sub_lane_skip2", "sub_accept_double"].map((name) => t.db.prepare(`SELECT * FROM ${name}`).all()));
   const initial = snap();
-  await assert.rejects(t.store.mirrored(mirrorAcceptances(t.db, [810]), "a".repeat(40), NOW), /injected failure/);
+  await assert.rejects(t.store.mirrored(mirrorAcceptances(t.db, [810]), "a".repeat(40), NOW, NOW.toISOString()), /injected failure/);
   assert.equal(snap(), initial);
   await assert.rejects(t.store.mirrorRequeue(mirrorAcceptances(t.db, [810]), "basis_changed", NOW), /injected failure/);
   assert.equal(snap(), initial);
@@ -1571,7 +1581,7 @@ test("queue credit counts ignore legacy pending credit labels and count only lat
   await run(t, [{ ...f, receipt: await receiptFor(k, f) }]);
   t.db.exec("UPDATE sub_queue SET credit = 'owed'");
   assert.deepEqual(await t.store.counts(), { accepted: 1 });
-  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [820]), "a".repeat(40), NOW), 1);
+  assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [820]), "a".repeat(40), NOW, NOW.toISOString()), 1);
   assert.deepEqual(await t.store.counts(), { accepted: 1, credit_owed: 1 });
   assert.equal(await t.store.credit([{ seq: 820, credit: "ok" }], NOW), 1);
   assert.deepEqual(await t.store.counts(), { accepted: 1, credit_ok: 1 });
@@ -1597,9 +1607,9 @@ test("mirror reports bind the persisted claim and signed counter atomically acro
   const snapshot = () => JSON.stringify(["sub_queue", "sub_accept", "sub_path_reserve", "sub_lane_skip2"].map(n => t.db.prepare(`SELECT * FROM ${n}`).all()));
   const before = snapshot();
   assert.equal(await t.store.mirrorRequeue(old, "basis_changed", NOW), 0);
-  assert.equal(await t.store.mirrored(old, "a".repeat(40), NOW), 0);
+  assert.equal(await t.store.mirrored(old, "a".repeat(40), NOW, NOW.toISOString()), 0);
   assert.equal(snapshot(), before, "stale reports cannot clear reservations, attempts, or acceptance B");
-  assert.equal(await t.store.mirrored(next, "b".repeat(40), NOW), 1);
+  assert.equal(await t.store.mirrored(next, "b".repeat(40), NOW, NOW.toISOString()), 1);
 });
 
 test("a legacy pending acceptance never reopens settled credit on mirror finalization", async () => {
@@ -1609,7 +1619,7 @@ test("a legacy pending acceptance never reopens settled credit on mirror finaliz
     const f = file(850, "proofs/settled.lean");
     await run(t, [{ ...f, receipt: await receiptFor(k, f) }]);
     t.db.prepare("UPDATE sub_queue SET credit = ?").run(credit);
-    assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [850]), "a".repeat(40), NOW), 1);
+    assert.equal(await t.store.mirrored(mirrorAcceptances(t.db, [850]), "a".repeat(40), NOW, NOW.toISOString()), 1);
     assert.equal(t.db.prepare("SELECT credit FROM sub_queue").get().credit, credit);
     for (const late of ["owed", "held", "withheld", "ok", "refused"]) {
       assert.equal(await t.store.credit([{ seq: 850, credit: late }], NOW), 0, `${credit} stays settled despite late ${late}`);

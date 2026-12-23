@@ -5,7 +5,7 @@ import { cachedJSON } from "@/lib/edgecache";
 import { BLOCKERS_MAX, BLOCKERS_TTL, EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUEUE_BODY_MAX, deadBatchSet, earliestCacheKey, earliestView, openPrSet, parseCredits, parseResults, readLimited, restoreGate } from "@/lib/submitcore";
 import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
 import { PR_LEDGER_MAX_ROWS, acceptRedAlertDrill, acceptCreditArmed, acceptKillRecord, acceptRecheck, acceptShadow, acceptSummary, acceptUnmirroredExist, ensureAcceptSchema, parseAcceptFiles, parsePathReserve, parsePrLedgerPut, pathReserve, prLedgerPut } from "@/lib/acceptshadow";
-import type { MirrorAcceptance } from "@/lib/submitstore";
+import { mirrorLandingTime, type MirrorAcceptance } from "@/lib/submitstore";
 import { acceptHolds } from "@/lib/acceptholds";
 import { laneGate, laneKeyName, laneMode, laneRejections, laneSkipMarks, takeLaneRate, type LaneMode } from "@/lib/acceptlane";
 import { laneAdmit } from "@/lib/acceptadmit";
@@ -104,7 +104,7 @@ async function get(req: Request) {
  *   mirror_pending {limit, after?}: the bulk mirror's work list (tools/accept_mirror.sh; read only): {ok, more, files:
  *          [{seq, path, sha256, gitBlob, content, acceptedAt, envCommit, acceptance, receipt: {record, sig, key_id}}]}, ascending seq
  *   mirror_requeue {seqs, acceptances, reason}: atomically return matching pending acceptances to the queue.
- *   mirrored {seqs, acceptances, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state
+ *   mirrored {seqs, acceptances, mirror_sha, mergedAt?, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state
  *          'done'); latches finality and makes credit due idempotently: {ok, updated}. All three: 409 accept_killed (the kill switch) or
  *          accept_credit_off (OMA_ACCEPT_CREDIT off)
  *   pr_ledger_put {gen, part, parts, seed, base_gen, final, through_at, from_at, rows: [{path, filing_at, pr, merged, blob}], epoch,
@@ -351,7 +351,8 @@ async function post(req: Request) {
         const r = await store.mirrorPending(limit, after, MAX_BYTES);
         return json({ ok: true, more: r.more, files: r.files });
       }
-      // {seqs, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state 'done');
+      // {seqs, mirror_sha, mergedAt?, already?, lagSeconds?}: bytes are on main in mirror_sha at its committer time;
+      // older clients omit mergedAt: the actual time is unknown, bounded above by this report's time.
       // idempotent finality; credit is now due through the normal ledger sweep: {ok, updated}
       const seqs = Array.isArray(b.seqs) && b.seqs.length >= 1 && b.seqs.length <= 2000 && b.seqs.every((x: unknown) => Number.isSafeInteger(x) && (x as number) > 0)
         ? (b.seqs as number[]) : null;
@@ -371,7 +372,11 @@ async function post(req: Request) {
         return json({ ok: true, updated });
       }
       if (!seqs || typeof b.mirror_sha !== "string" || !/^[0-9a-f]{40}$/.test(b.mirror_sha)) return json({ error: "bad_request", hint: "seqs: 1-2000 receipt numbers; mirror_sha: 40 hex" }, 400);
-      const updated = await store.mirrored(acceptances, b.mirror_sha, now);
+      const mergedAt = mirrorLandingTime(b.mergedAt, now);
+      if (!mergedAt || !acceptances.every(x => Number.isFinite(Date.parse(x.acceptedAt)) && Date.parse(x.acceptedAt) <= Date.parse(mergedAt))) {
+        return json({ error: "bad_request", hint: "mergedAt: mirror commit's ISO timestamp, not in the future or before acceptedAt" }, 400);
+      }
+      const updated = await store.mirrored(acceptances, b.mirror_sha, now, mergedAt);
       const lag = b.lagSeconds && typeof b.lagSeconds === "object" ? b.lagSeconds as Record<string, unknown> : null;
       console.log({ event: "accept_mirrored", files: seqs.length, updated, sha: b.mirror_sha, already: b.already === true,
         lag: lag ? { min: Number(lag.min), median: Number(lag.median), max: Number(lag.max), n: Number(lag.n) } : null });

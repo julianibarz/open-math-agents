@@ -607,6 +607,11 @@ test("accepted site files wait without credit until the durable mirror latch, in
   assert.match(C.exportCsv(C.exportOf(final)), /"Checked, waiting to land"/);
   assert.deepEqual(d.prepare(W.HOURS_SQL).all("2026-12-21").map((r) => [r.k, r.n]), [["r", 2]]);
   assert.deepEqual(d.prepare(W.HOURS_MIRROR_SQL).all("2026-12-21").map((r) => [r.k, r.n]), [["l", 1], ["r", 2]]);
+  d.exec("CREATE INDEX sub_queue_landed_at ON sub_queue(landed_at) WHERE state IN ('landed', 'accepted')");
+  for (const sql of [W.HOURS_SQL, W.HOURS_MIRROR_SQL]) {
+    const hoursPlan = d.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("2026-12-21").map(r => r.detail).join("\n");
+    assert.match(hoursPlan, /SEARCH q USING INDEX sub_queue_landed_at \(landed_at>\?\)/);
+  }
   const plan = d.prepare(`EXPLAIN QUERY PLAN ${W.MINE_MIRROR_SQL}`).all("ann").map((r) => r.detail).join("\n");
   assert.match(plan, /SEARCH a USING INTEGER PRIMARY KEY/);
   assert.doesNotMatch(plan, /SCAN (s|q|r|a)\b/);

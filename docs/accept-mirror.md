@@ -73,10 +73,19 @@ while `OMA_ACCEPT_CREDIT` is `1` and the kill switch is off.
 - `content` is served the same way as a claim's `content`, from the files' bucket.
 - `git_blob` is accepted as a synonym of `gitBlob`.
 
-`mirrored {seqs, acceptances, mirror_sha, already?, lagSeconds}` returns `{ok, updated}`. Echo the
+`mirrored {seqs, acceptances, mirror_sha, mergedAt?, already?, lagSeconds}` returns `{ok, updated}`. Echo the
 persisted `acceptance` objects in seqs order. A matching pending row latches `mirror_state = 'done'`,
 records the actual landing SHA/time and becomes creditable. `seqs` holds 1–2000 receipt numbers.
 Duplicate or stale-identity reports do nothing. Already settled `ok`/`refused` credit is never reopened.
+
+- `mergedAt` is the authenticated mirror commit's committer timestamp (ISO), not the report time. It must be
+  no later than the report and no earlier than any echoed `acceptedAt`. The store persists it as `landed_at`
+  for scoring, so a delayed report after catalogue reclassification keeps the score earned when it landed.
+  `mirror_at` and `updated_at` still record when the site received the report.
+  Older clients may omit `mergedAt`: the landing time is then unknown, so `landed_at` uses report time
+  as a safe upper bound (still no earlier than `acceptedAt`). Such reports cannot recover historical
+  scoring across catalogue changes; send the actual commit time when available. An explicitly invalid,
+  null, future, or pre-acceptance timestamp is rejected rather than replaced by this fallback.
 
 - `already: true` means a first-parent bot mirror commit with the exact `Mirrored:` line was recovered.
   Its tree must contain the signed blob and its parent must not already contain that entry. `mirror_sha`
@@ -136,8 +145,9 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      hex. Otherwise the row is skipped, so no commitless `Land-audit:` line can trip a false land-audit stop.
    - The fields are read with a `\x1f` separator and a closing `END` field: an empty or missing field (a null record,
      an empty path) never shifts the others.
-   - A definitive mismatch with a persisted identity is logged and requeued without credit. Unreadable rows
-     without usable identity/binding stay pending. Neither is mirrored.
+   - A definitive mismatch with a persisted identity is requeued only after landing recovery rules out an
+     earlier landing. Unknown/rotated keys and local `hash-object` failures stay pending; local failures
+     never create saved requeue evidence. Unreadable rows without usable identity/binding stay pending.
 3. **Compare with main.** It fetches only main's tip and trees into a blob-less clone (`--depth=1 --filter=blob:none`
    on every fetch).
    No checkout is made. The already-proved recheck reads its four rule/data files from the exact parent, and incumbent proof blobs only when a length comparison is needed. The comparison and the commit are made once per commit of
@@ -232,8 +242,10 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
 
    If main moved or the server failed, it fetches main again, rebuilds the commit and retries with backoff, up to
    `ACCEPT_MIRROR_TRIES` (6) times. A push whose answer was lost counts as done when its SHA is main's tip (`ls-remote`), or the bounded first-parent history contains this mirror's commit and its exact message/trailers, with the receipt blobs at that landing. Later LIVE replacements cannot erase a completed landing. Missing history, a page boundary before the landing, malformed metadata, or blob mismatches hold without another push. The same history detects merger turns beneath site landings. A
-   refusal a retry cannot change (a protected branch, a declined push or a missing permission) stops the run. Nothing
-   of a round (its files, a lost push) is carried into the next round.
+   refusal a retry cannot change (a protected branch, a declined push or a missing permission) stops the run.
+   Unlanded plans are rebuilt each round. Before pushing, `$BC/mirror.push-pending.json` saves the commit and exact
+   receipt identities. An inconclusive lost-push recovery preserves that evidence across passes, and the
+   next pass checks it against first-parent main before reporting or reading new rows.
 6. **Report.** It sends `mirrored` and logs the mirror lag (min, median and max). If a report fails, the files are on
    main: the tool saves the exact report before sending, adds a warning, sets the cursor back to 0, runs no more
    rounds and exits 5. The next pass finds the report in `$BC/mirror.report-pending.json` and retries that exact report before reading more rows. At workflow end,
@@ -289,9 +301,13 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   the later time; absent usable headers, wait 60 seconds. One line logs the stop. Cached proven envs
   remain proven; remaining unproven envs hold. A later invocation can retry rate-limited pairs after
   that time; ordinary failures retain their existing pair cache.
-  There is no deepening or date-based ancestry inference. Recovery and merger cadence use one bounded
-  `GET /repos/{owner}/{repo}/commits?sha=LIVE&per_page=100` page cached per LIVE. `mirror_history.py`
+  There is no deepening or date-based ancestry inference. Recovery and merger cadence start with
+  `GET /repos/{owner}/{repo}/commits?sha=LIVE&per_page=100`, cached per LIVE. `mirror_history.py`
   follows explicit first-parent links, excluding merged side branches regardless of API list order.
+  Unresolved recovery continues from the last validated commit's first parent, up to 20 pages per call
+  within the shared time/rate-limit budget. It stops at the attempted push/parent or when every unresolved
+  acceptance's signed env or an older-than-acceptance commit is reached. Validated partial walks are kept
+  so later passes can resume at the missing first parent.
   Incomplete history is positive evidence only. A would-be basis skip, already-proved hit or path conflict
   with an unknown earlier landing remains HOLD, without credit. If the path is absent and all current basis
   and exact-parent checks pass, this pending row may receive a new actual landing and then finalize once. An absent lost landing is treated as unlanded only if the

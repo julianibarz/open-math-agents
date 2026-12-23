@@ -41,6 +41,13 @@ export const ACCEPT_FINAL = (seq: string) => `EXISTS (SELECT 1 FROM sub_accept a
   AND ac.mirror_state = 'done' AND ac.mirror_sha IS NOT NULL)`;
 /** Echoed from mirror_pending. Null identity fields support pre-binding legacy rows; comparisons remain exact. */
 export type MirrorAcceptance = { seq: number; claim: string | null; hzKeyId: string | null; hzSeq: number | null; acceptedAt: string };
+/** Normalize a supplied commit time; older clients omit it, so report time is the safe upper bound. */
+export function mirrorLandingTime(value: unknown, now: Date): string | null {
+  if (value === undefined) return now.toISOString();
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  const at = Date.parse(value);
+  return Number.isFinite(at) && at <= now.getTime() ? new Date(at).toISOString() : null;
+}
 // Evaluate the supplied identities once per statement, then look up rows by their primary keys (up to 2000 rows).
 const MIRROR_ACCEPTANCES = `SELECT a.seq FROM json_each(?1) mi CROSS JOIN sub_accept a ON a.seq = json_extract(mi.value, '$.seq')
   WHERE a.mirror_state = 'pending' AND json_extract(mi.value, '$.claim') IS a.claim
@@ -2646,15 +2653,19 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * The mirror rechecked the exact LIVE parent before pushing these bytes. Latch finality and make credit due in one
    * transaction. A replay cannot change the landing, reopen settled credit, or un-finalize a receipt.
    */
-  async mirrored(acceptances: MirrorAcceptance[], sha: string, now: Date): Promise<number> {
+  async mirrored(acceptances: MirrorAcceptance[], sha: string, now: Date, mergedAt?: string): Promise<number> {
+    const landedAt = mirrorLandingTime(mergedAt, now);
+    if (!landedAt) return 0;
     await this.init();
     const ids = JSON.stringify(acceptances), at = now.toISOString();
+    // Compare against the matched persisted acceptance inside both writes, including legacy rows.
+    const landed = `${MIRROR_ACCEPTANCES} AND julianday(a.accepted_at) <= julianday(?4)`;
     const res = await this.db.batch([
-      this.db.prepare(`UPDATE sub_queue SET landed_sha = ?2, landed_at = ?3, credit = CASE WHEN credit IN ('ok', 'refused') THEN credit ELSE 'owed' END, credit_due = NULL, updated_at = ?3
-        WHERE seq IN (${MIRROR_ACCEPTANCES}) AND state = 'accepted' AND ${ACCEPT_NOT_KILLED}`).bind(ids, sha, at),
+      this.db.prepare(`UPDATE sub_queue SET landed_sha = ?2, landed_at = ?4, credit = CASE WHEN credit IN ('ok', 'refused') THEN credit ELSE 'owed' END, credit_due = NULL, updated_at = ?3
+        WHERE seq IN (${landed}) AND state = 'accepted' AND ${ACCEPT_NOT_KILLED}`).bind(ids, sha, at, landedAt),
       this.db.prepare(`UPDATE sub_accept SET mirror_sha = ?2, mirror_state = 'done', mirror_at = ?3, updated_at = ?3
-        WHERE seq IN (${MIRROR_ACCEPTANCES}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
-          AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted')`).bind(ids, sha, at),
+        WHERE seq IN (${landed}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
+          AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted')`).bind(ids, sha, at, landedAt),
     ]);
     const updated = changes(res[1]);
     if (updated) this.countsMem = null;
@@ -2665,7 +2676,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     await this.init();
     const ids = JSON.stringify(acceptances), at = now.toISOString();
     const queueReason = reason.startsWith("already_proved:") ? `already proved: ${reason.slice("already_proved:".length).trim()}` : `mirror: ${reason}`;
-    const pending = `sub_queue.seq IN (${MIRROR_ACCEPTANCES}) AND state = 'accepted' AND ${ACCEPT_NOT_KILLED}`;
+    const pending = `sub_queue.seq IN (${MIRROR_ACCEPTANCES}) AND state = 'accepted' AND COALESCE(credit, '') NOT IN ('ok', 'refused') AND ${ACCEPT_NOT_KILLED}`;
     const res = await this.db.batch([
       // A requeued acceptance is no longer a hypothetical shadow credit either.
       this.db.prepare(`DELETE FROM sub_accept_double WHERE seq IN
