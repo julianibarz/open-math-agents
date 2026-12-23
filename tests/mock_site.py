@@ -15,7 +15,7 @@ logged to renew503.log; renew503n: the next <n> renewals answer 503 desk_unavail
 renewal answers that code), report_releases (a report drops the receipts it recorded from the claim's held), report503 (the next <n> reports, the
 file's number, empty: 1, answer 503 and record nothing), nonolocal (a claim's noLocal is not echoed: an older site), nonewpaths (newPaths likewise), claim_local.json (the files of the next claim with needsLocalOnly, served once; nolocalonly: an older site, ignored), owed.json (the sweep's files), earliest.json; every request is logged
 to requests.log, reports to reports.log, credit states to credits.log, ledger calls to verdicts.log (JSON lines)."""
-import json, os, sys, time, urllib.parse
+import json, os, re, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 D = os.environ["MOCK_SITE"]
@@ -260,9 +260,26 @@ class H(BaseHTTPRequestHandler):
             lim = max(1, int(b.get("limit") or 100))
             return self.send(200, {"ok": True, "files": rows[:lim], **({"more": True} if len(rows) > lim else {})})
         if a in ("mirrored", "mirror_requeue"):
+            if os.path.exists(os.path.join(D, "mirror_off")): return self.send(404, {"error": "mirror_disabled"})
+            if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
             identities = b.get("acceptances")
-            if not isinstance(identities, list) or any(not isinstance(x, dict) for x in identities) or [x.get("seq") for x in identities] != b.get("seqs"):
+            seqs = b.get("seqs")
+            safe_int = lambda x: type(x) in (int, float) and abs(x) <= 9007199254740991 and x == int(x)
+            nullable_text = lambda x: x is None or isinstance(x, str) and len(x) <= 128
+            if (not isinstance(seqs, list) or not 1 <= len(seqs) <= 2000 or not all(safe_int(x) and x > 0 for x in seqs)
+                or not isinstance(identities, list) or len(identities) != len(seqs)
+                or any(not isinstance(x, dict) or set(("seq", "claim", "hzKeyId", "hzSeq", "acceptedAt")) - x.keys()
+                       or not safe_int(x["seq"]) or x["seq"] != seqs[i]
+                       or not nullable_text(x["claim"]) or not nullable_text(x["hzKeyId"])
+                       or not (x["hzSeq"] is None or safe_int(x["hzSeq"]))
+                       or not isinstance(x["acceptedAt"], str) or not 1 <= len(x["acceptedAt"]) <= 40
+                       for i, x in enumerate(identities))):
                 return self.send(400, {"error": "bad_request"})
+            if a == "mirror_requeue" and (not isinstance(b.get("reason"), str) or not b["reason"].strip() or len(b["reason"]) > 240):
+                return self.send(400, {"error": "bad_request"})
+            if a == "mirrored" and (not isinstance(b.get("mirror_sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", b["mirror_sha"])):
+                return self.send(400, {"error": "bad_request"})
+            identities = [{k: x[k] for k in ("seq", "claim", "hzKeyId", "hzSeq", "acceptedAt")} for x in identities]
             current = json.loads(read("mirror_pending.json", "[]"))
             completed = json.loads(read("mirror_identities.done", "[]"))
             matching = [x for x in identities if x not in completed and any(isinstance(r, dict) and r.get("acceptance") == x for r in current)]
@@ -272,7 +289,7 @@ class H(BaseHTTPRequestHandler):
             done = {int(x) for x in read("mirrored.done", "").split()}
             seqs = [x["seq"] for x in matching]
             with open(os.path.join(D, "mirror_identities.done"), "w") as f: json.dump(completed + matching, f)
-            log("mirror_requeued.log", {"seqs": seqs, "reason": b.get("reason")})
+            log("mirror_requeued.log", {"seqs": seqs, "reason": b["reason"].strip()})
             with open(os.path.join(D, "mirror_requeued.done"), "a") as f: f.write(" ".join(str(x) for x in seqs) + "\n")
             return self.send(200, {"ok": True, "updated": len(seqs)})
         if a == "mirrored":   # logged to mirrored.log; its seqs no longer pending (mirrored.done); mirror_kill as above

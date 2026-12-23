@@ -64,3 +64,11 @@ test("/r/<seq>: mirror-held rows and legacy switch-off states retain the ordinar
     for (const key of ["final", "credited", "status", "mirrorState"]) assert.equal(body[key], undefined, key);
   }
 });
+
+test("/r/<seq>: an already-proved mirror skip shows its reason without credit", async () => {
+  const reason = "mirror: already_proved:twin other is on main";
+  const body = await read({ state: "queued", reason });
+  assert.equal(body.reason, reason);
+  assert.equal(body.state, "queued");
+  assert.doesNotMatch(JSON.stringify(body), /credited/);
+});

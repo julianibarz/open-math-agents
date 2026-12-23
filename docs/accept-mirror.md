@@ -16,22 +16,21 @@ The append-only receipt chain stays unchanged. Both switches remain off by defau
 
 ## Known issues
 
-All of these are liveness only: a valid row can be held longer than it should (and, in the worst case, until it
-passes the 7-day cap), but no wrong content lands and no valid row is skip-listed or requeued. Rows held over 24 h
-show up in the `held_over_24h=<count> oldest_held_h=<hours>` line each run prints; alert on it.
+From the r13 reviews (fresh Codex LGTM, Neon CHANGES 3); none lands wrong content or skip-lists a valid row. All are
+liveness only: a valid row can stay held, surfaced by the `held_over_24h=<count> oldest_held_h=<hours>` line.
 
-- Widening back-off clears too eagerly. A `basis_on_live` call that needs no widening (a push-gap or race retry
-  after `drop_done`, or a later round of a multi-round run) clears `$BC/mirror.basis-widen-cap`, so the next pass
-  retries the oldest, failing window again.
-- Widening back-off dead zone. After a failed full widening of age A the cap is `1 day + (A - 1 day)/2`; a row whose
-  need lies between that cap and the timeout threshold never fits, the cap is cleared and the failing oldest window is
-  retried. With a 4-day row whose fetch times out, a 3-day (or 62 h) valid row is never tried and can age out.
-- An unproved env younger than about 23 h counts as "fitting" the cap without moving the window, which can stop
-  widening for the rest of the job.
-- `BASIS_TREE` marks a tree successful before the failure-state file is written (minor ordering).
-
-Fix direction (not done): widen per distinct pending request, smallest outstanding window first after a failure,
-tracking attempted cutoffs per job, and touch the cap only when some env actually needed widening.
+- Deepening loses progress on timeout (Codex): a timed-out deeper fetch deletes the graph and the next pass starts from
+  500 again, so a row needing a depth the budget never reaches stays held. Fix: keep a next-depth hint across passes.
+- An unreached older saved landing blocks rows whose own env is already reachable (Codex): `basis_scan` returns before
+  checking envs when `mirror.last-main` is not found, even for `env_commit == LIVE`. Fix: a positively reachable env
+  is its own anchor.
+- Unproved envs spend the tree-fetch budget (Neon): tree recovery runs for envs without proven ancestry, so unprovable
+  held rows can starve a proven one. Fix: fetch trees only for envs with proven ancestry on this LIVE.
+- `BASIS_DEPTH` latches to the deepest depth an unprovable row drove it to (Neon): later LIVE retries and rounds skip
+  the shallow depths and go straight to the huge fetch. Fix: restart from the shallow depth per LIVE.
+- `basis_scan` runs one `merge-base` per unresolved env per depth step without charging the budget or re-checking the
+  deadline (Neon, and Codex P2): a large batch can overrun. Fix: one batched reachability query per depth and
+  recompute the remaining time inside the loop.
 
 ## Go-live preconditions
 
@@ -79,7 +78,8 @@ credits the row against `mirror_sha`. A repeated report never changes the record
 - `lagSeconds` is `{min, median, max, n}`: the time in seconds from `accepted_at` until the file was on main.
 
 `mirror_requeue {seqs, acceptances, reason}` returns `{ok, updated}`. `seqs` holds 1 to 2000 receipt numbers and `reason` is a
-short nonempty string such as `basis_changed`, `receipt_mismatch` or `mirror_conflict`.
+short nonempty string such as `basis_changed`, `receipt_mismatch`, `mirror_conflict` or `already_proved:<detail>`.
+An already-proved skip is shown to the contributor as the queued receipt’s reason, without credited wording.
 `acceptances` echoes each row’s persisted `acceptance`, in `seqs` order. Both mutations compare the claim, signed key/counter and acceptance time inside the transaction; stale reports cannot touch a newer acceptance. The skip cache includes this identity too. Legacy null binding fields are compared exactly.
 
 Only pending accepted rows change: they return to `queued`, lose their mirror reservation, have no credit,
@@ -136,7 +136,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - Any mismatch with an identifiable receipt number is logged and requeued without credit. It is never mirrored.
 3. **Compare with main.** It fetches main into a blob-less clone, 500 commits deep (`--depth=500` on every fetch: a
    merge of a pull request that forked before the clone's boundary would otherwise bring that branch's whole history).
-   No checkout is made, and no blob of main's is ever read. The comparison and the commit are made once per commit of
+   No checkout is made. The already-proved recheck reads its four trusted base files and, only for length comparisons, the relevant incumbent proof blobs. The comparison and the commit are made once per commit of
    main: the waits for the merger's turn and the push gap fetch again and reuse them while main has not moved.
    - **Recover first:** verify this receipt’s first-parent mirror commit before basis or conflict classification. Incomplete shallow history cannot establish that a landing never happened.
    - **Check the accepted basis (`basis_on_live`):** before adding a file on
@@ -157,7 +157,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
        `demo—id.R1.lean`, `demo-id.R1.lean` and `demo_id.R1.lean` name the same module. Like the checker, only
        top-level library files supply these modules. These matches come from the same per-env diff,
        without reading any additional trees or blobs;
-     - `tools/lint.py` for every file kind, and `tools/large_proofs.txt` for proofs;
+     - `tools/lint.py`, `tools/landing_recheck.py`, `tools/prooflen.py` and `data/problem_twins.json` for every file kind, and `tools/large_proofs.txt` for proofs;
      - `data/catalog.json`, `data/extra.json`, `data/extra2.json`, `data/extra3.json.gz`, `data/placeholders.json`;
      - `tools/check.sh`, `tools/oma_guard.lean`, `tools/oma_audit.lean`, `tools/oma_stage.lean`,
        `tools/step-disproofs-enabled`, and `tools/proof_checkout.py`.
@@ -169,17 +169,27 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      only after env→LIVE ancestry is proven. Otherwise a difference may be a prerequisite that landed after a
      stale LIVE: hold the row, then check it again on current main. This is the **only basis reason** that enters
      the job's skip list and requeues the row without credit. Inconclusive holds are neither mirrored nor requeued.
+   - **Already proved, before every new landing plan:** after recovering completed landings and checking the basis,
+     run `tools/lint.py --already-proved` with `lint.py`, `landing_recheck.py`, `prooflen.py` and
+     `data/problem_twins.json` read from the exact `LIVE` parent that `commit-tree` will use. This mode needs
+     proof presence and lengths, not the rest of the catalogue or a site index. Exact-path tree queries check
+     the target, each enclosing reduction/step target using the normal lint’s filename rules, and its twin. The twin table is shared with
+     `lib/taken-core.ts`; the incumbent comparison calls `prooflen.canonicalize` and `prooflen.shorter`, the
+     same rule used by `batch_check.sh`, `site_batch.sh replace_len` and `verdict_one.sh` (5% and 20 characters).
+     A hit is skip-listed as `already_proved:<detail>` and identity-bound requeued without credit before any push.
+     Missing/unreadable recheck inputs hold inconclusively. A shorter proof still follows the mirror's existing
+     path-conflict policy. A moved main invalidates the plan and repeats this check on the new exact parent.
    - **Batch additions:** compare every candidate's watched paths/modules with the **whole batch's additions**,
      for candidates still needing a landing. Hold affected dependents and rebuild the
      add/report lists before writing the commit. For example, a proof of `demo-id` cannot land or be reported
      alongside a new `statements/demo_id.lean`. These provisional batch holds are retryable, not skip-listed;
      if the collider lands, the next pass checks its actual env→LIVE change.
-   - **Inconclusive basis:** non-ancestry, missing/unfetchable commits, shallow boundaries, timestamp doubts,
+   - **Inconclusive basis:** non-ancestry, missing/unfetchable commits, shallow boundaries, an unproved known anchor,
      Git errors, malformed prerequisites, fetch timeouts, truncated fetches and exhausted budgets all hold the
      row as `basis_unchecked` for this pass. **Holds never expire into skips**, regardless of age or repetition.
      Full tree-fetch failures only lower scheduling priority within this job (`$BC/mirror.basis-failed`);
      they never make a row ineligible. The workflow does not restore/save this file or hold state across jobs.
-     Keep `$BC`/workspace across passes for the cursor, job-local scheduling/skip state and successfully fetched
+     Keep `$BC`/workspace across passes for the cursor, the known landing, job-local scheduling/skip state and successfully fetched
      env trees; start a new job with a fresh `$BC` and use only one mirror writer per workspace.
      Each enabled run emits one summary line, including runs with no holds:
      `accept-mirror: held_over_24h=<count> oldest_held_h=<hours>`. It covers distinct basis-held rows observed
@@ -244,39 +254,31 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   job fails at its first step.
 - The clone is `--depth 500`, blob-less, capped at 7 minutes and tried once more, and every fetch of main is
   `--depth=500` too. The merger's turn reads main's last 200 first-parent commits and the push gap its last hour.
-  Older accepted environments use a temporary bare commit-only graph under `$BC`, initialized before it is
-  assigned and removed by EXIT/INT/TERM traps. The **base window is always considered first**:
-  `fetch --filter=tree:0 --shallow-since=<now minus one day> origin +$LIVE:refs/heads/main`.
-  Every cutoff is clamped to at most `ACCEPT_MIRROR_HISTORY_DAYS` (default **7 days**, configurable 1–365) before
-  the current time. Held rows of any age never enlarge the base fetch. Rows with malformed prerequisites take
-  no graph window or tree budget; no window is set for an empty batch or one containing only those rows.
-  Missing, invalid, pre-2000 or over a day in the future acceptance dates use the current time for scheduling.
-  An env provably ancestral in the 500-deep workspace needs no graph fetch.
+  Older accepted environments use a temporary bare commit-only graph under `$BC`, removed by EXIT/INT/TERM
+  traps. Fetch the exact `LIVE` with `--filter=tree:0 --depth=500`, then double the depth (1000, 2000, …) up to
+  `ACCEPT_MIRROR_HISTORY_DEPTH` (default **32000**, configurable 500–1000000). Read main with
+  `rev-list --first-parent`: commit dates never select or truncate history. Git's depth fetch counts all parent
+  edges; the explicit first-parent walk selects main's spine, even across a merged PR with an old commit date.
 
-  After the base fetch and **before any env tree fetch**, plan at most one combined widening, only for envs
-  without proven ancestry in the workspace or base graph and with a known, in-cap commit timestamp.
-  Widen to one hour before the oldest such timestamp, clamped at the cap so the final hour remains usable,
-  using only the remaining reserved widening allowance and time before the deadline.
-  Unknown/unfetchable envs never request widening by themselves; if an env fetch first reveals its timestamp,
-  it can request widening on a later pass. Known out-of-cap envs never request widening either.
-  Positive ancestry from **any** workspace, base-graph or widened-graph fetch wins over earlier absence,
-  shallow boundaries or timestamp doubts, including minor clock skew bridged by widening.
-  Widening uses a separate candidate repo: failure/timeout discards the candidate and its locks, retaining the
-  working base graph. A wider graph already fetched for the same LIVE is reused for narrower requests. Each round
-  recomputes the base cutoff; a failed widening never replaces the working graph. Ancestry checks accept
-  only positive proofs. A negative, missing commit, shallow boundary, skewed clock
-  or Git error stays inconclusive even when the graph appears complete. No isolated env commit is copied into it.
+  A confirmed mirror push atomically saves its commit to `$BC/mirror.last-main` **before** reporting to the
+  site, including when the report fails or the push response was lost. It is the known main anchor on later
+  invocations in this job. Its presence on LIVE's first-parent chain must be proved again for each LIVE.
+  Without a saved landing, the signed `env_commit` itself is the anchor. An env already proved ancestral in
+  the 500-deep workspace needs no graph fetch once the saved anchor, if any, is verified.
+  An env must lie on the fetched main chain or have a positive `merge-base --is-ancestor env LIVE` result
+  through fetched parents. The latter is justified by an actual path of parent hashes to LIVE, including
+  merged branches; an isolated env fetch is never injected into the ancestry graph. If pending envs predate
+  the last landing, continue within the same depth/time bound to establish their parent paths to the known
+  chain: a newer successful landing must not strand older pending rows. Stop once the requested envs and
+  saved anchor are proved, or at the depth/time bound or real root. A saved anchor not on that first-parent
+  chain, not reached within the bound, or unreadable holds the rows and logs a `known commit … holding rows`
+  line. An unproved env also remains a retryable hold, even if the graph reaches its real root. Neither
+  negative result enters `mirror.skip`.
 
-  A failed full widening backs off within the job, using `$BC/mirror.basis-widen-cap` as a temporary maximum
-  requested age. For the failed window's age `A = now - BASIS_SINCE`, set it to `1 day + (A - 1 day) / 2`,
-  keeping any smaller existing cap. A timeout (exit 124 or 137) counts only if its time cap was at least the
-  configured `ACCEPT_MIRROR_WIDEN_S`; non-timeout fetch failures count even on a shorter cap. Budget/deadline-
-  truncated timeouts and attempts that never start do not tighten it. Later passes select the oldest unproved,
-  in-cap env whose requested age (including the one-hour margin, clamped at the history limit) fits this cap.
-  If none fits, clear the cap and retry the full request. Also clear it when a successful widening proves an
-  env whose requested age is at or beyond the cap. This lets smaller windows progress without making older
-  rows ineligible: they remain retryable holds, never skip-listed by back-off. The cap is job-local only,
-  carried across passes under `$BC` and never restored or saved across jobs.
+  One graph serves all envs in a round. Its recovered depth is retained across rounds and LIVE changes in
+  this invocation. A failed fetch discards its repo and locks; positive ancestry established before that
+  failure is retained for the same LIVE. Malformed prerequisites take no graph or tree budget. Empty batches
+  also do no ancestry work. No date window, age cap, widening or widening back-off remains.
 
   Env trees already present in the workspace are reused with lazy fetch disabled; otherwise fetch only that env:
   `git -c fetch.negotiationAlgorithm=noop fetch --depth=1 --filter=blob:none --no-write-fetch-head origin <env>`.
@@ -289,37 +291,29 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   to count Authorization headers, including mixed unscoped/scoped configurations.
 
   Each new round or changed LIVE gets a fresh network budget of `max(120, 90 + 5 + ACCEPT_MIRROR_ENV_S)` seconds
-  (**155 seconds** by default): a base graph fetch, its kill grace, plus at least one full configured env attempt.
-  Widening has its own reserved `ACCEPT_MIRROR_WIDEN_S` allowance (default **90 seconds**, configurable 1–3600),
-  plus five seconds of kill grace. Base graph work and tree fetches cannot consume that reserve, and unused widening
-  time does not enlarge the tree budget. The default combined budgets total **250 seconds** when widening is needed.
-  The run deadline still caps every attempt, with 65 seconds reserved for the final site check and push.
-  The shared graph fetch gets first use, up to 90 seconds; its setup/cleanup cannot consume the reserved env
-  allowance. After the single combined widening, envs missing trees are processed in three tiers:
+  (**155 seconds** by default). All graph depth fetches together share 90 seconds; graph setup/cleanup cannot
+  consume the reserved full env-tree attempt. The run deadline caps every attempt, with 65 seconds reserved
+  for the final site check and push. Tree recovery uses two tiers, without any acceptance-age cutoff:
 
-  1. In-cap acceptances whose env has not failed a full tree-fetch attempt in this job.
-  2. In-cap acceptances whose env has already failed a full attempt in this job.
-  3. Out-of-cap acceptances, last regardless of previous failures.
+  1. Envs that have not failed a full tree-fetch attempt in this job.
+  2. Envs that have already failed a full attempt in this job.
 
   Within each tier, process oldest acceptance first. An env shared by multiple valid rows uses their oldest
-  acceptance date; equal dates use commit-id order. The job-local `$BC/mirror.basis-failed` set carries failures
-  across passes, clears an env when its tree is successfully fetched or found locally, and is never a skip list
-  or a cross-job cache. A timeout (exit 124 or 137) counts as a full failure only when its cap is at least the
-  configured per-env allowance. A timeout truncated by remaining budget or deadline keeps its existing tier;
-  a non-timeout failure counts even on a shorter cap. Deferred envs keep their priority too.
-  Each fetch gets `ACCEPT_MIRROR_ENV_S` (default **60 seconds**,
-  configurable 1–3600), capped at the remaining budget. There is no per-env division or artificial 5-second floor.
-  Once the budget is exhausted, no more network attempts start; deferred rows remain retryable holds.
-  Successfully fetched trees remain in the workspace across passes; full failures yield priority to healthy
-  in-cap envs on the next scan while remaining retryable themselves. Local ancestry checks still run after
-  network exhaustion (10-second timeout, bounded by the deadline). Fetches use `timeout -k 5`; failed graph
-  candidates are discarded, and a killed env fetch's workspace
+  acceptance date; equal dates use commit-id order. Missing, invalid, pre-2000 or over a day in the future
+  acceptance dates use the current time for scheduling only. The job-local `$BC/mirror.basis-failed` set
+  carries failures across passes, clears an env when its tree is fetched or found locally, and is never a
+  skip list or cross-job cache. A timeout (exit 124 or 137) counts as a full failure only when its cap is at
+  least the configured per-env allowance. A timeout truncated by remaining budget or deadline keeps its
+  existing tier; a non-timeout failure counts even on a shorter cap. Deferred envs keep their priority too.
+  Each tree fetch gets `ACCEPT_MIRROR_ENV_S` (default **60 seconds**, configurable 1–3600), capped at the
+  remaining budget. There is no per-env division or artificial 5-second floor. Local positive ancestry
+  checks still run after network exhaustion. Fetches use `timeout -k 5`; a killed env fetch's workspace
   `shallow.lock` is recovered after the fetch exits and before the next `fetch_main`, including after a restart.
   The workspace must be exclusive to this serial mirror, with no concurrent Git writers.
 
   Changed-path lists are computed once per distinct env/LIVE, never once per row or watched path; immutable tree
   and signed-row watched-path caches survive LIVE retries. Watch-list helpers use Bash path operations and direct
-  output capture without per-row/per-hop subprocesses. Invalid budget/window knob values use their defaults.
+  output capture without per-row/per-hop subprocesses. Invalid budget/depth knob values use their defaults.
 - Inside a run, the tool is called every 5 minutes. Exit 3 (a switch) and exit 5 (a failed report) wait the same 5
   minutes as exit 0, so the job never restarts (and clones) in a tight loop.
 - When that variable is 1, the loop's shard 0 starts the job. After that, each run starts its own next run.

@@ -341,8 +341,11 @@ test("OIDC accepts wait, then become final at the mirror without any catalogue h
     { state: "accepted", credit: null, landed_sha: null, landed_at: null });
   const pending = (await store.submission("sub1")).receipts.find((x) => x.seq === 80);
   assert.equal(pending.mirrorState, "pending");
+  db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, 1, 'x')").run(sha(80), blob(80));
+  const acceptances = (await post({ action: "mirror_pending", limit: 20 })).files.map((x) => x.acceptance);
+  assert.equal(acceptances.length, 1);
   const landed = "e".repeat(40);
-  const [first] = await quietly(() => post({ action: "mirrored", seqs: [80], mirror_sha: landed }));
+  const [first] = await quietly(() => post({ action: "mirrored", seqs: [80], acceptances, mirror_sha: landed }));
   assert.deepEqual(first, { ok: true, updated: 1 });
   assert.deepEqual((await accept()).results.map((x) => [x.seq, x.accepted, x.credited]), [[80, true, true]]);
   assert.deepEqual((await store.owed(NOW, 20, true)).map((x) => [x.seq, x.landedSha]), [[80, landed]]);
@@ -351,7 +354,7 @@ test("OIDC accepts wait, then become final at the mirror without any catalogue h
   db.prepare("UPDATE main_sync SET commit_sha = ?, obs_commit = ?").run("f".repeat(40), "f".repeat(40));
   db.prepare("DELETE FROM main_sync_hist").run();
   assert.deepEqual((await store.owed(NOW, 20, true)).map((x) => [x.seq, x.landedSha]), [[80, landed]]);
-  const [second] = await quietly(() => post({ action: "mirrored", seqs: [80], mirror_sha: "f".repeat(40) }));
+  const [second] = await quietly(() => post({ action: "mirrored", seqs: [80], acceptances, mirror_sha: "f".repeat(40) }));
   assert.deepEqual(second, { ok: true, updated: 0 });
   assert.equal((await store.acceptedReceipt(80)).mirrorSha, landed);
 });

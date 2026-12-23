@@ -64,12 +64,37 @@ class AcceptClientFinal(unittest.TestCase):
             pending_file = Path(tmp, "mirror_pending.json")
             pending_file.write_text(json.dumps([{"seq": 40, "acceptance": a}]))
             report = dict(action="mirror_requeue", seqs=[40], acceptances=[a], reason="basis_changed")
+            for invalid in ({"acceptances": []}, {"acceptances": [{**a, "seq": 41}]},
+                            {"acceptances": [{**a, "hzSeq": "1712"}]}, {"reason": " "}):
+                self.assertEqual(post({**report, **invalid})[0], 400)
             self.assertEqual(post(report), (200, {"ok": True, "updated": 1}))
             pending_file.write_text(json.dumps([{"seq": 40, "acceptance": b}]))
             self.assertEqual(post(report), (200, {"ok": True, "updated": 0}))
             self.assertEqual(post({**report, "action": "mirrored", "mirror_sha": "a"*40}), (200, {"ok": True, "updated": 0}))
             self.assertEqual(post({"action": "mirror_pending"})[1]["files"][0]["acceptance"], b)
             self.assertEqual(post({**report, "action": "mirrored", "acceptances": [b], "mirror_sha": "b"*40}), (200, {"ok": True, "updated": 1}))
+
+    def test_workflow_turnover_drains_saved_report_without_yaml_or_sockets(self):
+        text = (ROOT / ".github/workflows/batch-pr.yml").read_text()
+        step = text.split("      - name: Mirror the accepted files\n", 1)[1].split("      - name:", 1)[0]
+        body = step.split("        run: |\n", 1)[1]
+        body = "\n".join(line[10:] for line in body.splitlines())
+        clock = 'clock=1000000000; date() { echo "$clock"; }; sleep() { echo sleep >> "$WFLOG"; clock=$((clock+$1)); }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "tools").mkdir()
+            (work / "tools/accept_mirror.sh").write_text('echo "call:${ACCEPT_MIRROR_REPORT_ONLY:-0}" >> "$WFLOG"; exit 5\n')
+            pending = work / "rt/mirror/bc/mirror.report-pending.json"
+            pending.parent.mkdir(parents=True)
+            pending.write_text("{}")
+            log = work / "log"
+            result = subprocess.run(["bash", "-eo", "pipefail"], input=clock + body, text=True,
+                                    capture_output=True, cwd=work, env={**os.environ, "WFLOG": str(log),
+                                    "MIRROR_T0": "1000000000", "RUNNER_TEMP": str(work / "rt")})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = log.read_text().splitlines()
+            self.assertEqual(lines[-1], "call:1")
+            self.assertEqual(lines.count("call:0"), lines.count("sleep"))
 
 
     def run_claim(self, result, shadow=False):
@@ -319,6 +344,7 @@ log() { :; }
 skip_reason() { :; }
 skip_note() { echo "$3" >> "$BC/skips"; }
 basis_on_live() { :; }
+recheck_on_live() { :; }
 basis_batch() { :; }
 message() { echo '[site] test'; }
 '''

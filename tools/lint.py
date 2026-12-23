@@ -5,6 +5,7 @@ Usage (from the repository root): python3 -I tools/lint.py <file> data/catalog.j
 Prints JSON {ok, type, problem, ..., errors}. Exit code 0 only if ok.
        python3 -I tools/lint.py --merged <Lean project> <module>   (the merged reductions and statements <module> needs)
        python3 -I tools/lint.py --code <file>                      (any other text about to be compiled)
+       python3 -I tools/lint.py --already-proved <repo> <main> <rows.json>  (mirror landing gate, staged at main)
 These two apply only the rules shared by every file (what could run code while it compiles) and need no catalogue:
 tools/check.sh runs --merged before compiling merged files on a contributor's machine (tools/oma.sh), and
 tools/oma.sh bundle runs --code on the lemmas it downloads.
@@ -41,6 +42,37 @@ def _lint_timeout(*_):
 if hasattr(signal, "SIGALRM"):
     signal.signal(signal.SIGALRM, _lint_timeout)
     signal.alarm(120)
+
+# Shared filename rules: the normal checker and the mirror's target recheck use
+# exactly the same proof/reduction/step interpretation.
+STEP_RE = re.compile(r"^(.+)\.R(\d{1,2})\.H([1-4])$")
+STATEMENT_PATH_RE = re.compile(r"statements/([A-Za-z0-9_.'\-]+)\.lean")
+PROOF_PATH_RE = re.compile(r"proofs/([A-Za-z0-9_.'\-]+)\.lean")
+REDUCTION_PATH_RE = re.compile(r"reductions/([A-Za-z0-9_.'\-]+)\.R(\d{1,2})\.lean")
+
+
+def proof_targets(path):
+    """The target and enclosing targets used by describe_target's step recursion."""
+    if STATEMENT_PATH_RE.fullmatch(path):
+        return []
+    match = PROOF_PATH_RE.fullmatch(path) or REDUCTION_PATH_RE.fullmatch(path)
+    if not match:
+        raise ValueError("invalid submission path")
+    target = match[1]
+    ids = [target]
+    while step := STEP_RE.fullmatch(target):
+        target = step[1]
+        ids.append(target)
+    return ids
+
+
+# The mirror invokes the same trusted lint entry point on its exact landing parent.
+# This mode needs only proof presence, the shared twin table and prooflen's length rule.
+if len(sys.argv) > 1 and sys.argv[1] == "--already-proved":
+    import runpy
+    gate = runpy.run_path(str(Path(__file__).with_name("landing_recheck.py")))
+    gate["check_main"](*sys.argv[2:], targets=proof_targets)
+    sys.exit(0)
 
 MODE = sys.argv[1] if len(sys.argv) > 2 and sys.argv[1] in ("--merged", "--code") else ""
 path, catalog_path = (sys.argv[2], None) if MODE else (sys.argv[1], sys.argv[2])
@@ -284,7 +316,6 @@ if _physics.is_dir():
         if isinstance(_ph, dict) and _ph.get("verify") == "lean" and _ph.get("id", _f.stem) == _f.stem:
             EXTRA.add(_f.stem)
 
-STEP_RE = re.compile(r"^(.+)\.R(\d{1,2})\.H([1-4])$")
 
 
 def san(rid):
@@ -827,9 +858,9 @@ if MODE:
 
 
 # ---- which kind of file ------------------------------------------------------------------------
-ms = re.fullmatch(r"statements/([A-Za-z0-9_.'\-]+)\.lean", rel)
-mp = re.fullmatch(r"proofs/([A-Za-z0-9_.'\-]+)\.lean", rel)
-mr = re.fullmatch(r"reductions/([A-Za-z0-9_.'\-]+)\.R(\d{1,2})\.lean", rel)
+ms = STATEMENT_PATH_RE.fullmatch(rel)
+mp = PROOF_PATH_RE.fullmatch(rel)
+mr = REDUCTION_PATH_RE.fullmatch(rel)
 if ms:
     pid = ms.group(1)
     ftype = "statement"
