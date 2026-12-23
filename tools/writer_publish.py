@@ -42,15 +42,15 @@ REFS = (MAIN, JOURNAL, OWNER)
 SCAN_LIMIT = 1536
 SWITCH_SECONDS = 150
 MAIN_LOCK = Path('/tmp/oma-git-merge-main.lock')  # One push to main at a time on this runner (git_merge.sh's lock 8).
-HANDOFF_SECONDS = 330  # Maximum push lifetime (300 + kill grace), then ordinary main may resume.
+HANDOFF_SECONDS = 330  # Startup minimum; a byte-scaled mirror push stamps its kill + 30 s instead when longer.
 HANDOFF_DEADLINE = 'publisher-handoff-until'
 
 
-def mirror_barrier(root, *, pushing=False):
+def mirror_barrier(root, *, pushing=False, kill=0):
     """A persistent, non-renewing handoff deadline; only a new push renews it."""
     deadline = root / HANDOFF_DEADLINE
     if pushing or not deadline.exists():
-        write(deadline, f'{int(time.time()) + HANDOFF_SECONDS}\n')
+        write(deadline, f'{int(time.time()) + max(HANDOFF_SECONDS, kill + 30)}\n')
     return int(deadline.read_text().strip())
 
 
@@ -1580,8 +1580,8 @@ FRONTIER_LIMIT = 1500     # publisher_limits.stage_members (036; 500 under 035 a
 MIN_GAP = 30              # A malformed or zero push gap never means back-to-back pushes.
 PREPARE_TIMEOUT = 600
 LEGACY_MEMBERS = 500      # The members of a plan up to CHAIN_WIDTH (035's stage_members): as before C1e.
-PUSH_KILL_MAX = 300       # MERGER_PUSH_KILL's own maximum; 035 release_fenced holds a sole attempt >= 310 s.
-TURN_BYTES = 40_000_000   # C1e default per-turn cap on new blob bytes (1,500 [site] files are about 84 MB).
+PUSH_KILL_MAX = 300       # Legacy width ceiling, before mirror-only byte scaling.
+TURN_BYTES = writer_mirror.TURN_BYTES  # 150 MB in both modes; OMA_PUBLISHER_TURN_BYTES still overrides.
 GUARD_READS = 8           # C1e: GraphQL eligibility reads sent together under the main lock (1: one after another).
 
 
@@ -1591,9 +1591,8 @@ def member_cap(width):
 
 
 def turn_kill(kill, commits):
-    """The push kill for a plan of `commits` commits: `kill` up to BASE_WIDTH, linear above, never over PUSH_KILL_MAX
-    (nor under `kill`, should an operator's MERGER_PUSH_KILL be the maximum already)."""
-    return max(kill, min(PUSH_KILL_MAX, scaled(kill, commits)))
+    """Width-based push budget, then mirror-only byte scaling (including the width ceiling)."""
+    return writer_mirror.turn_timeout(max(kill, min(PUSH_KILL_MAX, scaled(kill, commits))))
 
 
 def _knob(name, default):
@@ -1603,7 +1602,7 @@ def _knob(name, default):
 
 def turn_bytes():
     """OMA_PUBLISHER_TURN_BYTES: new blob bytes per turn (default TURN_BYTES; 0: no cap)."""
-    return _knob('OMA_PUBLISHER_TURN_BYTES', 120_000_000 if writer_mirror.enabled() else TURN_BYTES)
+    return _knob('OMA_PUBLISHER_TURN_BYTES', TURN_BYTES)
 
 
 def guard_reads():
@@ -2247,7 +2246,9 @@ def site_blobs_from_store(repo, rows):
     """C1f: a [site] row's missing blobs read from the site's object store (R2) instead of its staging tag, only while
     OMA_SITE_BLOB_URL names that store (an https URL with one {blob}; OMA_SITE_BLOB_TOKEN, if set, is sent as a bearer
     token). Each answer is kept only when its bytes hash to the blob id the row names; anything else, and every [batch]
-    or PR row (a commit needs its head), goes through the fetch below as before. Unset: nothing. The number kept."""
+    or PR row (a commit needs its head), goes through the fetch below as before. Mirror mode reads all missing blobs
+    in a bounded pool and logs per-row holds; legacy mode keeps its staging-tag fallback. Unset: nothing.
+    The number kept."""
     import hashlib
     template = os.environ.get('OMA_SITE_BLOB_URL', '')
     if not template.startswith('https://') or template.count('{blob}') != 1 or any(c in template for c in '\r\n '):
@@ -2257,30 +2258,49 @@ def site_blobs_from_store(repo, rows):
         blobs = sorted(blob for blob in missing_blobs(repo, (item['blob'] for row in wanted for item in row['files']))
                        if isinstance(blob, str) and OID.fullmatch(blob)) if wanted else []
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        if writer_mirror.enabled():
+            raise writer_mirror.Hold('site blob inventory unavailable; rows held') from None
         return 0   # (round 1) the store is only a shortcut: any doubt leaves every row to the fetch below
     token = os.environ.get('OMA_SITE_BLOB_TOKEN', '')
     if writer_mirror.enabled():
-        deadline = time.monotonic() + SITE_BLOB_SECONDS
         stopped = threading.Event()
         def hydrate(blob):
-            if stopped.is_set() or time.monotonic() >= deadline:
-                return 0
+            if stopped.is_set():
+                return 'rate-stop'
             try:
                 data = site_blob_read(template.replace('{blob}', blob), token,
-                                      min(deadline, time.monotonic() + SITE_BLOB_READ_SECONDS))
-            except writer_mirror.DownloadFailure:
-                stopped.set()  # Already-running reads finish; queued reads must not start after throttling.
-                raise
-            if data is None or hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != blob:
-                return 0
+                                      time.monotonic() + SITE_BLOB_READ_SECONDS)
+            except writer_mirror.DownloadFailure as error:
+                if error.kind == 'rate':
+                    stopped.set()  # In-flight reads finish; queued reads must not start after throttling.
+                    return 'rate'
+                return 'read-unavailable'
+            except (OSError, subprocess.SubprocessError):
+                return 'read-unavailable'
+            if data is None:
+                return f'read-unavailable-or-timeout ({SITE_BLOB_READ_SECONDS}s bound)'
+            if hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != blob:
+                return 'hash-mismatch'
             try:
                 written = subprocess.run(['git', '-C', str(repo), 'hash-object', '-w', '--no-filters', '--stdin'],
                                          input=data, capture_output=True, timeout=10)
-                return int(written.returncode == 0 and written.stdout.decode().strip() == blob)
+                return None if written.returncode == 0 and written.stdout.strip() == blob.encode() else 'write-failed'
             except (OSError, subprocess.SubprocessError):
-                return 0
+                return 'write-failed (10s bound)'
         with ThreadPoolExecutor(max(1, min(32, _knob('OMA_SITE_BLOB_WORKERS', 16)))) as pool:
-            return sum(pool.map(hydrate, blobs[:1500]))
+            failures = {blob: reason for blob, reason in zip(blobs, pool.map(hydrate, blobs), strict=True) if reason}
+        for row in wanted:
+            failed = [(item['blob'], failures[item['blob']]) for item in row['files'] if item['blob'] in failures]
+            if failed:
+                # Only ids and our classifications: never URLs, credentials or remote diagnostics.
+                blob, reason = failed[0]
+                row_id = row.get('id')
+                row_id = row_id if isinstance(row_id, int) else 'unknown'
+                print(f'{datetime.now(timezone.utc):%H:%M:%S} sole publisher: site row {row_id} holds: '
+                      f'{len(failed)} blobs unavailable; {blob}: {reason}', flush=True)
+        if stopped.is_set():
+            raise writer_mirror.DownloadFailure('rate')
+        return len(blobs) - len(failures)
     kept = 0
     deadline = time.monotonic() + SITE_BLOB_SECONDS
     for blob in blobs[:256]:
@@ -2299,7 +2319,7 @@ def site_blobs_from_store(repo, rows):
     return kept
 
 
-# All the reads of one publisher turn, and one read (round 2: an overall deadline, enforced while it runs).
+# Legacy whole-turn budget; both modes bound each individual read. Mirror reads have no batch deadline.
 SITE_BLOB_SECONDS = 30
 SITE_BLOB_READ_SECONDS = 10
 
@@ -2763,7 +2783,7 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
     # only when nothing is staged and the switch is still on (gate); otherwise left up for recover() / drain().
     barrier = root / 'writer-block-main'
     if writer_mirror.enabled():
-        mirror_barrier(root, pushing=True)
+        mirror_barrier(root, pushing=True, kill=kill)
     barrier.touch()
     try:
         # 035: stage refuses within gap seconds of the previous attempt's start (and before its settle).
@@ -2772,7 +2792,7 @@ def _publish_chain(repo, plan, root, transport, gap, kill, clock, gate=None):
             return False
         clock.begin(kill)
         if writer_mirror.enabled():
-            mirror_barrier(root, pushing=True)
+            mirror_barrier(root, pushing=True, kill=kill)
         pushed = False
         rejected = False
         failure = None
@@ -4259,8 +4279,8 @@ class SolePublisher:
             if not built:
                 return
             plan, merged = built
-            # C1e: the push kill (MERGER_PUSH_KILL, 150 s) for up to BASE_WIDTH commits, linear above, at most
-            # PUSH_KILL_MAX (300 s: 035 release_fenced holds a sole attempt >= 310 s, kill + 10 s of the clock stamp).
+            # Width scaling retains the legacy ceiling. Mirror byte scaling also extends the persisted
+            # clock and handoff deadline; fencing still invalidates any old atomic push's owner lease.
             push_kill = turn_kill(kill, len({member['merge'] for member in plan['members']}))
             transport = self.transport or push_transport(self.repo, push_kill)
             started = time.monotonic()

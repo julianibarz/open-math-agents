@@ -549,11 +549,11 @@ done
         for _ in range(8):
             pub.note_fetch(['timeout'], 1)
             self.assertLessEqual(pub.fetch_backoff, 120)
-        self.assertEqual(writer.turn_bytes(), 120_000_000)
+        self.assertEqual(writer.turn_bytes(), 150_000_000)
         self.assertEqual(writer.member_cap(60), 1500)
         self.assertEqual(writer.scan_limit(), 8192)
         with patch.dict(os.environ, {'OMA_PUBLISHER_MIRROR': '0'}):
-            self.assertEqual(writer.turn_bytes(), 40_000_000)
+            self.assertEqual(writer.turn_bytes(), 150_000_000)
             self.assertEqual(writer.member_cap(60), 500)
             self.assertEqual(writer.scan_limit(), 1536)
 

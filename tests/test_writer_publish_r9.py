@@ -155,7 +155,7 @@ class PublisherR9Test(unittest.TestCase):
                 self.assertEqual(results[0], results[1])
 
     def test_http_failures_preserve_safe_backoff_classification(self):
-        for status, kind in ((403, 'rate'), (429, 'rate'), (503, 'server'), (404, 'error')):
+        for status, kind in ((403, 'error'), (429, 'rate'), (503, 'server'), (404, 'error')):
             with self.subTest(status=status):
                 error = HTTPError('https://fixture.example/input', status, 'fixture', {}, io.BytesIO())
                 with patch.object(mirror.urllib.request, 'build_opener',

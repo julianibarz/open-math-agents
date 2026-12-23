@@ -24,7 +24,7 @@ REPLIES = (
     (1, '<html>429 Too Many Requests</html>', ''),
     (1, '{"message":"You have exceeded a secondary rate limit."}', ''),
     (1, '', 'secondary-limit exceeded'),
-    (1, '<html>403 Forbidden</html>', ''),
+    (1, '<html>403 Forbidden: rate limit exceeded</html>', ''),
     (1, '', 'Retry-After: 300'),
     (0, '{"errors":[{"type":"RATE_LIMITED","message":"unavailable"}]}', ''),
     (0, '<html>429 Too Many Requests</html>', ''),
@@ -104,10 +104,10 @@ class PublisherR12Test(unittest.TestCase):
     def test_three_git_503_then_rest_stderr_secondary_limit_persists_across_restarts(self):
         self.restart_passes(REPLIES[2])
 
-    def test_graphql_html_403_persists_across_restarts(self):
+    def test_graphql_html_403_rate_limit_persists_across_restarts(self):
         self.restart_passes(REPLIES[3], graphql=True)
 
-    def test_graphql_html_403_stops_real_turn_before_rebuild(self):
+    def test_graphql_html_403_rate_limit_stops_real_turn_before_rebuild(self):
         fixture.PublisherR11Test.graphql_pass(self, REPLIES[3][1], '')
 
     def test_every_subprocess_reader_classifies_before_parsing(self):
@@ -167,7 +167,7 @@ class PublisherR12Test(unittest.TestCase):
             self.assertEqual(rest.call_count, 2)
 
     def test_http_downloads_classify_headers_and_body_before_replacing_error(self):
-        for status, body, headers in ((429, b'', {}), (403, b'<html>403 Forbidden</html>', {}),
+        for status, body, headers in ((429, b'', {}), (403, b'<html>403 Forbidden: rate limit</html>', {}),
                                       (503, b'{"message":"secondary-limit exceeded"}', {}),
                                       (503, b'', {'Retry-After': '300'})):
             for site in (False, True):

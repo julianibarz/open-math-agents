@@ -298,7 +298,7 @@ class MirrorR2Test(unittest.TestCase):
         store.assert_called_once()
 
     def test_git_failure_preserves_safe_classification_for_429_403_and_5xx(self):
-        for status, kind in ((429, 'rate'), (403, 'rate'), (500, 'server'), (503, 'server')):
+        for status, kind in ((429, 'rate'), (403, 'error'), (500, 'server'), (503, 'server')):
             with self.subTest(status=status):
                 command = ['git', '--no-lazy-fetch', '-C', str(self.repo), 'ls-remote', 'origin']
                 diagnostic = f'fatal: unable to access remote: HTTP {status}\n'.encode()
@@ -329,7 +329,7 @@ class MirrorR2Test(unittest.TestCase):
             self.assertIsNone(restarted.guard(MAIN, [writer.Revision(7, HEAD)], set()))
 
     def test_403_and_server_remote_failures_reach_backoff_and_disk(self):
-        for status, kind in ((403, 'rate'), (503, 'server')):
+        for status, kind in ((403, 'error'), (503, 'server')):
             with self.subTest(status=status):
                 publisher = self.publisher()
                 error = mirror.GitFailure(128, ['git', 'fetch', 'origin'], stderr=f'HTTP {status}'.encode())
@@ -341,7 +341,7 @@ class MirrorR2Test(unittest.TestCase):
                 self.assertGreater(saved['backoff'], 0)
                 self.assertGreater(saved['not_before'], NOW)
                 if status == 403:
-                    self.assertEqual(saved['backoff_kind'], 'rate')
+                    self.assertNotEqual(saved.get('backoff_kind'), 'rate')
                 (self.root / writer.FETCH_WAITS).unlink()
 
     def test_switch_off_plain_403_keeps_legacy_classification(self):
@@ -1647,7 +1647,7 @@ python3() { printf '%s\\n' "$5" > "$ROOT/selected"; }
                     self.assertEqual((self.root / name).exists(), switch != '1')
 
     def test_git_rate_limit_never_retries_or_falls_back_to_rest(self):
-        for diagnostic in (b'HTTP 429', 'fatal: returned error: 429', b'HTTP 403',
+        for diagnostic in (b'HTTP 429', 'fatal: returned error: 429', b'HTTP 403\nx-ratelimit-remaining: 0',
                            b'secondary rate limit', b'abuse detection'):
             with self.subTest(diagnostic=diagnostic):
                 failure = mirror.GitFailure(128, ['git', 'ls-remote'], stderr=diagnostic)

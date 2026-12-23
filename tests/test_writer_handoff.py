@@ -25,7 +25,7 @@ class HandoffTest(unittest.TestCase):
         self.producer, self.consumer = self.root / 'producer', self.root / 'consumer'
         self.spool = self.root / 'spool'
         self.environment = patch.dict(os.environ, {
-            'OMA_PUBLISHER_MIRROR': '1', 'OMA_LANE_OBJECT_DIR': str(self.spool),
+            'OMA_PUBLISHER_MIRROR': '1', 'OMA_PUBLISHER_TURN_BYTES': '', 'OMA_LANE_OBJECT_DIR': str(self.spool),
             'OMA_LANE_OBJECT_URL': str(self.spool), 'GIT_ALLOW_PROTOCOL': 'file', 'GIT_TERMINAL_PROMPT': '0',
             'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.test',
             'GIT_COMMITTER_NAME': 'Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.test'})
@@ -95,7 +95,7 @@ class HandoffTest(unittest.TestCase):
             if command[0] != 'aws':
                 return real_run(command, **kwargs)
             events.append('upload')
-            self.assertEqual(kwargs['timeout'], 300)
+            self.assertEqual(kwargs['timeout'], 1125)
             self.assertNotIn('object_pack', json.loads(self.request.read_text()))
             return subprocess.CompletedProcess(command, 0)
 

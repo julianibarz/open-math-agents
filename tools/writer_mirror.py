@@ -29,10 +29,26 @@ PREFIX = 'refs/oma-publisher/'
 REFS = ('refs/heads/main', 'refs/heads/merger-writer-receipts', 'refs/heads/merger-writer-owner')
 MAX_AGE = 6 * 3600
 USER_AGENT = 'oma-publisher/1 (+lefttosolve)'
+TURN_BYTES = 150_000_000
+TIMEOUT_BASE_BYTES = 40_000_000
 
 
 def enabled():
     return os.environ.get('OMA_PUBLISHER_MIRROR') == '1'
+
+
+def turn_timeout(seconds, byte_count=0):
+    """Mirror transfer budget, preserving the original seconds per 40 MB.
+
+    A zero (uncapped) turn still gets the default allowance; callers with a
+    known larger input can supply its size. Legacy timeouts stay unchanged.
+    """
+    if not enabled():
+        return seconds
+    value = os.environ.get('OMA_PUBLISHER_TURN_BYTES', '')
+    cap = int(value) if re.fullmatch(r'[0-9]{1,12}', value) else TURN_BYTES
+    size = max(TIMEOUT_BASE_BYTES, cap or TURN_BYTES, byte_count)
+    return (seconds * size + TIMEOUT_BASE_BYTES - 1) // TIMEOUT_BASE_BYTES
 
 
 class Hold(RuntimeError):
@@ -56,7 +72,7 @@ def rate_limited(returncode, stdout=None, stderr=None, *, status=None):
     """One opt-in classifier, before parsing or discarding any read attempt.
 
     Successful content is not a diagnostic unless it is an API/HTML error body.
-    Keep the existing conservative cooldown for explicit HTTP 403 statuses.
+    HTTP 403 alone is a permission error; require rate-specific evidence.
     """
     if not enabled():
         return False
@@ -66,9 +82,10 @@ def rate_limited(returncode, stdout=None, stderr=None, *, status=None):
     if not (returncode or status and status >= 400 or diagnostic
             or re.search(r'"(?:errors|message)"\s*:|^\s*<(?:html\b|!doctype html\b)', body, re.IGNORECASE)):
         return False
-    return bool(status in (403, 429) or re.search(
-        r'(?:HTTP(?:/\d(?:\.\d)?)?|returned error:)\s*(?:403|429)\b|'
-        r'(?:^|>)\s*(?:403|429)\b|rate[ _-]+limit|secondary[ _-]+(?:rate[ _-]+)?limit|'
+    return bool(status == 429 or re.search(
+        r'(?:HTTP(?:/\d(?:\.\d)?)?|returned error:)\s*429\b|'
+        r'(?:^|>)\s*429\b|x-ratelimit-remaining\s*:\s*0\s*$|'
+        r'rate[ _-]+limit|secondary[ _-]+(?:rate[ _-]+)?limit|'
         r'abuse[ _-]+(?:detection|limit)|too many requests|retry[ -]after',
         diagnostic + '\n' + body, re.IGNORECASE | re.MULTILINE))
 
@@ -83,7 +100,8 @@ def http_rate_limited(error):
     if not enabled():
         return False
     try:
-        diagnostic = str(error.headers or '') + '\n' + str(error.reason or '')
+        diagnostic = '\n'.join(f'{name}: {value}' for name, value in (error.headers or {}).items())
+        diagnostic += '\n' + str(error.reason or '')
         if rate_limited(1, stderr=diagnostic, status=error.code):
             return True
         return rate_limited(1, error.read(65536), diagnostic, status=error.code)

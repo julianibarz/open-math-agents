@@ -141,7 +141,7 @@ class PublisherR10Test(unittest.TestCase):
                 (self.root / writer.FETCH_WAITS).unlink(missing_ok=True)
                 blobs = {f'{n:040x}' for n in range(64)}
                 rows = [dict(lane='site', files=[dict(blob=b) for b in blobs])]
-                error = HTTPError('https://site.example/blob', status, 'fixture', {}, io.BytesIO())
+                error = HTTPError('https://site.example/blob', status, 'fixture', {'Retry-After': '300'}, io.BytesIO())
                 opened = Mock(side_effect=error)
                 with patch.dict(os.environ, OMA_SITE_BLOB_URL='https://site.example/{blob}',
                                 OMA_SITE_BLOB_WORKERS='1'), \

@@ -19,7 +19,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
 from urllib.parse import urlparse, unquote
 
-from writer_mirror import Hold, download, enabled, source
+from writer_mirror import Hold, download, enabled, source, turn_timeout
 
 OID = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
@@ -341,7 +341,7 @@ def validate_pack(repo, path):
             if len(result) > 128:
                 raise Hold('invalid pack index response')
 
-        _stream(repo, ['index-pack', '-o', index, path], output)
+        _stream(repo, ['index-pack', '-o', index, path], output, timeout=turn_timeout(180, size))
         pack_id = result.decode('ascii').strip()
         if not OID.fullmatch(pack_id):
             raise Hold('invalid pack index response')
@@ -360,7 +360,7 @@ def validate_pack(repo, path):
                 if seen > MAX_PACK_OBJECTS or expanded > MAX_EXPANDED_BYTES:
                     raise Hold('offered pack exceeds expanded bounds')
 
-        _lines(repo, ['verify-pack', '-v', index], record)
+        _lines(repo, ['verify-pack', '-v', index], record, timeout=turn_timeout(180, size))
         if seen != count:
             raise Hold('invalid offered pack object count')
     return pack_id, count
@@ -405,12 +405,13 @@ def upload_pack(path, digest):
             result = subprocess.run(
                 ['aws', '--endpoint-url', endpoint, 's3', 'cp', str(path),
                  f's3://{bucket}/{prefix}/{digest}.pack', '--only-show-errors'],
-                stdin=subprocess.DEVNULL, capture_output=True, timeout=300,
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=turn_timeout(300, Path(path).stat().st_size),
                 env={**os.environ, 'AWS_MAX_ATTEMPTS': '2', 'AWS_PAGER': ''})
             if result.returncode:
                 raise Hold('lane upload unavailable')
         with NamedTemporaryFile(dir=Path(path).parent, prefix='oma-handoff-readback-tmp') as check:
-            download(location + '/' + digest + '.pack', check.name, MAX_PACK_BYTES, digest, seconds=30)
+            download(location + '/' + digest + '.pack', check.name, MAX_PACK_BYTES, digest,
+                     seconds=turn_timeout(30, Path(path).stat().st_size))
     except Hold:
         raise
     except (OSError, subprocess.SubprocessError):
@@ -473,15 +474,17 @@ def offer_pack(repo, lane, head, request_file):
             oids.write(('\n'.join(sorted(objects)) + '\n').encode())
             oids.flush()
             oids.seek(0)
-            seen = 0
+            seen = expanded = 0
 
             def present(line):
-                nonlocal seen
+                nonlocal seen, expanded
                 seen += 1
                 if line.endswith(' missing') or seen > len(objects):
                     raise Hold('offered object is not locally available')
+                expanded += int(line.split()[-1])
 
-            _lines(repo, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], present, stdin=oids)
+            _lines(repo, ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], present, stdin=oids,
+                   timeout=turn_timeout(180))
             if seen != len(objects):
                 raise Hold('offered object is not locally available')
             oids.seek(0)
@@ -496,7 +499,7 @@ def offer_pack(repo, lane, head, request_file):
                 packed.write(chunk)
 
             _stream(repo, ['pack-objects', '--stdout', '--threads=1', '--window-memory=32m'],
-                    save, stdin=oids, timeout=300)
+                    save, stdin=oids, timeout=turn_timeout(300, expanded))
             packed.flush()
             validate_pack(repo, packed.name)
             with open(packed.name, 'rb') as handle:
@@ -545,13 +548,14 @@ def hydrate_packs(repo, rows):
             # Reserve a bounded download/index workspace before reading the pack.
             check_repo_capacity(repo, MAX_PACK_BYTES + MAX_PACK_OBJECTS * 32 + 4096, 2, 1)
             with NamedTemporaryFile(dir=gitdir, prefix='oma-handoff-download-tmp') as temporary:
-                download(url, temporary.name, MAX_PACK_BYTES, digest, seconds=30)
+                download(url, temporary.name, MAX_PACK_BYTES, digest, seconds=turn_timeout(30))
                 pack_id, count = validate_pack(repo, temporary.name)
                 target = gitdir / 'objects/pack' / ('pack-' + pack_id + '.pack')
                 if not target.exists():
                     check_repo_capacity(repo, Path(temporary.name).stat().st_size + 4096 + count * 32, 2, 1)
                     with open(temporary.name, 'rb') as handle:
-                        _stream(repo, ['index-pack', '--stdin'], lambda chunk: None, stdin=handle)
+                        _stream(repo, ['index-pack', '--stdin'], lambda chunk: None, stdin=handle,
+                                timeout=turn_timeout(180, Path(temporary.name).stat().st_size))
             marker.write_text(pack_id + '\n')
 
 
