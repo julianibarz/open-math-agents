@@ -9,6 +9,7 @@ HEADS_STATE=/var/lib/oma-heads/state.sqlite3, HEADS_OUT=/var/lib/oma-heads-publi
 (output directory), HEADS_TOKEN_FILE=/etc/lts/github-rest.token,
 HEADS_INTERVAL=240, HEADS_REST_MAX_PER_HOUR=800 (hard ceiling 1000),
 HEADS_REST_REMAINING_FLOOR=500, HEADS_GRAPHQL_MAX_PER_HOUR=5000,
+HEADS_INDEX_LAG=60 (seconds; watermark overlap is at least lag + margin),
 GITHUB_API_URL=https://api.github.com. The single-line token file is reread
 every cycle and once on a 401; credentials stay in memory, never in children.
 
@@ -46,8 +47,11 @@ except ImportError:
 
 OVERLAP = 120
 FULL_INTERVAL = 86400
+FULL_RETRY_INTERVAL = 3600
 FULL_MAX_AGE = 6 * 3600
+BOOT_RESUME_MAX_AGE = 30 * 60
 MAX_TAIL_PASSES = 3
+FULL_CHUNK_PAGES = 100
 MAX_CLOCK_SKEW = 60
 TIMESTAMP_MARGIN = 2  # Date and updated_at have one-second granularity.
 MAX_BYTES = 32_000_000  # Match writer_mirror.download, not 32 MiB.
@@ -84,6 +88,7 @@ class Config:
     graphql_max: int = 5000
     token_file: Path = Path('/etc/lts/github-rest.token')
     rest_floor: int = 500
+    index_lag: float = 60.0
 
     def __post_init__(self):
         self.state, self.out = Path(self.state), Path(self.out)
@@ -93,6 +98,7 @@ class Config:
         if (not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', self.repo)
                 or self.interval <= 0 or min(self.rest_max, self.graphql_max) < 0
                 or self.rest_max > 1000 or self.rest_floor < 500
+                or not math.isfinite(self.index_lag) or self.index_lag < 0
                 or parsed.username or parsed.password or parsed.query or parsed.fragment
                 or not parsed.hostname
                 or (parsed.scheme != 'https' and not (
@@ -105,6 +111,10 @@ class Config:
     def output_file(self):
         return self.out / 'heads.json'
 
+    @property
+    def overlap(self):
+        return max(OVERLAP, self.index_lag + TIMESTAMP_MARGIN)
+
     @classmethod
     def from_env(cls):
         return cls(os.environ.get('HEADS_REPO', ''),
@@ -115,7 +125,8 @@ class Config:
                    int(os.environ.get('HEADS_REST_MAX_PER_HOUR', '800')),
                    int(os.environ.get('HEADS_GRAPHQL_MAX_PER_HOUR', '5000')),
                    Path(os.environ.get('HEADS_TOKEN_FILE', '/etc/lts/github-rest.token')),
-                   int(os.environ.get('HEADS_REST_REMAINING_FLOOR', '500')))
+                   int(os.environ.get('HEADS_REST_REMAINING_FLOOR', '500')),
+                   float(os.environ.get('HEADS_INDEX_LAG', '60')))
 
 
 @contextmanager
@@ -212,6 +223,8 @@ class State:
                 if isinstance(full, dict) and full.get('mode') == 'rest':
                     meta['full'] = None
                     meta['last_full'] = 0.0
+                    # Discarding an invalid checkpoint permits a replacement.
+                    meta['full_not_before'] = 0.0
                     self.db.execute('DELETE FROM shadow')
                 elif isinstance(full, dict):
                     full.pop('mode', None)
@@ -223,17 +236,18 @@ class State:
         row = self.db.execute('SELECT data FROM meta WHERE id=1').fetchone()
         if not row:
             return dict(baseline=False, published=False, watermark=0.0, last_full=0.0, degraded=0,
-                        full=None, main_tip=None, started=None, observed=None)
+                        full=None, full_not_before=0.0, main_tip=None, started=None, observed=None)
         data = json.loads(row[0])
         if isinstance(data, dict):
             # Legacy state records completed scans, not successful publication.
             # Conservatively reconcile once rather than infer a published file.
             data.setdefault('published', False)
+            data.setdefault('full_not_before', 0.0)
         if (not isinstance(data, dict) or type(data['baseline']) is not bool
                 or type(data['published']) is not bool
                 or type(data['degraded']) is not int or data['degraded'] < 0
                 or not all(isinstance(data[k], (int, float)) and math.isfinite(data[k])
-                           for k in ('watermark', 'last_full'))
+                           for k in ('watermark', 'last_full', 'full_not_before'))
                 or not all(data[k] is None or (isinstance(data[k], (int, float))
                            and math.isfinite(data[k])) for k in ('started', 'observed'))
                 or (data['main_tip'] is not None and not OID.fullmatch(str(data['main_tip'])))
@@ -319,9 +333,18 @@ class State:
             self.db.execute('INSERT OR REPLACE INTO meta VALUES (1, ?)', (json.dumps(self.meta),))
 
     def begin_full(self, started, cutoff):
+        # Count starts, not completions. Persist on the same monotonic clock
+        # as request budgets; failures/restarts cannot renew this allowance.
+        # A valid checkpoint resumes without passing through this gate.
+        with self.db:
+            elapsed = self.logical_now()
+        if elapsed < self.meta['full_not_before']:
+            return False
+        self.meta['full_not_before'] = elapsed + FULL_RETRY_INTERVAL
         self.meta['full'] = dict(started=started, cutoff=cutoff, clock='server-monotonic',
                                  cursor=None, done=False)
         self.save({}, 'shadow')
+        return True
 
     def acquire(self, kind):
         cap = min(1000, self.config.rest_max) if kind == 'rest' else self.config.graphql_max
@@ -353,6 +376,13 @@ class State:
             until = self.logical_now() + max(0, seconds)
             self.db.execute('''INSERT INTO backoff VALUES (?,?)
                 ON CONFLICT(kind) DO UPDATE SET until=max(until,excluded.until)''', (kind, until))
+
+    def backoff_remaining(self, kind=None):
+        with self.db:
+            elapsed = self.logical_now()
+            until = self.db.execute('SELECT max(until) FROM backoff WHERE ? IS NULL OR kind=?',
+                                    (kind, kind)).fetchone()[0]
+        return max(0, (until or 0) - elapsed)
 
     def close(self):
         self.db.close()
@@ -429,6 +459,7 @@ class API:
         # Process-local only: a restart must obtain a new Date/monotonic pair.
         self.anchor = None
         self.anchor_rtt = 0.0
+        self.deadline = None
 
     def server_now(self, tick=None):
         if self.anchor is None:
@@ -449,6 +480,8 @@ class API:
         # Both attempts consume the same durable budget. Only one 401 retry is
         # allowed per cycle, even if several endpoints reject the credential.
         while True:
+            if self.deadline is not None and self.monotonic() >= self.deadline:
+                raise Gap('reconcile chunk time exhausted')
             credential = self.auth.get()
             receipt = self.state.acquire(kind)
             transport_failed = False
@@ -491,7 +524,7 @@ class API:
                 elif self.anchor is not None:
                     try:
                         predicted = self.server_now(received)
-                        if abs(server_time - predicted) > rtt + TIMESTAMP_MARGIN:
+                        if abs(server_time - predicted) > self.anchor_rtt + rtt + TIMESTAMP_MARGIN:
                             timing_error = 'API clock anomaly'
                     except Gap as error:
                         timing_error = str(error)
@@ -538,6 +571,9 @@ class API:
             if delay > 0:
                 self.state.defer(kind, delay)
             if timing_error:
+                if timing_error == 'API clock anomaly':
+                    self.anchor = None
+                    self.anchor_rtt = 0.0
                 raise Gap(timing_error)
             if invalid_timing:
                 raise Gap('invalid API timing headers')
@@ -586,9 +622,9 @@ class API:
             raise Gap('main ref unavailable')
         return tip
 
-    def pulls(self, page):
+    def pulls(self, page, per_page=100):
         path = self.repo_path + '/pulls'
-        params = dict(state='all', sort='updated', direction='desc', per_page=100, page=page)
+        params = dict(state='all', sort='updated', direction='desc', per_page=per_page, page=page)
         data, headers = self.request('GET', path + '?' + urlencode(params))
         if not isinstance(data, list):
             raise Gap('invalid pulls page')
@@ -674,12 +710,15 @@ def atomic_publish(path, document):
 
 
 class Producer:
-    def __init__(self, config, transport=None, auth=None, clock=time.time, monotonic=time.monotonic):
+    def __init__(self, config, transport=None, auth=None, clock=time.time, monotonic=time.monotonic,
+                 wait=time.sleep):
         self.config, self.clock = config, clock
+        self.wait = wait
         self.state = State(config, clock, monotonic)
         self.api = API(config, self.state, transport, auth, clock, monotonic)
         self.last_error = None
         self.publish_error = None
+        self.boundary_stats = dict(attempts=0, resolved=0, uncovered=0)
 
     def apply_rest(self, rows, observations, raw):
         n = number_of(raw)
@@ -709,26 +748,33 @@ class Producer:
             raise Gap('unknown pull request state')
         return updated
 
-    def read_page(self, rows, observations, number, pass_boundary, ceiling=None):
+    def read_page(self, rows, observations, number, pass_boundary, ceiling=None, per_page=None):
         # pass_boundary is the fixed start of THIS pass, already reduced by
         # the anchor's RTT/granularity margin, not its older coverage cutoff.
         # ceiling carries the preceding page's last in-order timestamp.
         raw_rows = None
         try:
-            raw_rows, next_page = self.api.pulls(number)
+            raw_rows, next_page = (self.api.pulls(number) if per_page is None
+                                   else self.api.pulls(number, per_page=per_page))
+            previous = observations.copy()
             updates = [self.apply_rest(rows, observations, raw) for raw in raw_rows]
             if (any(value is None for value in updates)
                     or len({raw['number'] for raw in raw_rows}) != len(raw_rows)):
                 raise Gap('pulls page has no ordered update boundary')
             ordered = []
-            for updated in updates:
+            for raw, updated in zip(raw_rows, updates):
+                seen = previous.get(raw['number'])
+                if seen is not None and updated < seen:
+                    raise Gap('pull request update moved backwards')
                 if ceiling is None or updated <= ceiling:
                     ordered.append(updated)
                     ceiling = updated
-                elif updated < pass_boundary:
+                elif updated < pass_boundary - self.config.index_lag and (seen is None or ordered):
                     raise Gap('pulls page has no ordered update boundary')
-                # A recent update can lag in GitHub's sort index. Apply it
+                # A payload within L of this pass can lag in GitHub's sort
+                # index even when updated before the pass started. Apply it
                 # normally, but do not let it reset the descending boundary.
+                # Offset shifts can also repeat already observed older rows.
                 # Compare subsequent rows with the last IN-ORDER row as well.
             if raw_rows and not ordered:
                 raise Gap('pulls page has no ordered update boundary')
@@ -751,91 +797,248 @@ class Producer:
 
     @staticmethod
     def membership(raw_rows):
-        return {(raw['number'], raw['updated_at']) for raw in raw_rows}
+        return {raw['number']: timestamp(raw['updated_at']) for raw in raw_rows}
 
-    def scan_pass(self, rows, observations, cutoff, pass_boundary):
+    @staticmethod
+    def missing_members(before, after, missing):
+        for n, updated in before.items():
+            if n not in after:
+                missing[n] = max(missing.get(n, float('-inf')), updated)
+            elif after[n] < updated:
+                raise Gap('pull request update moved backwards')
+
+    @staticmethod
+    def unresolved(missing, observations):
+        # Earlier observations at the missing timestamp do not resolve a
+        # later disappearance. A subsequent read at that timestamp does (see
+        # clear_seen); a newer observation from any part of this catch-up also
+        # explains the move. Never use baseline/shadow rows as evidence.
+        return any(observations.get(n, float('-inf')) <= updated
+                   for n, updated in missing.items())
+
+    @staticmethod
+    def clear_seen(missing, members):
+        for n, updated in members.items():
+            if n in missing and updated >= missing[n]:
+                del missing[n]
+
+    def cover_tie(self, rows, observations, tied_at, positions, pass_boundary, missing):
+        # Positions select a promising window only; shifts and changing tie
+        # order cannot certify it. Certification requires the ENTIRE tie in
+        # ONE response, bounded on both sides by strict timestamp witnesses
+        # (or the beginning/end of the collection). Never add per-page minima.
+        first, last = min(positions), max(positions)
+        candidates = []
+        for size in range(1, 100):
+            page = first // size + 1
+            start, end = (page - 1) * size, page * size
+            if start <= first and last < end:
+                margin = min(first - start if start else size, end - last - 1)
+                candidates.append((margin, size, page))
+        if not candidates:
+            raise Gap('unstable timestamp tie membership')
+        _, size, page = max(candidates)
+        raw, updates, next_page, _ = self.read_page(
+            rows, observations, page, pass_boundary, per_page=size)
+        indices = [i for i, updated in enumerate(updates) if updated == tied_at]
+        if not indices:
+            raise Gap('unstable timestamp tie membership')
+        left, right = indices[0], indices[-1]
+        # Recent payload spikes can still have an old sort key. Such a spike
+        # cannot witness the left edge of a historical tie.
+        before = (page == 1 or any(tied_at < t < pass_boundary - self.config.index_lag
+                                  for t in updates[:left]))
+        after = next_page is None or any(t < tied_at for t in updates[right + 1:])
+        if not before or not after:
+            raise Gap('unstable timestamp tie membership')
+        self.clear_seen(missing, self.membership(raw))
+
+    def cover_boundary(self, rows, observations, upper, lower, first, last,
+                       pass_boundary, missing):
+        # The adjacent pages only bound the possible hidden sort keys; they
+        # cannot certify membership. One shifted response must cover the
+        # entire CLOSED timestamp interval, with strict non-lagged witnesses
+        # outside it (or the collection's beginning/end). This also works
+        # after the lagged row indexes and moves out of its old position.
+        self.boundary_stats['attempts'] += 1
+        candidates = []
+        for size in range(1, 100):
+            page = first // size + 1
+            start, end = (page - 1) * size, page * size
+            if last < end:
+                margin = min(first - start if start else size, end - last - 1)
+                candidates.append((margin, size, page))
+        if candidates:
+            _, size, page = max(candidates)
+            raw, _, next_page, ordered = self.read_page(
+                rows, observations, page, pass_boundary, per_page=size)
+            stable = [t for t in ordered if t < pass_boundary - self.config.index_lag]
+            before = page == 1 or any(t > upper for t in stable)
+            after = next_page is None or any(t < lower for t in stable)
+            if before and after:
+                self.clear_seen(missing, self.membership(raw))
+                self.boundary_stats['resolved'] += 1
+                return
+        self.boundary_stats['uncovered'] += 1
+        raise Gap('uncertain lagged page boundary')
+
+    def check_page_boundary(self, rows, observations, number, result, pass_boundary,
+                            page_width, missing, ceiling=None):
+        _, updates, next_page, ordered = result
+        lag_floor = pass_boundary - self.config.index_lag
+        stable = [(i, t) for i, t in enumerate(updates) if t < lag_floor and t in ordered]
+        offset = (number - 1) * page_width
+        if updates and number > 1 and (updates[0] != ordered[0] or updates[0] >= lag_floor):
+            upper = ceiling if ceiling is not None and ceiling < lag_floor else float('inf')
+            lower = stable[0][1] if stable else float('-inf')
+            last = offset + (stable[0][0] if stable else len(updates) - 1)
+            self.cover_boundary(rows, observations, upper, lower, offset - 1, last,
+                                pass_boundary, missing)
+        if updates and next_page is not None and (
+                updates[-1] != ordered[-1] or updates[-1] >= lag_floor):
+            # Read the other side even at a cutoff stop. Its first stable
+            # timestamp bounds the hidden interval; it is not itself proof.
+            right, right_updates, _, right_ordered = self.read_page(
+                rows, observations, next_page, pass_boundary, ordered[-1])
+            self.clear_seen(missing, self.membership(right))
+            right_stable = [(i, t) for i, t in enumerate(right_updates)
+                            if t < lag_floor and t in right_ordered]
+            upper = stable[-1][1] if stable else float('inf')
+            lower = right_stable[0][1] if right_stable else float('-inf')
+            first = offset + (stable[-1][0] if stable else 0)
+            last = offset + page_width + (right_stable[0][0] if right_stable
+                                          else max(0, len(right_updates) - 1))
+            self.cover_boundary(rows, observations, upper, lower, first, last,
+                                pass_boundary, missing)
+
+    def scan_pass(self, rows, observations, cutoff, pass_boundary, missing=None):
         page, previous = 1, None
+        own_missing = missing is None
+        if missing is None:
+            missing = {}
+        tie_positions, split_ties = {}, set()
+        page_width = None
 
         def read_page(number, ceiling):
-            return self.read_page(rows, observations, number, pass_boundary, ceiling)
+            nonlocal page_width
+            result = self.read_page(rows, observations, number, pass_boundary, ceiling)
+            if page_width is None:
+                page_width = len(result[0]) or 100
+            # Includes tie rereads and pages that stop at the cutoff.
+            self.check_page_boundary(rows, observations, number, result, pass_boundary,
+                                     page_width, missing, ceiling)
+            self.clear_seen(missing, self.membership(result[0]))
+            for i, updated in enumerate(result[1]):
+                tie_positions.setdefault(updated, set()).add((number - 1) * page_width + i)
+            return result
 
-        # An overlapping singleton can be caused by a row jumping ahead of the
-        # cursor. Repeated members in a larger tie group cannot prove coverage.
-        members, tie_members, repeated = {}, {}, set()
         while page is not None:
             ceiling = previous[4][-1] if previous is not None else None
             raw_rows, updates, next_page, ordered = read_page(page, ceiling)
-            for raw, updated in zip(raw_rows, updates):
-                n = raw['number']
-                if n in members:
-                    # A timestamp change must not disguise a repeated PR as
-                    # a new member while another row slips behind the cursor.
-                    if members[n] != updated:
-                        raise Gap('repeated pull request moved across pages')
-                    repeated.add(n)
-                members[n] = updated
-                tie_members.setdefault(updated, set()).add(n)
             if previous is not None and ordered and previous[4][-1] == ordered[0]:
-                prior_page, prior_rows, prior_updates, prior_next, _, prior_ceiling = previous
+                prior_page, prior_rows, prior_updates, _, _, prior_ceiling = previous
                 tied_at = ordered[0]
+                split_ties.add(tied_at)
 
                 def tie_ids(raw, times):
                     return {r['number'] for r, t in zip(raw, times) if t == tied_at}
 
-                before = (tie_ids(prior_rows, prior_updates), tie_ids(raw_rows, updates))
+                prior_left = tie_ids(prior_rows, prior_updates)
+                prior_right = tie_ids(raw_rows, updates)
+                before = prior_left | prior_right
                 # Offset pagination has no number tiebreaker. Re-read BOTH
                 # sides of a split tie before certifying its membership.
-                left, left_updates, left_next, left_ordered = read_page(prior_page, prior_ceiling)
-                if not left_ordered:
-                    raise Gap('unstable timestamp tie membership')
-                right, right_updates, right_next, _ = read_page(page, left_ordered[-1])
-                after = (tie_ids(left, left_updates), tie_ids(right, right_updates))
-                union = before[0] | before[1]
-                if (left_next != prior_next or right_next != next_page
-                        or union != after[0] | after[1]
-                        or after[0] & after[1]
-                        or (len(union) > 1 and before != after)):
-                    raise Gap('unstable timestamp tie membership')
-            if any(len(tie_members[members[n]]) > 1 for n in repeated):
-                raise Gap('unstable timestamp tie membership')
+                left, left_updates, _, left_ordered = read_page(prior_page, prior_ceiling)
+                ceiling = left_ordered[-1] if left_ordered else prior_ceiling
+                right, right_updates, right_next, right_ordered = read_page(
+                    page, ceiling)
+                after = self.membership(left)
+                for n, updated in self.membership(right).items():
+                    after[n] = max(after.get(n, float('-inf')), updated)
+                self.missing_members(dict.fromkeys(before, tied_at),
+                                     after, missing)
+                # Continue from the reread's boundary, including any new page.
+                raw_rows, updates, next_page, ordered = right, right_updates, right_next, right_ordered
             oldest = ordered[-1] if ordered else float('-inf')
             if next_page is None or oldest < cutoff:
+                for tied_at in sorted(split_ties, reverse=True):
+                    self.cover_tie(rows, observations, tied_at, tie_positions[tied_at],
+                                   pass_boundary, missing)
+                if own_missing and self.unresolved(missing, observations):
+                    raise Gap('unstable timestamp tie membership')
                 return page, raw_rows, oldest, next_page
             previous = (page, raw_rows, updates, next_page, ordered, ceiling)
             page = next_page
 
     def incremental(self, rows, cutoff, first_boundary):
-        observations = {}
+        observations, missing = {}, {}
         if cutoff > first_boundary:
             raise Gap('pulls cutoff is in the future')
-        self.scan_pass(rows, observations, cutoff, first_boundary)
+        pass_tick = self.api.monotonic()
+        self.scan_pass(rows, observations, cutoff, first_boundary, missing)
         # A row updated during the descending pass may move ahead of its
         # cursor, hiding even a pre-cutoff change to a cached head. Sweep from
         # the top back to the PREVIOUS pass's start, retaining current values
         # even when their updated_at is newer than the first list_started_at.
         boundary = first_boundary
         for _ in range(MAX_TAIL_PASSES):
+            # Let the index expose changes through the preceding pass start.
+            # Use elapsed time, independent of Date rounding/anchor refreshes.
+            remaining = pass_tick + self.config.index_lag - self.api.monotonic()
+            if (self.api.deadline is not None
+                    and self.api.monotonic() + max(0, remaining) >= self.api.deadline):
+                raise Gap('reconcile chunk time exhausted')
+            if remaining > 0 and self.wait(remaining):
+                raise Gap('heads producer stopping')
+            if self.api.monotonic() < pass_tick + self.config.index_lag:
+                raise Gap('index lag wait interrupted')
+            pass_tick = self.api.monotonic()
             # A growing RTT margin may move cutoff backwards. It must never
-            # reclassify an inversion older than an earlier pass as live.
+            # move the allowed inversion window behind an earlier pass's.
             tail_boundary = max(boundary, self.api.cutoff())
+            coverage = boundary - self.config.index_lag
             page, raw_rows, oldest, next_page = self.scan_pass(
-                rows, observations, boundary, tail_boundary)
-            # Only a SINGLE page crossing the previous start (in GitHub time,
-            # minus RTT/granularity margin) can cover all jumps. Immediately
-            # reread that same page to verify its (number, updated_at) members.
-            # Empty pages have an empty membership and a vacuous old boundary.
-            if page == 1 and oldest < boundary:
-                check, _, check_next, _ = self.read_page(rows, observations, 1, tail_boundary)
-                if self.membership(raw_rows) == self.membership(check) and next_page == check_next:
-                    return first_boundary - OVERLAP
+                rows, observations, coverage, tail_boundary, missing)
+            # Only a SINGLE page crossing the previous start minus lag and
+            # RTT/granularity margin can cover that earlier window. Immediately
+            # reread that same page. Both reads must cross the boundary. Rows
+            # below it are only boundary witnesses: new head entries may push
+            # them off page 1 without leaving a gap in this tail's interval.
+            if page == 1 and oldest < coverage:
+                result = self.read_page(rows, observations, 1, tail_boundary)
+                check, updates, check_next, check_ordered = result
+                self.clear_seen(missing, self.membership(check))
+                if (check_ordered[-1] if check_ordered else float('-inf')) < coverage:
+                    self.check_page_boundary(rows, observations, 1, result, tail_boundary,
+                                             len(check) or 100, missing)
+                    # Only the in-order prefix witnesses this coverage window.
+                    # Lagged payloads below its boundary can be pushed off the
+                    # page by new entries without a gap in covered sort slots.
+                    covered = {}
+                    for raw in raw_rows:
+                        updated = timestamp(raw['updated_at'])
+                        if updated < coverage:
+                            break
+                        covered[raw['number']] = updated
+                    self.missing_members(covered, self.membership(check), missing)
+                    if not self.unresolved(missing, observations):
+                        # Coverage belongs to the preceding pass, whose fixed
+                        # boundary already includes RTT/granularity margin.
+                        # Completion time cannot certify changes after this C.
+                        return first_boundary - self.config.overlap, coverage
             boundary = tail_boundary
+        if self.unresolved(missing, observations):
+            raise Gap('unstable timestamp tie membership')
         raise Gap('pulls tail did not settle')
 
-    def full_pages(self):
+    def full_pages(self, max_pages=None):
         state = self.state
         progress = state.meta['full']
         rows = state.rows('shadow')
+        count = 0
         while not progress['done']:
+            if max_pages is not None and count >= max_pages:
+                break
             changed = set()
             selection = '''pullRequests(states:OPEN, orderBy:{field:CREATED_AT,direction:ASC},
                 first:100, after:$cursor){nodes{number headRefOid baseRefName
@@ -867,6 +1070,7 @@ class Producer:
             progress['cursor'], progress['done'] = cursor, not page['hasNextPage']
             # Page and shadow are one SQLite transaction. A restart resumes here.
             state.save_page(rows, changed)
+            count += 1
         return rows
 
     def cycle(self):
@@ -875,6 +1079,18 @@ class Producer:
         complete = False
         self.last_error = None
         self.publish_error = None
+        self.reconcile_error = None
+        self.boundary_stats = dict(attempts=0, resolved=0, uncovered=0)
+        cycle_tick = self.api.monotonic()
+        self.api.deadline = None
+        document = None
+        # A long-lived run must measure a fresh server clock every cycle.
+        self.api.anchor = None
+        self.api.anchor_rtt = 0.0
+        # Diagnostic attempt times are independent of retained publication
+        # evidence and cover failures before the first successful API response.
+        meta.update(attempt_started=self.clock(), attempt_finished=None)
+        state.save()
         rows = state.rows('active')
         try:
             self.api.auth.begin_cycle()
@@ -886,43 +1102,83 @@ class Producer:
             # Validate the server clock BEFORE creating a durable checkpoint.
             # Old checkpoints can predate this ordering (or a clock repair).
             progress = meta['full']
-            # The consumer checks freshness against local wall time. Require
-            # freshness on both clocks within the allowed server/local skew.
-            stale = (meta['observed'] is None
-                     or max(now, self.clock()) - meta['observed'] > HeadIndex.max_age())
-            if ((progress is not None and (progress.get('clock') != 'server-monotonic'
-                                          or progress.get('cutoff') is None
-                                          or progress['started'] > now
-                                          or now - progress['started'] > FULL_MAX_AGE))
-                    or (progress is None and (not meta['baseline'] or not meta['published']
-                                               or stale or meta['degraded'] > 3
-                                               or now - meta['last_full'] >= FULL_INTERVAL))):
-                state.begin_full(started, started - OVERLAP)
+            invalid_checkpoint = (progress is not None and (
+                progress.get('clock') != 'server-monotonic'
+                or progress.get('cutoff') is None
+                or progress['started'] > now
+                or now - progress['started'] >= (
+                    FULL_MAX_AGE if meta['published'] else BOOT_RESUME_MAX_AGE)))
+            invalid_baseline = not meta['baseline'] or not meta['published']
+            if invalid_checkpoint:
+                meta['full'] = None
+                state.save({}, 'shadow')
+            if (invalid_checkpoint
+                    or (progress is None and (invalid_baseline
+                                              or meta['degraded'] > 3
+                                              or now - meta['last_full'] >= FULL_INTERVAL))):
+                began = state.begin_full(started, started - self.config.overlap)
+                if not began and invalid_baseline:
+                    raise Gap('full reconcile cooldown active')
+            # Expired observations still have a valid historical baseline.
+            # REST catch-up from W re-certifies C, including while a requested
+            # full reconcile is deferred by the durable start cooldown.
             if meta['main_tip'] is None:
                 # BOOT can publish an incomplete empty snapshot; never refresh
                 # its observation timestamps until a complete scan succeeds.
                 meta.update(main_tip=main_tip, started=started, observed=started)
-            if meta['full'] is not None:
+            if invalid_baseline and meta['full'] is not None:
                 # A failed REST tail leaves done=True and all GraphQL rows in
-                # shadow. Resume from that checkpoint's coverage cutoff even
-                # if the last published observation has since expired.
+                # shadow. Resume age belongs to this reconciliation, never
+                # the retained publication observation. REST covers its gap.
                 rows = self.full_pages()
                 cutoff = meta['full']['cutoff']
                 main_tip = self.api.main_tip()
             else:
-                cutoff = meta['watermark'] - OVERLAP
+                cutoff = meta['watermark'] - self.config.overlap
             started = self.api.cutoff()
-            watermark = self.incremental(rows, cutoff, started)
-            observed = self.api.server_now()
-            if not meta['watermark'] <= started <= observed:
+            watermark, observed = self.incremental(rows, cutoff, started)
+            completed = self.api.server_now()
+            # The logical list start includes the lag lookback when C falls
+            # before the first pass. Keep the overlap watermark unchanged;
+            # rows newer than it must still HOLD in the consumer.
+            started = min(started, observed)
+            if not meta['watermark'] <= started <= observed <= completed:
                 raise Gap('API clock moved backwards')
-            if meta['full'] is not None:
-                meta['last_full'] = observed
+            if invalid_baseline and meta['full'] is not None:
+                meta['last_full'] = completed
                 meta['full'] = None
             meta.update(baseline=True, degraded=0, watermark=max(meta['watermark'], watermark),
                         started=started, observed=observed, main_tip=main_tip)
             state.save(rows)
             complete = True
+            if not invalid_baseline:
+                # Publish active REST coverage BEFORE any shadow work. An
+                # unavailable GraphQL service must never turn this into HOLD.
+                document = self.publish(rows, True)
+                if document is not None and meta['full'] is not None:
+                    # Leave room for a request already in flight (30 s timeout).
+                    self.api.deadline = cycle_tick + self.config.interval - 30
+                    try:
+                        shadow = self.full_pages(max_pages=FULL_CHUNK_PAGES)
+                        if meta['full']['done']:
+                            tip = self.api.main_tip()
+                            shadow_started = self.api.cutoff()
+                            watermark, observed = self.incremental(
+                                shadow, meta['full']['cutoff'], shadow_started)
+                            completed = self.api.server_now()
+                            shadow_started = min(shadow_started, observed)
+                            if not meta['watermark'] <= shadow_started <= observed <= completed:
+                                raise Gap('API clock moved backwards')
+                            meta.update(last_full=completed, full=None,
+                                        watermark=max(meta['watermark'], watermark),
+                                        started=shadow_started, observed=observed, main_tip=tip)
+                            state.save(shadow)
+                            document = self.publish(shadow, True) or document
+                    except (Gap, Hold) as error:
+                        self.reconcile_error = str(error)
+                        print('heads reconcile deferred: ' + self.reconcile_error,
+                              file=sys.stderr, flush=True)
+                        state.save()
         except (Gap, Hold) as error:
             self.last_error = str(error)
             # Emit the fixed, credential-free cycle reason BEFORE publication;
@@ -935,7 +1191,17 @@ class Producer:
             if not meta['baseline'] and meta['full'] is not None:
                 rows = state.rows('shadow')
         finally:
+            self.api.deadline = None
             self.api.auth.token = None
+            meta['attempt_finished'] = self.clock()
+            state.save()
+        if document is not None:
+            return document
+        return self.publish(rows, complete)
+
+    def publish(self, rows, complete):
+        state = self.state
+        meta = state.meta
         if meta['main_tip'] is None:
             return None
         # Failed requests on a fresh process may leave no anchor. Reusing the
@@ -985,15 +1251,25 @@ def main(argv=None):
             producer = Producer(config)
             stop = threading.Event()
             if args.mode == 'run':
+                producer.wait = stop.wait
                 signal.signal(signal.SIGTERM, lambda *_: stop.set())
                 signal.signal(signal.SIGINT, lambda *_: stop.set())
             try:
                 while not stop.is_set():
+                    if args.mode == 'run':
+                        kind = 'rest' if producer.state.meta['published'] else None
+                        delay = producer.state.backoff_remaining(kind)
+                        if delay > 0:
+                            if stop.wait(delay):
+                                break
+                            continue
                     started = time.monotonic()
                     document = producer.cycle()
                     if args.mode == 'once':
                         return 0 if document and document['complete'] else 1
-                    stop.wait(max(0, config.interval - (time.monotonic() - started)))
+                    stop.wait(max(0, config.interval - (time.monotonic() - started),
+                                  producer.state.backoff_remaining(
+                                      'rest' if producer.state.meta['published'] else None)))
             finally:
                 producer.state.close()
         return 0

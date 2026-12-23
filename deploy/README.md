@@ -63,41 +63,82 @@ by updated time descending, to catch moves, closes, merges, and reopens. A full
 reconcile runs on boot, daily, and after repeated degraded cycles using GraphQL
 `pullRequests(states:OPEN, orderBy:{field:CREATED_AT,direction:ASC})` with stable
 cursors and inline `headRefOid`, `baseRefName`, `author`, and `updatedAt`.
+Full-reconcile starts are separated by at least one monotonic hour, including
+after failures, stale observations, and restarts. While a required reconcile
+is cooling down, cycles hold (`complete=false`, or an expired prior file).
+Valid checkpoints resume without restarting GraphQL. Invalid/expired checkpoints
+and absent or unpublished baselines bypass this start guard; request budgets
+still apply. The cooldown is persisted independently of completion times.
 Reconcile pages and cursors persist together; a REST catch-up completes before
-promotion. Checkpoints older than six hours or ahead of the validated server
-clock restart the reconcile. Each accepted response anchors GitHub time to
+promotion. An unpublished checkpoint resumes while its own reconciliation start
+is less than 30 minutes old, independent of the retained publication observation
+or cutoff age. The REST catch-up from that cutoff covers the intervening gap.
+Published reconciliations retain the six-hour checkpoint ceiling. Future or
+legacy-clock checkpoints restart. Local `attempt_started`/`attempt_finished`
+timestamps are recorded separately on every attempt; they never refresh
+publication evidence. Run mode waits for durable backoffs, including on startup.
+Each accepted response anchors GitHub time to
 `(Date, monotonic time at receipt)`. Between responses, `server_now = Date +
 monotonic elapsed since receipt`. Each pass boundary captures `server_now - M`,
 where `M = 2 seconds + the anchoring request's monotonic RTT`; the two seconds
 cover whole-second Date/updated_at granularity. Refreshing the anchor never
 changes an already-captured boundary. A fresh Date differing from the previous
-anchor's prediction by more than that response's `RTT + 2 seconds` fails the
-cycle with a clock anomaly. The local wall clock is used only for the ±60-second
-Date sanity check, not scan boundaries or observation timestamps.
+anchor's prediction by more than `anchor RTT + response RTT + 2 seconds` fails
+the cycle with a clock anomaly and clears the anchor. Every cycle also clears
+the anchor, so a long-lived run remeasures the clock on its next request. The
+local wall clock is used for the ±60-second Date sanity check, diagnostic attempt
+times and publication freshness, not scan boundaries or observation timestamps.
 Full-reconcile cutoffs persist in GitHub time, marked `server-monotonic`;
 older checkpoints restart safely. The monotonic anchor is never persisted:
 every process restart obtains a fresh response before taking new boundaries.
 
 A REST row newer than the last in-order row is still applied if its timestamp
-is at or after this pass's fixed, margin-adjusted start: GitHub's sort index
-can lag a live payload update. Such rows do not reset the descending page
+is at or after this pass's fixed, margin-adjusted start minus `HEADS_INDEX_LAG`:
+GitHub's sort index can lag a payload updated before the pass began.
+Such rows do not reset the descending page
 boundary, but remain in all membership and tie checks. Historical inversions,
 invalid timestamps, and duplicate PR numbers fail closed. A `read_page` gap
 logs only the page number and `(number, updated_at)` pairs to stderr, redacting
 malformed fields; `rows: null` means the API did not return a usable page.
 
+A skipped payload at either side of a page boundary can hide a split tie even
+when the retained timestamps strictly descend. Page-edge timestamps within the
+pass's inclusive lag window are uncertain too. The nearest non-lagged timestamps
+on either side bound the possible hidden keys, including equality at both ends.
+For a trailing edge, read the next page even at a cutoff stop to obtain that bound.
+One bounded, shifted `per_page` request must then cover the entire timestamp
+interval with strict non-lagged witnesses on both sides, or the collection's
+beginning/end. Separate responses never jointly prove membership. This also
+resolves the old boundary if the lagged payload has since indexed and moved.
+If no bounded window covers the interval, hold with `uncertain lagged page boundary`.
+The check includes tie rereads, cutoff-crossing pages, and the certifying tail
+reread. Interior spikes enclosed by non-lagged rows remain acceptable.
+
 After the initial descending scan, at most three tail passes catch rows that
-moved ahead of the cursor. A tail certifies only if it reads **one page**, its
-oldest row is strictly older than the previous pass's GitHub-clock start minus
-M, and an immediate reread of that same first page has identical
-`(number, updated_at)` membership and pagination. An empty first page must also
-be reread empty. A multi-page tail can never certify, regardless of the newest
-timestamp it observed. A failed certificate starts another tail pass. On
-success, the proposed watermark is `GitHub-clock first-pass start - 120 seconds
-- M` (never decreasing the existing watermark). The published list start is
-the captured first-pass boundary; observation and generation times also use
-the server anchor. Incremental scans start from the existing GitHub-clock
-watermark minus the 120-second overlap.
+moved ahead of the cursor. `HEADS_INDEX_LAG` sets the assumed maximum sort-index
+lag L in seconds (default 60; finite and nonnegative). Before each tail, wait
+until at least L monotonic seconds after the previous pass started. Both
+certifying reads must cross the previous pass's fixed margin-adjusted boundary
+minus L, on page 1. A multi-page tail cannot certify. An immediate reread permits
+new/newer members and older boundary witnesses leaving the page, but every
+missing member within the coverage window needs a newer REST observation.
+Split-tie obligations must also be resolved. The overlap is
+`max(120, L + 2)` seconds; both the watermark retreat from the first-pass boundary
+and the next incremental scan's overlap use it. An interrupted lag wait holds.
+
+`heads_observed_at` is the certified coverage time C: the preceding pass's
+fixed boundary minus L (the boundary already subtracts RTT/granularity margin).
+It is not the completion or publication time. Every usable row must match its
+PR's true head and open state at C; changes in `(C, publication]` can be absent.
+`heads.json` is a planning hint: live GraphQL and the push lease independently
+bind at landing. Freshness expires 600 seconds after C, even if generated later.
+
+`list_started_at` is the earlier of the first pass's margin-adjusted boundary
+and C, including the lag lookback as needed. The watermark remains the first
+pass boundary minus overlap, so `watermark <= list_started_at <= C <= generated_at`.
+The consumer still requires `row.updated_at <= watermark`: recent observations
+are retained but held until a later certified cycle advances the watermark.
+This also prevents post-C payloads from becoming usable as evidence for C.
 
 After three unsuccessful tails, the cycle holds the watermark and publishes
 `complete=false`; the consumer holds. On a busy repository there may be no
@@ -108,13 +149,33 @@ ties also fail closed; split ties require rereading both pages and confirming
 membership. There is no REST full-reconcile fallback or per-PR GET. Rows contain
 only `number`, `state`, `head_sha`, `base_ref`, `author`, and `updated_at`.
 
-The deterministic offline load test uses 400 PRs, 100-row pages, whole-second
-timestamps, 250 ms per response, and Poisson arrivals at 10 updates/minute
-(seed 41). Across 120 cycles spaced 240 seconds apart, 120/120 certified, with
-six extra tail passes and zero held cycles; 4,774 updates produced an observed
-9.90 updates/minute. This describes that mock workload, not a production
-availability guarantee. A separate 200-PR busy-tail test holds after the bound
-even with stable page membership.
+The deterministic offline tests include a 400-PR immediate-index workload and
+a 49,000-open / 300,000-total PR workload with continuous traffic during GraphQL,
+REST, and waits: 600 updates/hour in expectation including 10–15-row bursts,
+200 closes/merges/hour, 500 new PRs/hour, 0.3–1 second request latency, 0.5% 502s,
+and sort-position delays uniform over 0–10 seconds with occasional 30 seconds.
+Payloads change immediately; sort positions change independently. The latter
+test reports cold boot and 100 incremental cycles (also breaking out the first
+50), exceeding six simulated hours. It checks every usable row against exact
+event history at C, and reports the fraction of current open heads usable,
+publication age of C, and allowed post-C differences separately.
+
+`python3 tests/simulate_heads_index.py --hours 30 --seeds 20 --jobs 8 --fast
+--output PATH` runs 320 offline scenarios: seeds 800–819, both `run` and fresh
+`once` processes, and independent 0%/0.5% 502s at a 240-second cadence. Traffic
+either sends 50% of updates and closes to PRs created in the last ten minutes,
+or sends all head updates to open PRs in the first 100 sort-index positions.
+Lag is uniform 0–10 seconds plus 2% at 30 seconds, or uniform 0–60 seconds.
+Every 30 minutes it also injects a payload update at alternating trailing and
+leading REST page edges, leaving the real sort key unchanged for five seconds.
+Each run includes cold boot and spans the daily reconcile interval. Every usable
+published row is checked against exact event history at C. Results include
+certification, expired-or-incomplete outage duration, failure streaks, reconcile
+starts, GraphQL/REST calls per day, injected boundary events, and boundary repair
+attempts/resolutions/uncovered holds. API failures during a repair remain API
+failures rather than uncovered holds. `--fast` caches immutable
+rows and skips fsync/output serialization; omit it for disk-backed verification.
+Use `--traffic` / `--lag` / `--mode` to select a subset of the matrix.
 
 The central REST allocation is **1,000 requests/hour shared with another
 service**. This producer defaults to **800/hour**, reserving 200 for that

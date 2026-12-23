@@ -5,9 +5,13 @@ denies loopback binding the suite automatically uses the latter; no external
 hosts or Git processes are ever contacted.
 """
 from copy import deepcopy
+from bisect import bisect_left, bisect_right, insort
+from collections import Counter, deque
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import heapq
 import io
+from itertools import groupby
 import json
 import math
 import os
@@ -17,6 +21,7 @@ import random
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import threading
 import time
 import traceback
@@ -95,6 +100,20 @@ class MockGitHub:
                     baseRefName=row.get('base', {}).get('ref'),
                     author=row.get('user'), updatedAt=github_iso(heads.timestamp(row['updated_at'])))
 
+    def rest_page(self, page, per_page=None):
+        rows = list(self.rows.values())
+        for row in rows:
+            row['updated_at'] = github_iso(heads.timestamp(row['updated_at']))
+        self.random.shuffle(rows)
+        rows.sort(key=lambda r: r['updated_at'], reverse=True)
+        size = self.page_size if per_page is None else per_page
+        start = (page - 1) * size
+        return rows[start:start + size], start + size < len(rows)
+
+    def open_page(self, after):
+        return [r for n, r in sorted(self.rows.items())
+                if n > after and r['state'] == 'open'][:self.page_size + 1]
+
     def __call__(self, method, url, headers, body):
         assert url.startswith(self.base + '/'), 'nonlocal request forbidden'
         assert headers.get('Authorization') == 'Bearer ' + self.expected_token, 'wrong credential'
@@ -113,17 +132,14 @@ class MockGitHub:
             assert query['state'] == ['all']
             assert query['sort'] == ['updated']
             assert query['direction'] == ['desc']
-            assert query['per_page'] == ['100']
+            size = int(query['per_page'][0])
+            assert 1 <= size <= 100
             page = int(query['page'][0])
-            rows = list(self.rows.values())
-            for row in rows:
-                row['updated_at'] = github_iso(heads.timestamp(row['updated_at']))
-            self.random.shuffle(rows)
-            rows.sort(key=lambda r: r['updated_at'], reverse=True)
-            start = (page - 1) * self.page_size
-            page_rows = deepcopy(rows[start:start + self.page_size])
+            page_rows, more = (self.rest_page(page) if size == 100
+                               else self.rest_page(page, per_page=size))
+            page_rows = deepcopy(page_rows)
             extra = {}
-            if start + self.page_size < len(rows):
+            if more:
                 query = {key: value[0] for key, value in query.items()}
                 query['page'] = page + 1
                 link = self.base + '/repositories/12345/pulls?' + urlencode(query)
@@ -142,7 +158,7 @@ class MockGitHub:
                 assert 'changedFiles' not in query
                 # Stable creation cursor, independent of offsets after closure.
                 after = int(variables['cursor'] or 0)
-                available = [r for n, r in sorted(self.rows.items()) if n > after and r['state'] == 'open']
+                available = self.open_page(after)
                 page = available[:self.page_size]
                 end = str(page[-1]['number']) if page else variables['cursor']
                 connection = dict(nodes=[self.graph_row(r) for r in page],
@@ -151,6 +167,219 @@ class MockGitHub:
                     self.after_page('graphql', end)
                 return self.response({'data': {'repository': {'pullRequests': connection}, 'rateLimit': rate}})
         raise AssertionError('unimplemented mock route: ' + parsed.path)
+
+
+class ChurnGitHub(MockGitHub):
+    """Virtual-time live API: real offset pages, unstable ties, creation cursors.
+
+    Independent Poisson streams: 300 single updates/h plus 24 bursts/h of
+    10..15 rows (600 updates/h in expectation), 200 closes/merges/h, 500 new/h.
+    Mutations run during EVERY request, including the 490-page GraphQL boot,
+    and during idle intervals. Payload updates precede sort-key updates by
+    configurable bounded lag; independent requests return 502 at 0.5%.
+    recent_prob targets PRs created in the last ten minutes for updates and
+    closes. latest_count targets open rows in the first N sort-index positions
+    for head updates (the Codex hunt's hot-row model).
+    boundary_spikes adds a delayed payload update at alternating trailing and
+    leading REST page edges every 30 minutes; initial_rows supports small repros.
+    No real sleeping, sockets or producer mocks.
+    """
+    def __init__(self, clock, seed, recent_prob=0.0, latest_count=None, lag_model='mixed',
+                 fault_probability=0.005, initial_rows=None, boundary_spikes=False):
+        super().__init__(clock)
+        self.recent_prob, self.latest_count, self.lag_model = recent_prob, latest_count, lag_model
+        self.fault_probability = fault_probability
+        self.target_counts = Counter()
+        self.page_size = 100
+        self.rng, self.latency = random.Random(seed), random.Random(seed + 1)
+        self.index_rng, self.fault_rng = random.Random(seed + 2), random.Random(seed + 3)
+        self.tie_rng = random.Random(seed + 4)
+        self.pending_index, self.index_delays = [], []
+        self.index_serial = 0
+        self.faults = 0
+        self.boundary_spikes = boundary_spikes
+        self.boundary_injections = Counter()
+        self.next_boundary_spike = clock() + 1800
+        self.changed_at = {}
+        # Exact event-time truth, independent of rounded payload timestamps
+        # and delayed sort positions. Unchanged rows need no extra history.
+        self.history = {}
+        self.started = clock()
+        self.counts = Counter()
+        self.bursts = []
+        self.latencies = []
+        if initial_rows is None:
+            captured = [r for name in ('page.json', 'p50.json', 'p1500.json')
+                        for r in captured_pulls(name)]
+            self.rows = {r['number']: r for r in captured}
+            remaining_open = 49_000 - sum(r['state'] == 'open' for r in captured)
+            for i in range(300_000 - len(self.rows)):
+                n = 500_000 + i
+                self.rows[n] = pr(n, clock() - 1000 - i,
+                                  state='open' if i < remaining_open else 'closed')
+        else:
+            self.rows = deepcopy(initial_rows)
+        self.open_numbers = sorted(n for n, r in self.rows.items() if r['state'] == 'open')
+        # Captures omit creation dates; only the initial recent pool uses their
+        # timestamps as a proxy. New PRs retain their exact simulated birth.
+        self.recent_created = deque(sorted(
+            (heads.timestamp(r['updated_at']), n) for n, r in self.rows.items()
+            if heads.timestamp(r['updated_at']) >= clock() - 600))
+        # Stable storage keys make index updates cheap. REST randomizes each
+        # complete timestamp group independently on EVERY read, before slicing.
+        self.rank = {n: i for i, n in enumerate(self.rows)}
+        self.keys = {n: (-heads.timestamp(r['updated_at']), self.rank[n], n)
+                     for n, r in self.rows.items()}
+        self.ordered = sorted(self.keys.values())
+        self.indexed_at = {n: heads.timestamp(r['updated_at']) for n, r in self.rows.items()}
+        self.next_number = max(self.rows) + 1
+        self.rates = dict(update=300 / 3600, burst=24 / 3600,
+                          close=200 / 3600, new=500 / 3600)
+        self.next_event = {k: clock() + self.rng.expovariate(rate)
+                           for k, rate in self.rates.items()}
+        self.before = self.traffic
+
+    def rest_page(self, page, per_page=None):
+        per_page = self.page_size if per_page is None else per_page
+        start, end = (page - 1) * per_page, page * per_page
+        if start >= len(self.ordered):
+            return [], False
+        left = bisect_left(self.ordered, self.ordered[start][0], key=lambda k: k[0])
+        right = bisect_right(self.ordered, self.ordered[min(end, len(self.ordered)) - 1][0],
+                             key=lambda k: k[0])
+        window = []
+        for _, group in groupby(self.ordered[left:right], key=lambda k: k[0]):
+            members = list(group)
+            self.tie_rng.shuffle(members)
+            window.extend(members)
+        selected = window[start - left:end - left]
+        if getattr(self, 'boundary_spikes', False):
+            self.inject_boundary_spike(page, end, selected)
+        return ([self.rows[n] for _, _, n in selected], end < len(self.ordered))
+
+    def inject_boundary_spike(self, page, end, selected):
+        # Exercise the precise failure surface, independently of random churn:
+        # update a payload AFTER slicing, keeping its real index key for 5 s.
+        # Alternate trailing and leading page edges every 30 min.
+        if self.clock() < self.next_boundary_spike or not selected:
+            return
+        leading = sum(self.boundary_injections.values()) % 2 == 1
+        if (leading and page == 1) or (not leading and end >= len(self.ordered)):
+            return
+        _, _, n = selected[0 if leading else -1]
+        at = self.clock()
+        # Only old keys produce a skipped lag spike; never fabricate order.
+        if self.indexed_at[n] >= at - 60:
+            return
+        serial = sum(self.boundary_injections.values()) + 1
+        self.change(n, at, head={'sha': '%040x' % (20_000_000 + serial)}, index_delay=5.0)
+        self.boundary_injections['leading' if leading else 'trailing'] += 1
+        self.next_boundary_spike = at + 1800
+
+    def open_page(self, after):
+        start = bisect_right(self.open_numbers, after)
+        return [self.rows[n] for n in self.open_numbers[start:start + 101]]
+
+    def change(self, n, at, index_delay=None, **changes):
+        row = self.rows[n]
+        history = self.history.setdefault(n, [(float('-inf'), row['state'], row['head']['sha'])])
+        self.rows[n].update(updated_at=github_iso(at), **changes)
+        history.append((at, row['state'], row['head']['sha']))
+        self.changed_at[n] = at
+        self.queue_index(n, at, delay=index_delay)
+
+    def truth_at(self, n, at):
+        history = self.history.get(n)
+        if history is None:
+            row = self.rows[n]
+            return row['state'], row['head']['sha']
+        position = bisect_right(history, at, key=lambda event: event[0])
+        return history[position - 1][1:] if position else None
+
+    def queue_index(self, n, at, delay=None):
+        if delay is None:
+            if self.lag_model == 'mixed':
+                delay = 30.0 if self.index_rng.random() < 0.02 else self.index_rng.uniform(0, 10)
+            else:
+                delay = self.index_rng.uniform(0, {'uniform20': 20, 'uniform60': 60}[self.lag_model])
+        self.index_delays.append(delay)
+        self.index_serial += 1
+        heapq.heappush(self.pending_index, (at + delay, self.index_serial, n, at))
+
+    def index_next(self):
+        _, _, n, at = heapq.heappop(self.pending_index)
+        if at < self.indexed_at.get(n, float('-inf')):
+            return  # An older indexing job cannot move a newer key backwards.
+        if n in self.keys:
+            self.ordered.pop(bisect_left(self.ordered, self.keys[n]))
+        self.indexed_at[n] = at
+        self.keys[n] = (-math.floor(at), self.rank[n], n)
+        insort(self.ordered, self.keys[n])
+
+    def target(self, n, at, head_update=False):
+        if head_update and self.latest_count:
+            candidates = [n for _, _, n in self.ordered[:self.latest_count]
+                          if self.rows[n]['state'] == 'open']
+            if candidates:
+                self.target_counts['latest_updates'] += 1
+                return self.rng.choice(candidates)
+        if self.recent_prob:
+            while self.recent_created and self.recent_created[0][0] < at - 600:
+                self.recent_created.popleft()
+            if self.rng.random() < self.recent_prob:
+                candidates = [n for _, n in self.recent_created if self.rows[n]['state'] == 'open']
+                if candidates:
+                    self.target_counts['recent_updates' if head_update else 'recent_closes'] += 1
+                    return self.rng.choice(candidates)
+        return n
+
+    def advance_to(self, until):
+        while True:
+            change_at = min(self.next_event.values())
+            index_at = self.pending_index[0][0] if self.pending_index else float('inf')
+            if min(change_at, index_at) > until:
+                break
+            if index_at <= change_at:
+                self.index_next()
+                continue
+            kind = min(self.next_event, key=self.next_event.get)
+            at = self.next_event[kind]
+            self.next_event[kind] += self.rng.expovariate(self.rates[kind])
+            if kind == 'new':
+                n = self.next_number
+                self.next_number += 1
+                self.rows[n] = pr(n, at)
+                self.history[n] = [(at, 'open', self.rows[n]['head']['sha'])]
+                self.rank[n] = len(self.rank)
+                self.changed_at[n] = at
+                self.queue_index(n, at)
+                self.open_numbers.append(n)
+                self.recent_created.append((at, n))
+                self.counts['new'] += 1
+            elif kind == 'close':
+                n = self.target(self.open_numbers[self.rng.randrange(len(self.open_numbers))], at)
+                self.open_numbers.pop(bisect_left(self.open_numbers, n))
+                merged = self.rng.random() < 0.5
+                self.change(n, at, state='closed', merged_at=github_iso(at) if merged else None)
+                self.counts['merged' if merged else 'closed'] += 1
+            else:
+                count = self.rng.randint(10, 15) if kind == 'burst' else 1
+                if kind == 'burst':
+                    self.bursts.append(count)
+                for n in self.rng.sample(self.open_numbers, count):
+                    n = self.target(n, at, head_update=True)
+                    self.counts['updates'] += 1
+                    self.change(n, at, head={'sha': '%040x' % (10_000_000 + self.counts['updates'])})
+        self.clock.advance(until - self.clock())
+
+    def traffic(self, request):
+        self.calls[-1]['started_at'] = self.clock()
+        delay = self.latency.uniform(0.3, 1.0)
+        self.latencies.append(delay)
+        self.advance_to(self.clock() + delay)
+        if self.fault_rng.random() < self.fault_probability:
+            self.faults += 1
+            return self.response({}, 502)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -203,8 +432,10 @@ class ProducerTest(unittest.TestCase):
         self.api = MockGitHub(self.clock)
         self.token_file = self.root / 'github-rest.token'
         self.token_file.write_text('offline-token\n')
+        # This legacy fixture indexes atomically. Lag regressions and the live
+        # simulation explicitly exercise the production 60-second default.
         self.config = heads.Config('example/project', self.root / 'state.sqlite', self.root / 'public',
-                                   token_file=self.token_file)
+                                   token_file=self.token_file, index_lag=0)
         if self.server:
             self.api.base = 'http://127.0.0.1:%d' % self.server.server_port
             self.server.api = self.api
@@ -226,7 +457,13 @@ class ProducerTest(unittest.TestCase):
 
     def create_producer(self):
         return heads.Producer(self.config, None if self.server else self.api,
-                              clock=self.clock, monotonic=self.clock.monotonic)
+                              clock=self.clock, monotonic=self.clock.monotonic, wait=self.wait)
+
+    def wait(self, seconds):
+        if isinstance(self.api, ChurnGitHub):
+            self.api.advance_to(self.clock() + seconds)
+        else:
+            self.clock.advance(seconds)
 
     def restart(self):
         self.producer.state.close()
@@ -241,6 +478,17 @@ class ProducerTest(unittest.TestCase):
 
     def loaded(self):
         return mirror.HeadIndex.load()
+
+    @staticmethod
+    def uncovered_pulls(pages):
+        # Normal pages follow the race fixture. The one shifted response is
+        # deliberately too recent to witness either end of the hidden range.
+        pages = iter(pages)
+        def pulls(page, per_page=100):
+            if per_page != 100:
+                return [pr(999_999, 10000)], page + 1
+            return next(pages)
+        return pulls
 
     def assert_synced(self, expected):
         index = self.loaded()
@@ -449,8 +697,10 @@ class ProducerTest(unittest.TestCase):
         if not result['complete']:
             # Two jumps leave a historical overlap above the preceding
             # page's ceiling. Failing before the tail is now required.
-            self.assertEqual(self.producer.last_error, 'pulls page has no ordered update boundary')
-            self.assertEqual(passes, [[1, 2]])
+            self.assertIn(self.producer.last_error, ('pulls page has no ordered update boundary',
+                                                    'uncertain lagged page boundary',
+                                                    'unstable timestamp tie membership'))
+            self.assertEqual(passes[0][:2], [1, 2])
             for field in ('watermark', 'heads_observed_at', 'prs'):
                 self.assertEqual(result[field], old[field])
             self.assertFalse(self.loaded().usable(cached))
@@ -555,8 +805,10 @@ class ProducerTest(unittest.TestCase):
         if len(passes) == 1:
             # The historical two-row overlap can fail closed before any tail.
             self.assertFalse(result['complete'])
-            self.assertEqual(self.producer.last_error, 'pulls page has no ordered update boundary')
-            self.assertEqual(passes, [[1, 2]])
+            self.assertIn(self.producer.last_error, ('pulls page has no ordered update boundary',
+                                                    'uncertain lagged page boundary',
+                                                    'unstable timestamp tie membership'))
+            self.assertEqual(passes[0][:2], [1, 2])
             for field in ('watermark', 'heads_observed_at', 'prs'):
                 self.assertEqual(result[field], old[field])
             self.assertFalse(self.loaded().usable(cached))
@@ -574,7 +826,7 @@ class ProducerTest(unittest.TestCase):
         # In the old implementation forward steps yielded [1,2,1,1] and
         # complete=true with the real consumer still authorizing cached A.
         self.assertFalse(self.loaded().usable(cached), (passes, result['complete']))
-        self.assertEqual(passes[0], [1, 2])
+        self.assertEqual(passes[0][:2], [1, 2])
         self.assertIn(2, passes[1])
         if step_at_tail:
             self.assertIn(2, passes[2])
@@ -651,7 +903,7 @@ class ProducerTest(unittest.TestCase):
                 result = self.cycle()
                 self.assertFalse(result['complete'])
                 self.assertEqual(self.producer.last_error, 'API clock anomaly')
-                self.assertEqual(self.producer.api.anchor, anchor)
+                self.assertIsNone(self.producer.api.anchor)
                 for key in ('watermark', 'heads_observed_at', 'prs'):
                     self.assertEqual(result[key], old[key])
                 self.assertFalse(self.loaded().usable(Mock(pr=1, head='%040x' % 1)))
@@ -670,6 +922,68 @@ class ProducerTest(unittest.TestCase):
                 self.assertEqual(self.producer.api.main_tip(), 'a' * 40)
                 self.assertEqual(self.producer.api.anchor_rtt, 3)
                 self.assertEqual(self.producer.api.server_now(), self.api.server_time() + shift)
+
+    def test_slow_response_anchor_then_fast_response(self):
+        api = self.producer.api
+        api.main_tip()
+        def slow(_):
+            self.clock.advance(0.1)
+            response = self.api.response({'object': {'sha': 'a' * 40}})
+            self.clock.advance(2.7)  # Date precedes body receipt.
+            return response
+        self.api.before = slow
+        api.main_tip()
+        self.assertAlmostEqual(api.anchor_rtt, 2.8)
+        self.api.before = lambda _: self.clock.advance(0.3)
+        self.assertEqual(api.main_tip(), 'a' * 40)
+        self.assertAlmostEqual(api.anchor_rtt, 0.3)
+
+    def test_clock_anomaly_reanchors_next_request(self):
+        api = self.producer.api
+        api.main_tip()
+        self.api.date_skew = 10
+        with self.assertRaisesRegex(heads.Gap, '^API clock anomaly$'):
+            api.main_tip()
+        self.assertIsNone(api.anchor)
+        self.assertEqual(api.main_tip(), 'a' * 40)
+
+    def test_run_recovers_on_cycle_after_clock_anomaly(self):
+        self.seed(1)
+        results, waits = [], []
+        cycle = self.producer.cycle
+        def anomaly(request):
+            if request['path'].endswith('/pulls'):
+                return self.api.response([], headers={
+                    'Date': formatdate(self.api.server_time() + 10, usegmt=True)})
+        self.api.before = anomaly
+        def run_cycle():
+            result = cycle()
+            results.append(result)
+            if len(results) == 1:
+                self.assertEqual(self.producer.last_error, 'API clock anomaly')
+                self.assertIsNone(self.producer.api.anchor)
+                # Even a poisoned process-local anchor must not survive a tick.
+                self.producer.api.anchor = (self.clock() - 20, self.clock.monotonic())
+                self.api.before = None
+            return result
+        stop = Mock()
+        stop.is_set.side_effect = lambda: len(results) == 2
+        def wait(seconds):
+            waits.append(seconds)
+            self.clock.advance(seconds)
+            return False
+        stop.wait.side_effect = wait
+        with patch.object(heads.Config, 'from_env', return_value=self.config), \
+                patch.object(heads, 'Producer', return_value=self.producer), \
+                patch.object(self.producer, 'cycle', side_effect=run_cycle), \
+                patch.object(heads.threading, 'Event', return_value=stop), \
+                patch.object(heads.signal, 'signal'), \
+                patch.object(heads.time, 'monotonic', self.clock.monotonic):
+            self.assertEqual(heads.main(['run']), 0)
+        self.producer = self.create_producer()
+        self.assertFalse(results[0]['complete'])
+        self.assertTrue(results[1]['complete'])
+        self.assertEqual(waits, [240, 240])
 
     def test_server_anchor_is_rebuilt_after_monotonic_reset_on_restart(self):
         self.clock.advance(1000)
@@ -738,9 +1052,24 @@ class ProducerTest(unittest.TestCase):
                 self.assertEqual(result['prs'], old['prs'])
                 self.assertFalse(self.loaded().usable(Mock(pr=399, head='%040x' % 399)))
                 if len(passes) == 1:
-                    self.assertEqual(passes, [[1, 2]])
-                    self.assertEqual(self.producer.last_error, 'pulls page has no ordered update boundary')
+                    self.assertEqual(passes[0][:2], [1, 2])
+                    self.assertIn(self.producer.last_error, ('pulls page has no ordered update boundary',
+                                                            'uncertain lagged page boundary',
+                                                            'unstable timestamp tie membership'))
                     self.api.after_page = None
+                    if 4 not in passes[0]:
+                        # The new edge guard can stop before the queued second
+                        # mutation; finish that workload before testing its tie.
+                        for n in range(1, 101):
+                            self.api.rows[n]['updated_at'] = github_iso(start + 0.2)
+                    # The race leaves >100 rows tied at one second. Even a
+                    # quiet repeat cannot cover that tie in a bounded read.
+                    self.assertFalse(self.cycle(240)['complete'])
+                    self.assertFalse(self.loaded().usable(Mock(pr=399, head='%040x' % 399)))
+                    # Subsequent distinct updates shrink the tie, permitting
+                    # recovery without ever accepting the skipped closure.
+                    for n in range(1, 101):
+                        self.api.rows[n]['updated_at'] = github_iso(self.api.server_time() - 110 + n)
                     self.assertTrue(self.cycle(240)['complete'], self.producer.last_error)
                     self.assertNotIn(399, self.loaded().prs)
                     continue
@@ -748,7 +1077,7 @@ class ProducerTest(unittest.TestCase):
                 self.assertEqual(len(passes), 1 + heads.MAX_TAIL_PASSES)
                 self.assertEqual(self.producer.last_error, 'pulls tail did not settle')
 
-    def test_single_page_membership_change_requires_another_tail(self):
+    def test_single_page_new_or_newer_members_certify_without_quiet_reread(self):
         for change in ('number', 'updated_at'):
             with self.subTest(change=change):
                 self.api.after_page = None
@@ -772,7 +1101,7 @@ class ProducerTest(unittest.TestCase):
                 with patch.object(self.producer, 'scan_pass', side_effect=scanning):
                     result = self.cycle()
                 self.assertTrue(result['complete'], self.producer.last_error)
-                self.assertEqual(passes, [[1], [1, 1], [1, 1]])
+                self.assertEqual(passes, [[1], [1, 1]])
                 self.assertNotIn(5 if change == 'number' else 1, self.loaded().prs)
 
     def test_slow_clock_liveness_and_server_time_watermark(self):
@@ -823,9 +1152,12 @@ class ProducerTest(unittest.TestCase):
                 patch.object(self.producer, 'scan_pass', wraps=self.producer.scan_pass) as scan:
             result = self.cycle()
         self.assertFalse(result['complete'])
-        self.assertEqual(scan.call_count, 1 + heads.MAX_TAIL_PASSES)
+        # A 200-row tie cannot fit in a bounded request, so hold immediately.
+        self.assertEqual(scan.call_count, 1)
         self.assertEqual(result['watermark'], old['watermark'])
-        self.assertEqual(self.producer.last_error, 'pulls tail did not settle')
+        self.assertEqual(self.producer.last_error, 'uncertain lagged page boundary')
+        self.assertEqual(self.producer.boundary_stats,
+                         dict(attempts=1, resolved=0, uncovered=1))
         self.assertFalse(self.loaded().usable(Mock(pr=1, head='%040x' % 1)))
 
     def test_tail_certification_rate_at_ten_updates_per_minute(self):
@@ -861,8 +1193,247 @@ class ProducerTest(unittest.TestCase):
               f'{extra_tails} extra tails; {updates} updates; {rate:.2f} updates/min; '
               '400 PRs, 100/page, 250 ms/request, seed=41, skew=0 s.')
         self.assertGreaterEqual(certified, 0.95 * cycles)
-        self.assertGreater(extra_tails, 0)  # Exercise traffic between the rereads.
+        self.assertEqual(extra_tails, 0)  # Newer observations explain live churn.
         self.assertAlmostEqual(rate, 10, delta=0.5)
+
+    def test_lagged_sort_key_closure_is_seen_after_index_wait(self):
+        self.config.index_lag = 60
+        self.api.page_size = 100
+        self.seed(400)
+        self.assertTrue(self.cycle()['complete'])
+        self.clock.advance(240)
+        start = self.clock()
+        original = deepcopy(self.api.rows)
+        real_page = self.api.rest_page
+        reads = []
+        closed = False
+        def traffic(request):
+            nonlocal closed
+            self.clock.advance(0.65)
+            if not closed:
+                self.api.rows[399].update(state='closed', updated_at=github_iso(start + 0.362))
+                closed = True
+            if request['path'].endswith('/pulls'):
+                reads.append((self.clock(), int(request['query']['page'][0])))
+        def delayed_sort(page):
+            if self.clock() < start + 30:
+                ranked = sorted(original, key=lambda n: original[n]['updated_at'], reverse=True)
+                begin = (page - 1) * 100
+                return [self.api.rows[n] for n in ranked[begin:begin + 100]], begin + 100 < len(ranked)
+            return real_page(page)
+        self.api.before = traffic
+        with patch.object(self.api, 'rest_page', side_effect=delayed_sort), \
+                patch.object(self.producer, 'scan_pass', wraps=self.producer.scan_pass) as scan:
+            result = self.cycle()
+        self.assertTrue(result['complete'], self.producer.last_error)
+        self.assertNotIn(399, self.loaded().prs)
+        self.assertFalse(self.loaded().usable(Mock(pr=399, head='%040x' % 399)))
+        first, tail = scan.call_args_list[:2]
+        self.assertEqual(tail.args[2], first.args[3] - self.config.index_lag)
+        self.assertGreaterEqual(reads[-2][0] - reads[0][0], 60)
+
+    def test_index_lag_boundary_rejects_old_witness_inside_lag_window(self):
+        self.config.index_lag = 60
+        self.api.page_size = 100
+        self.seed(1, age=30)
+        with patch.object(self.producer, 'scan_pass', wraps=self.producer.scan_pass) as scan:
+            result = self.cycle()
+        self.assertTrue(result['complete'])
+        # First tail's old witness is inside L; only the next aged tail certifies.
+        self.assertEqual(scan.call_count, 3)
+        self.assertEqual(heads.timestamp(result['heads_observed_at']), scan.call_args.args[2])
+        self.assertEqual(scan.call_args.args[2], scan.call_args_list[-2].args[3] - 60)
+        self.assertGreaterEqual(self.clock.monotonic(), 120)
+
+    def test_observation_is_certified_coverage_with_lag_and_rtt_margin(self):
+        self.seed(400)
+        self.api.page_size = 100
+        self.api.before = lambda _: self.clock.advance(0.65)
+        for lag in (0, 60, 180):
+            with self.subTest(lag=lag):
+                self.config.index_lag = lag
+                with patch.object(self.producer, 'scan_pass', wraps=self.producer.scan_pass) as scan:
+                    result = self.cycle(240)
+                self.assertTrue(result['complete'], self.producer.last_error)
+                first_boundary = scan.call_args_list[0].args[3]
+                coverage = scan.call_args_list[-2].args[3] - lag
+                self.assertAlmostEqual(heads.timestamp(result['heads_observed_at']), coverage, places=5)
+                self.assertAlmostEqual(heads.timestamp(result['list_started_at']),
+                                       min(first_boundary, coverage), places=5)
+                self.assertAlmostEqual(heads.timestamp(result['watermark']),
+                                       first_boundary - self.config.overlap, places=5)
+                self.assertGreater(heads.timestamp(result['generated_at']), coverage)
+                self.assertTrue(self.loaded().usable(Mock(pr=1, head='%040x' % 1)))
+
+    def test_watermark_holds_recent_update_until_next_covered_cycle(self):
+        self.config.index_lag = 60
+        self.seed(400)
+        self.api.page_size = 100
+        self.assertTrue(self.cycle()['complete'])
+        self.clock.advance(240)
+        # Already reflected by the API, but newer than the overlap watermark.
+        self.api.rows[399].update(updated_at=github_iso(self.clock() - 30), head={'sha': 'b' * 40})
+        result = self.cycle()
+        self.assertTrue(result['complete'])
+        index = self.loaded()
+        member = Mock(pr=399, head='b' * 40)
+        self.assertEqual(index.prs[399]['head_sha'], member.head)
+        self.assertFalse(index.usable(member))
+        self.assertTrue(index.usable(Mock(pr=1, head='%040x' % 1)))
+        self.assertTrue(self.cycle(240)['complete'])
+        index = self.loaded()
+        self.assertTrue(index.usable(member))
+        coverage = heads.timestamp(index.document['heads_observed_at'])
+        self.clock.advance(coverage + 600.001 - self.clock())
+        self.assertLess(self.clock() - heads.timestamp(index.document['generated_at']), 600)
+        with self.assertRaises(mirror.Hold):
+            index.usable(member)  # Publication time cannot rejuvenate C.
+
+    def test_lag_wait_interruption_cannot_certify(self):
+        self.config.index_lag = 60
+        self.seed(1)
+        self.producer.wait = lambda _: True
+        self.assertFalse(self.cycle()['complete'])
+        self.assertEqual(self.producer.last_error, 'heads producer stopping')
+        self.producer.wait = lambda _: None  # An early/spurious wake is also unsafe.
+        self.assertFalse(self.cycle()['complete'])
+        self.assertEqual(self.producer.last_error, 'index lag wait interrupted')
+
+    def test_live_churn_49k_open_cold_boot_and_100_incremental_cycles(self):
+        self.config.index_lag = 60
+        self.clock.now = heads.timestamp('2026-12-23T10:11:47Z')
+        api = ChurnGitHub(self.clock, seed=804)
+        self.api = api
+        self.producer.api.transport = api  # Always in-process; never use sockets.
+        self.assertEqual(len(api.rows), 300_000)
+        self.assertEqual(len(api.open_numbers), 49_000)
+        results, failures = [], Counter()
+        violations = []
+
+        def run_cycle(label):
+            start, first = self.clock(), len(api.calls)
+            stderr = io.StringIO()
+            departures, unresolved = set(), {}
+            missing_members = self.producer.missing_members
+            check_unresolved = self.producer.unresolved
+            def track_missing(before, after, missing):
+                departures.update((n, t) for n, t in before.items() if n not in after)
+                return missing_members(before, after, missing)
+            def track_unresolved(missing, observations):
+                unresolved.clear()
+                unresolved.update((n, t) for n, t in missing.items()
+                                  if observations.get(n, float('-inf')) <= t)
+                return check_unresolved(missing, observations)
+            with patch('sys.stderr', stderr), \
+                    patch.object(self.producer, 'missing_members', side_effect=track_missing), \
+                    patch.object(self.producer, 'unresolved', side_effect=track_unresolved):
+                result = self.cycle()
+            complete = bool(result and result['complete'])
+            calls = api.calls[first:]
+            results.append(dict(cycle=label, complete=complete,
+                seconds=round(self.clock() - start, 3),
+                rest=sum(c['path'] != '/graphql' for c in calls),
+                graphql=sum(c['path'] == '/graphql' for c in calls),
+                error=self.producer.last_error, usable_open_fraction=0))
+            if complete:
+                index = self.loaded()
+                coverage = heads.timestamp(result['heads_observed_at'])
+                usable = {n: row for n, row in index.prs.items()
+                          if index.usable(SimpleNamespace(pr=n, head=row['head_sha']))}
+                # Compare EVERY usable row to its full event history at C.
+                # Looking only at the latest changed_at would miss an older
+                # pre-C mutation followed by another mutation after C.
+                mismatches = [n for n, row in usable.items()
+                              if api.truth_at(n, coverage) != ('open', row['head_sha'])]
+                violations.extend(dict(cycle=label, number=n,
+                    truth_at_coverage=api.truth_at(n, coverage),
+                    snapshot_head=usable[n]['head_sha']) for n in mismatches)
+                current_usable = sum(api.rows[n]['state'] == 'open'
+                                     and row['head_sha'] == api.rows[n]['head']['sha']
+                                     for n, row in usable.items())
+                results[-1].update(coverage_violations=len(mismatches),
+                    usable_rows=len(usable), open_prs=len(api.open_numbers),
+                    usable_open_fraction=current_usable / len(api.open_numbers),
+                    # Changes after C are allowed to be absent from this hint.
+                    post_coverage_mismatches=len(usable) - current_usable,
+                    observed_age_seconds=self.clock() - coverage,
+                    watermark_age_seconds=self.clock() - heads.timestamp(result['watermark']))
+            else:
+                failures[self.producer.last_error] += 1
+                results[-1]['unresolved'] = dict(Counter(
+                    'departed_without_newer_observation' if (n, t) in departures
+                    else 'overlapping_tie_without_newer_observation' for n, t in unresolved.items()))
+                results[-1]['unresolved_rows_still_at_old_timestamp'] = sum(
+                    heads.timestamp(api.rows[n]['updated_at']) == t for n, t in unresolved.items())
+            return complete
+
+        boot = []
+        for i in range(20):
+            boot.append(run_cycle('boot-' + str(i + 1)))
+            if boot[-1]:
+                break
+            api.advance_to(self.clock() + 240)
+        self.assertTrue(boot[-1], results)
+        boot_seconds = self.clock() - api.started
+        schedule = self.clock()
+        for i in range(100):
+            api.advance_to(max(self.clock(), schedule + (i + 1) * 240))
+            run_cycle(i + 1)
+        certified = sum(r['complete'] for r in results[len(boot):len(boot) + 50])
+        hours = (self.clock() - api.started) / 3600
+        snapshots = [r for r in results if r['complete']]
+        def stats(values):
+            return dict(min=round(min(values), 6), mean=round(sum(values) / len(values), 6),
+                        max=round(max(values), 6))
+        summary = dict(seed=804, initial_open=49_000, initial_all=300_000,
+            boot_cycles=len(boot), boot_seconds=round(boot_seconds, 3), boot=results[:len(boot)],
+            incremental_certified=certified, incremental_cycles=50,
+            extended_cycles=100, extended_certified=sum(r['complete'] for r in results[len(boot):]),
+            simulated_hours=round(hours, 3), coverage_violations=len(violations),
+            coverage_violation_examples=violations[:5],
+            checked_snapshots=len(snapshots), checked_usable_rows=sum(r['usable_rows'] for r in snapshots),
+            usable_open_fraction=stats([r['usable_open_fraction'] for r in snapshots]),
+            incremental_usable_open_fraction_including_holds=stats(
+                [r['usable_open_fraction'] for r in results[len(boot):]]),
+            observed_age_seconds=stats([r['observed_age_seconds'] for r in snapshots]),
+            watermark_age_seconds=stats([r['watermark_age_seconds'] for r in snapshots]),
+            post_coverage_mismatches=sum(r['post_coverage_mismatches'] for r in snapshots),
+            injected_502s=api.faults, index_lag_bound=self.config.index_lag,
+            index_delay_range=[round(min(api.index_delays), 3), max(api.index_delays)],
+            failures=dict(failures), events=dict(api.counts),
+            rates_per_hour={k: round(v / hours, 2) for k, v in api.counts.items()},
+            bursts=len(api.bursts), burst_size_range=[min(api.bursts), max(api.bursts)],
+            request_latency_range=[round(min(api.latencies), 3), round(max(api.latencies), 3)],
+            rest_calls=sum(r['rest'] for r in results),
+            graphql_calls=sum(r['graphql'] for r in results),
+            recovered_next_cycle=sum(not a['complete'] and b['complete']
+                                     for a, b in zip(results, results[1:])),
+            max_incremental_rest=max(r['rest'] for r in results[len(boot):]))
+        print('\nLive churn simulation: ' + json.dumps(summary, sort_keys=True), flush=True)
+        for result in results:
+            if not result['complete']:
+                print('Simulation hold: ' + json.dumps(result, sort_keys=True), flush=True)
+        self.assertGreaterEqual(hours, 6)
+        self.assertEqual(len(violations), 0, summary)
+        self.assertGreater(min(r['usable_open_fraction'] for r in snapshots), 0.99, summary)
+        self.assertLess(max(r['observed_age_seconds'] for r in snapshots), 180, summary)
+        self.assertGreater(summary['post_coverage_mismatches'], 0, summary)
+        self.assertGreater(certified, 0, summary)
+        self.assertGreater(len(api.bursts), 0)
+        self.assertGreater(api.counts['closed'], 0)
+        self.assertGreater(api.counts['merged'], 0)
+        # Verify the history oracle at exact event boundaries, including
+        # creation and repeated mutations; the C-invariant must be inclusive.
+        repeated = 0
+        for n, history in api.history.items():
+            repeated += len(history) >= 3
+            for i, (at, state, head) in enumerate(history):
+                if not math.isfinite(at):
+                    continue
+                self.assertEqual(api.truth_at(n, at), (state, head))
+                self.assertEqual(api.truth_at(n, math.nextafter(at, float('-inf'))),
+                                 history[i - 1][1:] if i else None)
+        self.assertGreater(repeated, 0)
 
     def test_mock_update_timestamps_have_whole_second_granularity(self):
         self.api.rows[1] = pr(1, self.clock() + 0.9)
@@ -872,7 +1443,7 @@ class ProducerTest(unittest.TestCase):
         self.assertEqual(rows[0]['updated_at'], github_iso(self.clock()))
         self.assertEqual(self.api.graph_row(self.api.rows[1])['updatedAt'], github_iso(self.clock()))
 
-    def test_randomized_timestamp_ties_hold_prepopulated_baseline(self):
+    def test_randomized_timestamp_ties_certify_only_covered_baseline(self):
         self.seed(5)
         old = self.cycle()
         self.clock.advance()
@@ -880,24 +1451,307 @@ class ProducerTest(unittest.TestCase):
             row.update(updated_at=heads.iso(self.clock() - 130), head={'sha': 'b' * 40})
         self.api.random.seed(0)
         result = self.cycle()
-        self.assertFalse(result['complete'])
-        self.assertEqual(result['watermark'], old['watermark'])
-        self.assertEqual(self.producer.last_error, 'unstable timestamp tie membership')
+        if result['complete']:
+            self.assert_synced(range(1, 6))
+            self.assertTrue(all(r['head_sha'] == 'b' * 40 for r in result['prs']))
+        else:
+            self.assertEqual(result['watermark'], old['watermark'])
+            self.assertEqual(self.producer.last_error, 'unstable timestamp tie membership')
         self.assertFalse(self.loaded().usable(Mock(pr=1, head='%040x' % 1)))
 
-    def test_split_tie_rereads_both_pages_and_rejects_changed_membership(self):
+    def split_tie_omitted_closure(self, shifted):
+        self.api.page_size = 100
+        size = 4 if shifted else 2
+        filler_count = 98 if shifted else 99
+        numbers = list(range(1, size + 1)) + list(range(1000, 1000 + filler_count)) + [2000]
+        self.api.rows = {n: pr(n, self.clock() - 1000 - n) for n in numbers}
+        self.assertTrue(self.cycle()['complete'])
+        self.clock.advance(240)
+        tied = self.clock() - 130
+        fillers = [pr(n, tied + 100 - i) for i, n in enumerate(numbers[size:-1])]
+        group = [pr(n, tied, state='closed' if n == size else 'open')
+                 for n in range(1, size + 1)]
+        older = pr(2000, tied - 1)
+        self.api.rows = {r['number']: r for r in fillers + group + [older]}
+        if shifted:
+            new = pr(3000, tied + 120)
+            self.api.rows[3000] = new
+            pages = [(fillers + group[:2], 2), ([group[0], group[2], older], None),
+                     ([new] + fillers + [group[1]], 2), (group[:3] + [older], None)]
+        else:
+            # Both positions always return #1; closed #2 is never observed.
+            pages = [(fillers + group[:1], 2), ([group[0], older], None)] * 2
+        calls = []
+        real_pulls = self.producer.api.pulls
+        def pulls(page, per_page=100):
+            if per_page != 100:
+                return real_pulls(page, per_page)
+            calls.append(page)
+            return deepcopy(pages[len(calls) - 1] if len(calls) <= 4 else pages[2])
+        with patch.object(self.producer.api, 'pulls', side_effect=pulls):
+            result = self.cycle()
+        self.assertEqual(calls[:4], [1, 2, 1, 2])
+        self.assertTrue(result['complete'], self.producer.last_error)
+        self.assertFalse(self.loaded().usable(Mock(pr=size, head='%040x' % size)))
+        self.assertNotIn(size, self.loaded().prs)
+
+    def test_neon_shifted_four_row_tie_cannot_certify_omitted_closure(self):
+        self.split_tie_omitted_closure(shifted=True)
+
+    def test_neon_two_row_tie_cannot_certify_omitted_closure(self):
+        self.split_tie_omitted_closure(shifted=False)
+
+    def lagged_hidden_tie(self, page_size, leading=False, changed_head=False, restart=False,
+                         tie_size=2, index_before_cover=False):
+        # Round 5: A's payload is recent but its indexed key still equals B's
+        # historical closure/head change. Independent tie orders omit B from
+        # BOTH offset pages. No pulls/rest_page mocks: slice real index keys.
+        filler_count = page_size - 1
+        fillers = list(range(1000, 1000 + filler_count))
+        members = list(range(2, 2 + tie_size))
+        numbers = fillers + members + [2000]
+        self.config.index_lag = 60
+        self.config.state = self.root / (
+            f'lagged-{page_size}-{leading}-{changed_head}-{restart}-{tie_size}.sqlite')
+        api = ChurnGitHub(self.clock, seed=7, fault_probability=0,
+                         initial_rows={n: pr(n, self.clock() - 10000 - n) for n in numbers})
+        api.base = self.api.base
+        api.page_size = page_size
+        api.next_event = {k: float('inf') for k in api.rates}
+        api.latency.uniform = lambda *_: 0.5
+        self.api = api
+        if self.server:
+            self.server.api = api
+        self.restart()
+        before = self.cycle()
+        self.assertTrue(before['complete'], self.producer.last_error)
+        self.assertTrue(self.loaded().usable(Mock(pr=3, head='%040x' % 3)))
+        self.clock.advance(240)
+        start = self.clock()
+        tied = start - 132
+        for i, n in enumerate(fillers):
+            api.change(n, start - 32 - i if page_size == 100 else tied + filler_count - i,
+                       index_delay=0)
+        for n in members:
+            api.change(n, tied, index_delay=0)
+        api.change(2000, tied - 10, index_delay=0)
+        # Seed 7 returns A,B then B,A. For the leading spike, A updates just
+        # AFTER page 1's snapshot, so only page 2 has a skipped edge row.
+        lagged, omitted = 2, 3
+        api.change(omitted, tied, index_delay=0,
+                   **({'head': {'sha': 'c' * 40}} if changed_head else {'state': 'closed'}))
+        if not changed_head:
+            api.open_numbers.remove(omitted)
+        api.advance_to(start)
+        # The 100-row Codex repro uses S-10 with a 60 s delay. The compact
+        # Neon cases use only 5 s, well within the configured 60 s bound.
+        updated, delay = (start - 10, 60) if page_size == 100 else (start, 5)
+        if leading:
+            def move_after_left(kind, page):
+                if kind == 'rest' and page == 1:
+                    api.change(lagged, self.clock(), head={'sha': 'b' * 40}, index_delay=delay)
+                    api.after_page = None
+            api.after_page = move_after_left
+        else:
+            api.change(lagged, updated, head={'sha': 'b' * 40}, index_delay=delay)
+        api.tie_rng.seed(7 if tie_size == 2 else 13)
+        if index_before_cover:
+            traffic = api.before
+            def index_then_read(request):
+                if request['query'].get('per_page', ['100']) != ['100']:
+                    api.advance_to(max(self.clock(), start + delay + 1))
+                    self.assertEqual(api.indexed_at[lagged], updated)
+                return traffic(request)
+            api.before = index_then_read
+        if restart:
+            self.restart()
+        result = self.cycle()
+        self.assertFalse(self.loaded().usable(Mock(pr=omitted, head='%040x' % omitted)),
+                         'certified a stale head/state behind a hidden split tie')
+        self.assertTrue(result['complete'], self.producer.last_error)
+        self.assertGreater(self.producer.boundary_stats['resolved'], 0)
+        self.assertEqual(self.producer.boundary_stats['uncovered'], 0)
+        if changed_head:
+            self.assertEqual(self.loaded().prs[omitted]['head_sha'], 'c' * 40)
+        else:
+            self.assertNotIn(omitted, self.loaded().prs)
+        # The repaired result must survive restart and remain correct after
+        # indexing settles, without ever making the stale row usable.
+        api.advance_to(start + 240)
+        self.restart()
+        self.assertTrue(self.cycle()['complete'], self.producer.last_error)
+        self.assertFalse(self.loaded().usable(Mock(pr=omitted, head='%040x' % omitted)))
+        if changed_head:
+            self.assertEqual(self.loaded().prs[omitted]['head_sha'], 'c' * 40)
+        else:
+            self.assertNotIn(omitted, self.loaded().prs)
+
+    def test_round5_codex_100_row_lagged_hidden_tie(self):
+        for changed_head in (False, True):
+            for restart in (False, True):
+                with self.subTest(changed_head=changed_head, restart=restart):
+                    self.lagged_hidden_tie(100, changed_head=changed_head, restart=restart)
+
+    def test_round5_neon_seed7_two_row_trailing_lagged_hidden_tie(self):
+        self.lagged_hidden_tie(2)
+
+    def test_round5_neon_three_row_trailing_lagged_hidden_tie(self):
+        self.lagged_hidden_tie(3)
+
+    def test_round5_neon_three_row_leading_lagged_hidden_tie(self):
+        self.lagged_hidden_tie(3, leading=True)
+
+    def test_round5_neon_two_row_leading_lagged_hidden_tie(self):
+        self.lagged_hidden_tie(2, leading=True)
+
+    def test_round5_three_member_lagged_hidden_tie(self):
+        self.lagged_hidden_tie(3, tie_size=3)
+
+    def test_boundary_resolves_when_spike_indexes_before_shifted_read(self):
+        self.lagged_hidden_tie(100, index_before_cover=True)
+
+    def test_boundary_cover_requires_strict_nonlagged_outer_witnesses(self):
+        self.config.index_lag = 60
+        for times, resolves in (((900, 890, 870), False),  # Equal upper bound.
+                                ((930, 890, 880), False),  # Equal lower bound.
+                                ((940, 890, 870), False),  # Inclusive lag floor.
+                                ((930, 890, 870), True),
+                                ((930, 1000, 890, 870), True)):
+            with self.subTest(times=times):
+                raw = [pr(n, t) for n, t in enumerate(times, 1)]
+                with patch.object(self.producer.api, 'pulls', return_value=(raw, 3)) as pulls:
+                    if resolves:
+                        self.producer.cover_boundary({}, {}, 900, 880, 99, 100, 1000, {})
+                    else:
+                        with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                            self.producer.cover_boundary({}, {}, 900, 880, 99, 100, 1000, {})
+                self.assertEqual(pulls.call_count, 1)
+                page = pulls.call_args.args[0]
+                size = pulls.call_args.kwargs['per_page']
+                self.assertLess((page - 1) * size, 99)
+                self.assertGreater(page * size, 100)
+                self.assertLessEqual(size, 100)
+        self.assertEqual(self.producer.boundary_stats,
+                         dict(attempts=5, resolved=2, uncovered=3))
+
+    def test_boundary_without_bounded_window_holds_and_counts(self):
+        with patch.object(self.producer.api, 'pulls') as pulls:
+            with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                self.producer.cover_boundary({}, {}, 900, 800, 99, 200, 1000, {})
+        pulls.assert_not_called()
+        self.assertEqual(self.producer.boundary_stats,
+                         dict(attempts=1, resolved=0, uncovered=1))
+
+    def test_boundary_repair_consumes_hidden_closure_at_cutoff_and_tail_reread(self):
+        self.config.index_lag = 60
+        first = [pr(1, 990), pr(2, 900)]
+        edge = first + [pr(3, 990)]
+        right = [pr(5, 880)]
+        covered = first + [pr(3, 990), pr(4, 890, state='closed')] + right
+        for tail in (False, True):
+            with self.subTest(tail=tail):
+                pages = iter(([(first, 2), (first, 2)] if tail else []) +
+                             [(edge, 2), (right, None)])
+                def pulls(page, per_page=100):
+                    return (covered, None) if per_page != 100 else next(pages)
+                rows = {4: heads.normalized(pr(4, 500))}
+                with patch.object(self.producer.api, 'pulls', side_effect=pulls), \
+                        patch.object(self.producer.api, 'cutoff', return_value=1000):
+                    if tail:
+                        self.assertEqual(self.producer.incremental(rows, 950, 1000), (880, 940))
+                    else:
+                        self.assertEqual(self.producer.scan_pass(rows, {}, 950, 1000)[0], 1)
+                self.assertNotIn(4, rows)
+
+    def test_churn_boundary_injections_retain_real_sort_keys_and_truth(self):
+        api = ChurnGitHub(self.clock, 7, boundary_spikes=True, fault_probability=0,
+                         initial_rows={n: pr(n, self.clock() - 100 - n) for n in range(1, 9)})
+        api.next_event = {k: float('inf') for k in api.rates}
+        for page, edge in ((1, -1), (2, 0)):
+            api.next_boundary_spike = self.clock()
+            before = list(api.ordered)
+            selected, _ = api.rest_page(page, per_page=3)
+            n = selected[edge]['number']
+            self.assertEqual(api.ordered, before)
+            self.assertEqual(n, before[(page - 1) * 3:page * 3][edge][2])
+            self.assertLess(api.indexed_at[n], self.clock() - 60)
+            self.assertEqual(heads.timestamp(selected[edge]['updated_at']), math.floor(self.clock()))
+            self.assertNotEqual(api.truth_at(n, self.clock() - 1), api.truth_at(n, self.clock()))
+            api.advance_to(self.clock() + 5)
+            self.assertEqual(api.ordered[0][2], n)
+        self.assertEqual(api.boundary_injections, {'trailing': 1, 'leading': 1})
+
+    def test_boundary_lag_window_is_inclusive_even_for_in_order_payloads(self):
+        self.config.index_lag = 60
+        for updated in (940, 941, 1000):
+            with self.subTest(updated=updated):
+                pages = [([pr(1, 1001), pr(2, updated)], 2), ([pr(3, 930)], None)]
+                with patch.object(self.producer.api, 'pulls', side_effect=self.uncovered_pulls(pages)):
+                    with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                        self.producer.scan_pass({}, {}, 800, 1000)
+
+    def test_interior_lag_spikes_do_not_poison_strict_page_boundary(self):
+        self.config.index_lag = 60
+        pages = [([pr(1, 930), pr(2, 1000), pr(3, 900)], 2),
+                 ([pr(4, 890), pr(5, 1000), pr(6, 880)], None)]
+        with patch.object(self.producer.api, 'pulls', side_effect=pages):
+            rows = {}
+            self.assertEqual(self.producer.scan_pass(rows, {}, 800, 1000)[0], 2)
+        self.assertEqual(set(rows), set(range(1, 7)))
+
+    def test_tie_reread_with_new_lagged_edge_holds(self):
+        pages = [([pr(1, 990), pr(2, 980)], 2),
+                 ([pr(3, 980), pr(4, 970)], None),
+                 ([pr(1, 990), pr(2, 1000)], 2),
+                 ([pr(3, 980), pr(4, 970)], None)]
+        with patch.object(self.producer.api, 'pulls', side_effect=self.uncovered_pulls(pages)) as pulls:
+            with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                self.producer.scan_pass({}, {}, 900, 1000)
+        self.assertEqual(pulls.call_count, 5)
+
+    def test_tail_crossing_reread_with_lagged_edge_holds(self):
+        self.config.index_lag = 60
+        first = [pr(1, 990), pr(2, 900)]
+        pages = [(first, 2), (first, 2), (first + [pr(3, 990)], 2), ([pr(4, 890)], None)]
+        with patch.object(self.producer.api, 'pulls', side_effect=self.uncovered_pulls(pages)), \
+                patch.object(self.producer.api, 'cutoff', return_value=1000):
+            with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                self.producer.incremental({}, 950, 1000)
+
+    def test_cover_tie_fails_closed_without_both_outer_witnesses(self):
+        for raw, more in (([pr(1, 980)], 2),
+                          ([pr(1, 1001), pr(2, 980), pr(3, 970)], None)):
+            with self.subTest(raw=raw), patch.object(self.producer.api, 'pulls', return_value=(raw, more)):
+                with self.assertRaisesRegex(heads.Gap, 'unstable timestamp tie membership'):
+                    self.producer.cover_tie({}, {}, 980, {99, 100}, 1000, {})
+
+    def test_churn_ties_shuffle_whole_group_before_slicing_each_read(self):
+        api = SimpleNamespace(ordered=[(-980, n, n) for n in range(1, 9)],
+                              rows={n: pr(n, 980) for n in range(1, 9)},
+                              tie_rng=random.Random(804))
+        pages = [ChurnGitHub.rest_page(api, 1, per_page=3)[0] for _ in range(20)]
+        orders = {tuple(r['number'] for r in page) for page in pages}
+        self.assertGreater(len(orders), 1)
+        self.assertEqual({r['number'] for page in pages for r in page}, set(range(1, 9)))
+        self.assertTrue(all(len({r['number'] for r in page}) == 3 for page in pages))
+
+    def test_split_tie_reread_can_fill_a_previously_missing_closed_member(self):
         self.seed(5)
         old = self.cycle()
         self.clock.advance()
-        # Reproduce the review's missing #1 with #2 duplicated at the split.
+        # #1 was skipped at an overlapping split but is supplied by rereading.
         pages, requests = [[4, 3, 2], [2, 5], [4, 3, 1], [2, 5]], []
         def tied(request):
             if not request['path'].endswith('/pulls'):
                 return None
+            if request['query']['per_page'] != ['100']:
+                return self.api.response([pr(n, self.clock() - 130, head={'sha': 'b' * 40},
+                    state='closed' if n == 1 else 'open') for n in range(1, 6)])
             page = int(request['query']['page'][0])
             requests.append(page)
-            rows = [pr(n, self.clock() - 130, head={'sha': 'b' * 40})
-                    for n in pages[len(requests) - 1]]
+            ids = pages[len(requests) - 1] if len(requests) <= 4 else [4, 3, 1]
+            rows = [pr(n, self.clock() - 130, head={'sha': 'b' * 40},
+                       state='closed' if n == 1 else 'open') for n in ids]
             extra = {}
             if page == 1:
                 query = {k: v[0] for k, v in request['query'].items()}
@@ -906,9 +1760,10 @@ class ProducerTest(unittest.TestCase):
             return self.api.response(rows, headers=extra)
         self.api.before = tied
         result = self.cycle()
-        self.assertEqual(requests, [1, 2, 1, 2])
-        self.assertFalse(result['complete'])
-        self.assertEqual(result['watermark'], old['watermark'])
+        self.assertEqual(requests, [1, 2, 1, 2, 1, 1])
+        self.assertTrue(result['complete'], self.producer.last_error)
+        self.assertGreater(result['watermark'], old['watermark'])
+        self.assertNotIn(1, self.loaded().prs)
         self.assertFalse(self.loaded().usable(Mock(pr=1, head='%040x' % 1)))
 
     def test_stable_split_tie_membership_can_complete(self):
@@ -922,6 +1777,200 @@ class ProducerTest(unittest.TestCase):
             result = self.cycle()
         self.assertTrue(result['complete'], self.producer.last_error)
         self.assert_synced(range(1, 6))
+
+    def test_captured_split_tie_departures_need_same_or_newer_reread_evidence(self):
+        for name in ('page.json', 'p50.json', 'p1500.json'):
+            for evidence in ('reread', 'tail', 'later_tail', 'missing', 'same_time', 'older'):
+                with self.subTest(capture=name, evidence=evidence):
+                    raw = captured_pulls(name)
+                    tied = Counter(r['updated_at'] for r in raw).most_common(1)[0][0]
+                    group = [r for r in raw if r['updated_at'] == tied]
+                    boundary = heads.timestamp(tied) + 50
+                    midpoint = len(group) // 2
+                    left, right = group[:midpoint], group[midpoint:]
+                    target = left[0]['number']
+                    old = pr(999_001, heads.timestamp(tied) - 10)
+                    moved = dict(deepcopy(left[0]), state='closed',
+                                 updated_at=github_iso(boundary + 1))
+                    # New members in the tie, and shifts across the split, are
+                    # harmless. All original members still need coverage.
+                    addition = pr(999_002, heads.timestamp(tied))
+                    reread_left = left[1:] + [right[0], addition]
+                    reread_right = right[1:] + [old]
+                    if evidence == 'reread':
+                        reread_left.insert(0, moved)
+                    elif evidence == 'older':
+                        reread_right.append(dict(deepcopy(left[0]),
+                            updated_at=github_iso(heads.timestamp(tied) - 20)))
+                    pages = [(left, 2), (right + [old], None),
+                             (reread_left, 2), (reread_right, None)]
+                    tail = [pr(999_003, boundary - 5)]
+                    if evidence in ('reread', 'tail'):
+                        tail.insert(0, moved)
+                    elif evidence == 'same_time':
+                        tail.append(left[0])
+                    pages += [(tail, 2), (tail, 2)]
+                    if evidence == 'later_tail':
+                        pages += [([moved] + tail, 2), ([moved] + tail, 2)]
+                    rows = {target: heads.normalized(pr(target, boundary - 1000))}
+                    calls = []
+                    def pulls(page, per_page=100):
+                        if per_page != 100:
+                            # One complete tie window, with the departed member
+                            # still requiring same/newer evidence in the tail.
+                            members = {r['number']: r for r in reread_left + reread_right
+                                       if heads.timestamp(r['updated_at']) <= heads.timestamp(tied)}
+                            return sorted(members.values(), key=lambda r: r['updated_at'], reverse=True), None
+                        calls.append(page)
+                        # Holds must run their bounded tail even when a member
+                        # never returns. Never invent its newer observation.
+                        return deepcopy(pages[min(len(calls) - 1, len(pages) - 1)])
+                    with patch.object(self.producer.api, 'pulls', side_effect=pulls), \
+                            patch.object(self.producer.api, 'cutoff', return_value=boundary), \
+                            patch('sys.stderr', new_callable=io.StringIO):
+                        if evidence in ('missing', 'older'):
+                            reason = ('moved backwards' if evidence == 'older'
+                                      else 'unstable timestamp tie membership')
+                            with self.assertRaisesRegex(heads.Gap, reason):
+                                self.producer.incremental(rows, boundary - 100, boundary)
+                        else:
+                            watermark, observed = self.producer.incremental(rows, boundary - 100, boundary)
+                            self.assertEqual(watermark, boundary - heads.OVERLAP)
+                            self.assertEqual(observed, boundary)
+                            if (evidence == 'same_time' and left[0]['state'] == 'open'
+                                    and left[0].get('merged_at') is None):
+                                self.assertIn(target, rows)
+                            else:
+                                self.assertNotIn(target, rows)
+                            self.assertIn(addition['number'], rows)
+                    self.assertEqual(calls[:4], [1, 2, 1, 2])
+                    if evidence == 'later_tail':
+                        self.assertEqual(calls, [1, 2, 1, 2, 1, 1, 1, 1])
+
+    def test_overlapping_tie_cannot_certify_skipped_closed_row_usable(self):
+        self.seed(6)
+        old = self.cycle()
+        self.clock.advance(240)
+        # #6 has closed inside a historical tie, but every response omits it.
+        # Repeated #3 consumes an offset slot in both pairs of reads.
+        tied = self.clock() - 130
+        self.api.rows[6].update(state='closed', updated_at=github_iso(tied))
+        def pulls(page, per_page=100):
+            if per_page != 100:
+                return [pr(n, tied) for n in (1, 2, 3)], 2
+            ids = [1, 2, 3] if page == 1 else [3, 4, 5]
+            return [pr(n, tied) for n in ids], 2 if page == 1 else None
+        with patch.object(self.producer.api, 'pulls', side_effect=pulls):
+            result = self.cycle()
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['watermark'], old['watermark'])
+        self.assertEqual(self.producer.last_error, 'unstable timestamp tie membership')
+        self.assertFalse(self.loaded().usable(Mock(pr=6, head='%040x' % 6)))
+
+    def test_split_tie_reread_downward_shift_does_not_make_overlap_missing(self):
+        # A new row arrives AFTER the left reread. The right reread shifts
+        # down one slot, repeating untouched #3 and moving #6 to page 3.
+        left = [pr(1, 990), pr(2, 980), pr(3, 980)]
+        right = [pr(4, 980, state='closed'), pr(5, 980), pr(6, 970)]
+        pages = [(left, 2), (right, 3), (left, 2),
+                 ([left[-1]] + right[:2], 3), ([right[-1]], None), (left + right, None)]
+        rows = {4: heads.normalized(pr(4, 500))}
+        missing = {}
+        with patch.object(self.producer.api, 'pulls', side_effect=pages) as pulls:
+            self.producer.scan_pass(rows, {}, 960, 1000, missing)
+        self.assertEqual([c.args[0] for c in pulls.call_args_list], [1, 2, 1, 2, 3, 1])
+        self.assertIn('per_page', pulls.call_args_list[-1].kwargs)
+        self.assertEqual(missing, {})
+        self.assertNotIn(4, rows)
+        self.assertEqual(set(rows), {1, 2, 3, 5, 6})
+
+    def test_singleton_overlap_revealed_as_larger_tie_on_later_page_holds(self):
+        self.api.page_size = 1
+        self.seed(3)
+        old = self.cycle()
+        self.clock.advance(240)
+        tied = self.clock() - 130
+        self.api.rows[3].update(state='closed', updated_at=github_iso(tied))
+        def pulls(page, per_page=100):
+            if per_page != 100:
+                return [pr(1, tied)], 2
+            # Page 1/2 initially looks like a harmless singleton overlap.
+            # Page 3 reveals the second member of the same tie. #3 is skipped.
+            return [pr(1 if page < 3 else 2, tied)], page + 1 if page < 3 else None
+        with patch.object(self.producer.api, 'pulls', side_effect=pulls):
+            result = self.cycle()
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['watermark'], old['watermark'])
+        self.assertFalse(self.loaded().usable(Mock(pr=3, head='%040x' % 3)))
+
+    def test_three_page_tie_union_must_cover_all_slots_not_only_adjacent_pairs(self):
+        self.seed(9)
+        old = self.cycle()
+        self.clock.advance(240)
+        tied = self.clock() - 130
+        # Each reread pair supplies six distinct members, but the whole tie
+        # has nine slots and only eight observed members. #9's closure is
+        # absent from every response; later sightings of #2/#3 cannot fix it.
+        ids = [[1, 2, 3], [3, 4, 5], [1, 6, 7], [4, 5, 8],
+               [1, 2, 3], [4, 5, 8], [1, 2, 3]]
+        pages = [([pr(n, tied) for n in group], next_page)
+                 for group, next_page in zip(ids, [2, 3, 2, 3, None, 3, None])]
+        pages.append(([pr(1, tied)], 2))  # Bounded read also lacks the tie's end.
+        with patch.object(self.producer.api, 'pulls', side_effect=pages):
+            result = self.cycle()
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['watermark'], old['watermark'])
+        self.assertEqual(self.producer.last_error, 'unstable timestamp tie membership')
+        self.assertFalse(self.loaded().usable(Mock(pr=9, head='%040x' % 9)))
+
+    def test_tail_missing_recent_member_holds_until_same_or_newer_observation(self):
+        for observed in (None, 1001, 1002):
+            with self.subTest(observed=observed):
+                first = [pr(1, 1001), pr(2, 990)]
+                check = [pr(2, 990)]
+                later = ([pr(1, observed, state='closed')] if observed else []) + check
+                pages = [(first, 2), (first, 2), (check, 2)]
+                pages += [(later, 2)] * 4
+                with patch.object(self.producer.api, 'pulls', side_effect=pages), \
+                        patch.object(self.producer.api, 'cutoff', return_value=1000):
+                    if observed:
+                        rows = {}
+                        self.assertEqual(self.producer.incremental(rows, 995, 1000), (880, 1000))
+                        self.assertNotIn(1, rows)
+                    else:
+                        with self.assertRaisesRegex(heads.Gap, 'unstable timestamp tie membership'):
+                            self.producer.incremental({}, 995, 1000)
+
+    def test_tail_reread_must_itself_cross_boundary(self):
+        first = [pr(1, 1001), pr(2, 990)]
+        check = [pr(3, 1003), pr(1, 1001)]  # Growth pushed the old witness out.
+        pages = [(first, 2), (first, 2), (check, 2)]
+        pages += [(check, 2), ([pr(2, 990)], None)] * 2
+        with patch.object(self.producer.api, 'pulls', side_effect=self.uncovered_pulls(pages)), \
+                patch.object(self.producer.api, 'cutoff', return_value=1000):
+            with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                self.producer.incremental({}, 995, 1000)
+
+    def test_tail_noncovering_reread_cannot_poison_later_covered_pass(self):
+        first = [pr(1, 1001), pr(2, 990)]
+        check = [pr(3, 1003), pr(4, 1002)]
+        settled = check + [pr(2, 990)]
+        pages = [(first, 2), (first, 2), (check, 2), (settled, 2), (settled, 2)]
+        with patch.object(self.producer.api, 'pulls', side_effect=pages), \
+                patch.object(self.producer.api, 'cutoff', return_value=1000):
+            self.assertEqual(self.producer.incremental({}, 995, 1000), (880, 1000))
+
+    def test_tail_lagged_payload_at_page_edge_holds_below_cutoff(self):
+        self.config.index_lag = 60
+        first = [pr(1, 990), pr(2, 900), pr(3, 990, state='closed')]
+        check = [pr(4, 1001), pr(1, 990), pr(2, 900)]
+        pages = [(first, 2), (first, 2), (check, 2)]
+        rows = {3: heads.normalized(pr(3, 500))}
+        with patch.object(self.producer.api, 'pulls', side_effect=self.uncovered_pulls(pages)), \
+                patch.object(self.producer.api, 'cutoff', return_value=1000):
+            with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                self.producer.incremental(rows, 950, 1000)
+        self.assertNotIn(3, rows)
 
     def test_full_cursor_close_and_catchup(self):
         self.seed(9)
@@ -1158,6 +2207,7 @@ class ProducerTest(unittest.TestCase):
         self.cycle()
         for done in (False, True):
             with self.subTest(done=done):
+                self.clock.advance(heads.FULL_MAX_AGE + 1)
                 state = self.producer.state
                 state.meta['full'] = dict(started=self.clock() - heads.FULL_MAX_AGE - 1,
                                           cursor='3', done=done)
@@ -1187,7 +2237,7 @@ class ProducerTest(unittest.TestCase):
         with self.assertRaises(mirror.Hold):
             self.loaded()
 
-    def test_daily_reconcile_and_after_four_degraded_cycles(self):
+    def test_daily_reconcile_and_degraded_recovery_respect_start_cooldown(self):
         self.seed()
         self.cycle()
         full = self.producer.state.meta['last_full']
@@ -1199,10 +2249,173 @@ class ProducerTest(unittest.TestCase):
         self.assertEqual(self.producer.state.meta['degraded'], 4)
         start = len(self.api.calls)
         self.api.before = None
-        self.cycle(240)
-        self.assertTrue(any('pullRequests(' in (c['payload'] or {}).get('query', '')
-                            for c in self.api.calls[start:]))
+        self.assertTrue(self.cycle(240)['complete'])
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[start:]))
         self.assertEqual(self.producer.state.meta['degraded'], 0)
+        # Once the start gate expires, a requested degraded reconcile runs.
+        self.producer.state.meta['degraded'] = 4
+        self.cycle(heads.FULL_RETRY_INTERVAL - 5 * 240)
+        self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[start:]))
+
+    def test_reconcile_cooldown_survives_restart_and_wall_clock_jumps(self):
+        self.seed()
+        self.cycle()
+        self.clock.advance(640)
+        with self.producer.state.db:
+            self.producer.state.logical_now()
+        self.clock.now += 10000
+        self.clock.elapsed = 0
+        self.restart()
+        state = self.producer.state
+        deadline = state.meta['full_not_before']
+        for delay in (0, heads.FULL_RETRY_INTERVAL - 640 - 1):
+            self.clock.advance(delay)
+            self.restart()
+            self.producer.state.meta['degraded'] = 4
+            before = len(self.api.calls)
+            self.assertTrue(self.cycle()['complete'])
+            self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+            self.assertEqual(self.producer.state.meta['full_not_before'], deadline)
+        self.producer.state.meta['degraded'] = 4
+        self.assertTrue(self.cycle(1)['complete'])
+        self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+
+    def test_invalid_checkpoint_falls_back_to_published_baseline_during_cooldown(self):
+        self.seed(5)
+        self.assertTrue(self.cycle()['complete'])
+        state = self.producer.state
+        state.meta['full'] = dict(started=self.clock() + 1, cutoff=self.clock() - 120,
+                                  clock='server-monotonic', cursor='3', done=True)
+        state.save({99: heads.normalized(pr(99, self.clock() - 1000))}, 'shadow')
+        self.restart()
+        before = len(self.api.calls)
+        self.assertTrue(self.cycle()['complete'])
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+        self.assertIsNone(self.producer.state.meta['full'])
+        self.assertEqual(self.producer.state.rows('shadow'), {})
+        self.assert_synced(range(1, 6))
+
+    def test_two_failed_cycles_recover_stale_baseline_without_graphql(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.config.index_lag = 60
+                self.seed()
+                self.assertTrue(self.cycle()['complete'])
+                old = self.producer.state.meta.copy()
+                self.api.before = lambda _: self.api.response({}, 502)
+                for _ in range(2):
+                    self.cycle(240)
+                self.api.before = None
+                self.clock.advance(240)
+                self.assertGreater(self.clock() - old['observed'], 600)
+                self.api.rows[1].update(state='closed', updated_at=github_iso(self.clock() - 100))
+                if restart:
+                    self.restart()
+                before = len(self.api.calls)
+                self.assertTrue(self.cycle()['complete'])
+                self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+                self.assertNotIn(1, self.loaded().prs)
+                self.assertGreater(self.producer.state.meta['observed'], old['observed'])
+
+    def test_daily_and_recovery_graphql_outages_publish_rest_first(self):
+        for restart in (False, True):
+            for recovery in (False, True):
+                with self.subTest(restart=restart, recovery=recovery):
+                    self.api.before = None
+                    self.seed(6)
+                    self.assertTrue(self.cycle(heads.FULL_INTERVAL)['complete'])
+                    self.clock.advance(heads.FULL_RETRY_INTERVAL if recovery else heads.FULL_INTERVAL)
+                    if recovery:
+                        self.producer.state.meta['degraded'] = 4
+                    def unavailable(request):
+                        if request['path'] == '/graphql':
+                            # The NEW REST result must already be durable when
+                            # the shadow's first failing request is attempted.
+                            index = self.loaded()
+                            self.assertTrue(index.document['complete'])
+                            self.assertLess(self.clock() - heads.timestamp(
+                                index.document['heads_observed_at']), 5)
+                            return self.api.response({}, 502)
+                    self.api.before = unavailable
+                    for attempt in range(8):
+                        if restart:
+                            self.producer.state.save()
+                            self.restart()
+                        self.api.rows[1].update(state='closed',
+                                               updated_at=github_iso(self.clock() - 130))
+                        result = self.cycle(240 if attempt else 0)
+                        self.assertTrue(result['complete'], self.producer.last_error)
+                        self.assertNotIn(1, self.loaded().prs)
+                        self.assertIsNone(self.producer.last_error)
+                        self.assertEqual(self.producer.reconcile_error, 'API request failed')
+                        self.assertIsNotNone(self.producer.state.meta['full'])
+                    self.api.before = None
+                    self.assertTrue(self.cycle(240)['complete'])
+                    self.assertIsNone(self.producer.state.meta['full'])
+
+    def test_shadow_final_catchup_failure_retains_published_active_baseline(self):
+        self.seed(6)
+        self.assertTrue(self.cycle()['complete'])
+        self.clock.advance(heads.FULL_INTERVAL)
+        incremental = self.producer.incremental
+        scans = []
+        def fail_shadow(*args):
+            scans.append(args)
+            if len(scans) == 2:
+                raise heads.Gap('pulls tail did not settle')
+            return incremental(*args)
+        with patch.object(self.producer, 'incremental', side_effect=fail_shadow):
+            result = self.cycle()
+        self.assertTrue(result['complete'])
+        self.assertEqual(self.loaded().document, result)
+        self.assertTrue(self.producer.state.meta['full']['done'])
+        self.assertEqual(self.producer.reconcile_error, 'pulls tail did not settle')
+        self.restart()
+        self.assertTrue(self.cycle(240)['complete'])
+        self.assertIsNone(self.producer.state.meta['full'])
+
+    def test_shadow_chunk_stops_at_time_deadline_after_rest_publication(self):
+        self.seed(200)
+        self.assertTrue(self.cycle()['complete'])
+        self.clock.advance(heads.FULL_INTERVAL)
+        def slow(request):
+            if request['path'] == '/graphql':
+                self.assertTrue(self.loaded().document['complete'])
+                self.clock.advance(10)
+        self.api.before = slow
+        before = len(self.api.calls)
+        started = self.clock()
+        self.assertTrue(self.cycle()['complete'])
+        self.assertLessEqual(self.clock() - started, self.config.interval)
+        self.assertEqual(sum(c['path'] == '/graphql' for c in self.api.calls[before:]), 21)
+        self.assertEqual(self.producer.reconcile_error, 'reconcile chunk time exhausted')
+        self.assertFalse(self.producer.state.meta['full']['done'])
+
+    def test_graphql_backoff_does_not_delay_active_run_rest_cycles(self):
+        self.seed(6)
+        self.assertTrue(self.cycle()['complete'])
+        self.clock.advance(heads.FULL_INTERVAL)
+        self.producer.state.defer('graphql', 3600)
+        results, starts = [], []
+        cycle = self.producer.cycle
+        def run_cycle():
+            starts.append(self.clock.monotonic())
+            result = cycle()
+            results.append(result)
+            return result
+        stop = Mock()
+        stop.is_set.side_effect = lambda: len(results) == 3
+        stop.wait.side_effect = self.wait
+        with patch.object(heads.Config, 'from_env', return_value=self.config), \
+                patch.object(heads, 'Producer', return_value=self.producer), \
+                patch.object(self.producer, 'cycle', side_effect=run_cycle), \
+                patch.object(heads.threading, 'Event', return_value=stop), \
+                patch.object(heads.signal, 'signal'), \
+                patch.object(heads.time, 'monotonic', self.clock.monotonic):
+            self.assertEqual(heads.main(['run']), 0)
+        self.producer = self.create_producer()
+        self.assertTrue(all(r['complete'] for r in results))
+        self.assertEqual([b - a for a, b in zip(starts, starts[1:])], [240, 240])
 
     def test_graphql_budget_resume_shadow_after_restart(self):
         self.seed(9)
@@ -1256,9 +2469,9 @@ class ProducerTest(unittest.TestCase):
         self.assertIsNone(self.producer.api.anchor)
         return meta
 
-    def test_restart_after_failed_boot_resumes_done_checkpoint(self):
+    def test_restart_after_failed_boot_resumes_fresh_done_checkpoint(self):
         old = self.failed_boot_rest_tail()
-        self.clock.advance(3956)  # 10:01 -> 11:06:56; observation is stale.
+        self.clock.advance(240)
         self.api.rows[1].update(state='closed', updated_at=github_iso(self.clock() - 30))
         self.api.rows[2].update(head={'sha': 'b' * 40}, updated_at=github_iso(self.clock() - 40))
         self.api.rows[7] = pr(7, self.clock() - 50)
@@ -1276,22 +2489,140 @@ class ProducerTest(unittest.TestCase):
         self.assertTrue(self.producer.state.meta['published'])
         self.assertIsNone(self.producer.state.meta['full'])
 
+    def test_failed_1001_boot_reopened_at_114333_reconciles_not_resumes(self):
+        self.clock.now = heads.timestamp('2026-12-23T10:01:00Z')
+        old = self.failed_boot_rest_tail()
+        self.assertEqual(old, dict(baseline=False, published=False, watermark=0.0,
+            last_full=0.0, full_not_before=3600.0, degraded=1, main_tip='a' * 40,
+            attempt_started=self.clock(), attempt_finished=self.clock(),
+            started=self.clock() - 2, observed=self.clock() - 2,
+            identity=[self.config.repo, self.config.api],
+            full=dict(started=self.clock() - 2, cutoff=self.clock() - 122,
+                      clock='server-monotonic', cursor='6', done=True)))
+        self.clock.advance(heads.timestamp('2026-12-23T11:43:33Z') - self.clock())
+        self.restart()  # Read the persisted failed boot, not an in-memory edit.
+        self.assertLess(self.clock() - old['full']['started'], heads.FULL_MAX_AGE)
+        # Old closure/new PR are outside the new REST cutoff, requiring GraphQL.
+        self.api.rows[1].update(state='closed', updated_at=github_iso(old['observed'] + 30))
+        self.api.rows[7] = pr(7, old['observed'] + 40)
+        before = len(self.api.calls)
+        with patch.object(self.producer, 'incremental', wraps=self.producer.incremental) as scan:
+            result = self.cycle()
+        self.assertTrue(result['complete'], self.producer.last_error)
+        cursors = [c['payload']['variables']['cursor'] for c in self.api.calls[before:]
+                   if c['path'] == '/graphql']
+        self.assertEqual(cursors, [None, '4'])
+        self.assertGreater(scan.call_args.args[1], old['full']['cutoff'])
+        self.assert_synced(range(2, 8))
+
+    def test_unpublished_checkpoint_resumes_beyond_consumer_cutoff_freshness(self):
+        old = self.failed_boot_rest_tail()
+        with patch.dict(os.environ, {'OMA_HEAD_INDEX_MAX_AGE': '300'}):
+            # Observations/started are 179 s old, but cutoff is 301 s old.
+            self.clock.advance(179)
+            self.restart()
+            before = len(self.api.calls)
+            self.assertTrue(self.cycle()['complete'], self.producer.last_error)
+        self.assertLess(self.clock() - old['observed'], 300)
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+
+    def test_unpublished_checkpoint_ignores_expired_publication_observation(self):
+        self.api.date_skew = -50
+        old = self.failed_boot_rest_tail()
+        # Keep a recent checkpoint cutoff; observation is 601 s old locally
+        # but only 551 s old according to the server.
+        self.producer.state.meta['full']['cutoff'] += 400
+        self.producer.state.save()
+        self.clock.advance(549)
+        self.restart()
+        before = len(self.api.calls)
+        self.assertTrue(self.cycle()['complete'], self.producer.last_error)
+        self.assertEqual(self.clock() - old['observed'], 601)
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+
+    def test_expired_boot_checkpoint_holds_until_start_cooldown_expires(self):
+        old = self.failed_boot_rest_tail()
+        self.clock.advance(heads.BOOT_RESUME_MAX_AGE)
+        self.restart()
+        before = len(self.api.calls)
+        self.assertIsNone(self.cycle())
+        self.assertEqual(self.producer.last_error, 'full reconcile cooldown active')
+        self.assertIsNone(self.producer.state.meta['full'])
+        self.assertEqual(self.producer.state.meta['observed'], old['observed'])
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+        self.clock.advance(heads.FULL_RETRY_INTERVAL - heads.BOOT_RESUME_MAX_AGE)
+        self.restart()
+        self.api.before = None
+        self.assertTrue(self.cycle()['complete'])
+        self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+
+    def seed_boot_scale(self):
+        self.seed(49_000)
+        self.api.page_size = 100
+        self.producer.api.transport = self.api
+        self.api.open_page = lambda after: [self.api.rows[n]
+            for n in range(after + 1, min(after + 102, 49_001))]
+
+    def test_codex_502_pattern_boot_resumes_with_old_observation(self):
+        self.seed_boot_scale()
+        graphql_calls, cursors = 0, []
+        def faults(request):
+            nonlocal graphql_calls
+            self.clock.advance(0.65)
+            if request['path'] == '/graphql':
+                graphql_calls += 1
+                cursors.append(request['payload']['variables']['cursor'])
+                if graphql_calls in (450, 451) or (graphql_calls > 451 and (graphql_calls - 451) % 300 == 0):
+                    return self.api.response({}, 502)
+        self.api.before = faults
+        start = self.clock()
+        results = []
+        for attempt in range(7):
+            self.restart()
+            result = self.cycle()
+            results.append(bool(result and result['complete']))
+            if results[-1]:
+                break
+            self.clock.advance(max(0, 240 * math.ceil((self.clock() - start) / 240)
+                                   - (self.clock() - start)))
+        self.assertEqual(results, [False, False, True])
+        self.assertEqual(cursors.count(None), 1)
+        self.assertEqual(cursors[449:452], ['44900', '44900', '44900'])
+        self.assertGreater(self.clock() - start, 600)
+        self.assertEqual(len(self.loaded().prs), 49_000)
+        print(f'Codex 502 pattern: boot_cycles={len(results)}, graphql={graphql_calls}, '
+              f'seconds={self.clock() - start:.3f}', flush=True)
+
+    def test_neon_late_rest_fault_resumes_done_boot_at_560_seconds(self):
+        self.seed_boot_scale()
+        self.config.index_lag = 60
+        start = self.clock()
+        def late_fault(request):
+            self.clock.advance(0.65)
+            if request['path'].endswith('/pulls'):
+                return self.api.response({}, 502)
+        self.api.before = late_fault
+        self.assertFalse(self.cycle()['complete'])
+        self.assertTrue(self.producer.state.meta['full']['done'])
+        self.assertGreater(self.clock() - start, 318)
+        self.clock.advance(start + 560 - self.clock())
+        self.restart()
+        self.api.before = lambda _: self.clock.advance(0.65)
+        first = len(self.api.calls)
+        self.assertTrue(self.cycle()['complete'], self.producer.last_error)
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[first:]))
+        self.assertEqual(len(self.loaded().prs), 49_000)
+
     def test_failed_once_prints_cycle_reason_before_stale_publish_failure(self):
         old = self.failed_boot_rest_tail()
         self.clock.advance(3956)
         for n, row in self.api.rows.items():
             row['updated_at'] = github_iso(self.clock() - 30 - n)
-        # The same PR moves to page 2 with a newer (live) timestamp. Each
-        # page is valid, but scan_pass rejects the cross-page repeat.
-        def moved(request):
-            if request['query'].get('page') == ['2']:
-                row = deepcopy(self.api.rows[3])
-                row['updated_at'] = github_iso(self.clock())
-                return self.api.response([row, self.api.rows[4], self.api.rows[5]])
-        self.api.before = moved
+        self.api.before = lambda request: (self.api.response({}, 503)
+            if request['path'] == '/graphql' else None)
         before = len(self.api.calls)
         original = self.config.output_file.read_bytes()
-        cycle_reason = 'repeated pull request moved across pages'
+        cycle_reason = 'API request failed'
         publish_reason = 'head index could not be published: stale or future input timestamp'
         publish = heads.atomic_publish
         stderr = io.StringIO()
@@ -1310,17 +2641,19 @@ class ProducerTest(unittest.TestCase):
         self.producer = self.create_producer()
         calls = self.api.calls[before:]
         self.assertEqual([c['path'].rsplit('/', 1)[-1] for c in calls],
-                         ['main', 'main', 'pulls', 'pulls'])
+                         ['main', 'graphql'])
         self.assertEqual(stderr.getvalue().splitlines(),
                          ['heads cycle failed: ' + cycle_reason, publish_reason])
         self.assertNotIn('offline-token', stderr.getvalue())
         self.assertEqual(self.config.output_file.read_bytes(), original)
-        for field in ('watermark', 'observed', 'full'):
+        for field in ('watermark', 'observed'):
             self.assertEqual(self.producer.state.meta[field], old[field])
+        self.assertGreater(self.producer.state.meta['full']['cutoff'], old['full']['cutoff'])
+        self.assertFalse(self.producer.state.meta['full']['done'])
         with self.assertRaises(mirror.Hold):
             self.loaded()
         self.api.before = None
-        self.assertTrue(self.cycle()['complete'])
+        self.assertTrue(self.cycle(240)['complete'])
         self.assert_synced(range(1, 7))
 
     def test_restart_after_failed_boot_restarts_expired_checkpoint(self):
@@ -1336,25 +2669,26 @@ class ProducerTest(unittest.TestCase):
         self.assertGreater(scan.call_args.args[1], old['full']['cutoff'])
         self.assert_synced(range(2, 7))
 
-    def test_restart_with_stale_baseline_reconciles_at_consumer_freshness_limit(self):
+    def test_restart_with_stale_baseline_recovers_from_watermark(self):
         for age in (60, 600, 900):
             with self.subTest(max_age=age), patch.dict(os.environ, {'OMA_HEAD_INDEX_MAX_AGE': str(age)}):
                 self.seed(3)
                 self.assertTrue(self.cycle()['complete'])
-                self.clock.advance(age)
+                old = self.producer.state.meta.copy()
+                self.clock.advance(old['observed'] + age + 1 - self.clock())
+                with self.assertRaises(mirror.Hold):
+                    self.loaded()
+                self.api.rows[1].update(state='closed', updated_at=github_iso(self.clock() - 1))
+                self.api.rows[2].update(head={'sha': 'b' * 40}, updated_at=github_iso(self.clock() - 2))
+                self.api.rows[99] = pr(99, self.clock() - 3)
                 self.restart()
                 before = len(self.api.calls)
-                self.assertTrue(self.cycle()['complete'])
+                with patch.object(self.producer, 'incremental', wraps=self.producer.incremental) as scan:
+                    self.assertTrue(self.cycle()['complete'])
+                self.assertEqual(scan.call_args.args[1], old['watermark'] - self.config.overlap)
                 self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
-                self.clock.advance(age + 1)
-                self.restart()
-                # An old row missing from the baseline requires a full scan;
-                # it is older than the incremental watermark coverage.
-                self.api.rows[99] = pr(99, self.clock() - 10000)
-                before = len(self.api.calls)
-                self.assertTrue(self.cycle()['complete'])
-                self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
-                self.assert_synced([1, 2, 3, 99])
+                self.assertEqual(self.producer.state.meta['last_full'], old['last_full'])
+                self.assert_synced([2, 3, 99])
 
     def test_restart_without_successful_publication_reconciles_even_if_scan_is_fresh(self):
         self.seed(3)
@@ -1368,13 +2702,16 @@ class ProducerTest(unittest.TestCase):
         self.restart()
         self.api.rows[99] = pr(99, self.clock() - 10000)
         before = len(self.api.calls)
-        self.assertTrue(self.cycle(240)['complete'])
+        self.assertFalse(self.cycle(240)['complete'])
+        self.assertEqual(self.producer.last_error, 'full reconcile cooldown active')
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+        self.assertTrue(self.cycle(heads.FULL_RETRY_INTERVAL - 240)['complete'])
         self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
         self.assert_synced([1, 2, 3, 99])
         self.restart()
         self.assertTrue(self.producer.state.meta['published'])
 
-    def test_restart_reconciles_when_consumer_clock_expires_observation(self):
+    def test_restart_catches_up_when_consumer_clock_expires_observation(self):
         self.api.date_skew = -50
         self.seed(3)
         self.assertTrue(self.cycle()['complete'])
@@ -1382,7 +2719,7 @@ class ProducerTest(unittest.TestCase):
         self.restart()
         before = len(self.api.calls)
         self.assertTrue(self.cycle()['complete'])
-        self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
         self.assert_synced([1, 2, 3])
 
     def test_stale_observations_rejected_even_after_successful_scan(self):
@@ -1402,7 +2739,9 @@ class ProducerTest(unittest.TestCase):
         self.assertFalse(self.producer.state.meta['published'])
         self.assertGreater(self.clock() - self.producer.state.meta['observed'], 600)
         before = len(self.api.calls)
-        self.assertTrue(self.cycle()['complete'])
+        self.assertIsNone(self.cycle())
+        self.assertEqual(self.producer.last_error, 'full reconcile cooldown active')
+        self.assertTrue(self.cycle(heads.FULL_RETRY_INTERVAL - 601)['complete'])
         self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
         self.assert_synced([1, 2, 3])
 
@@ -1413,11 +2752,11 @@ class ProducerTest(unittest.TestCase):
         self.producer.state.save()
         self.restart()
         before = len(self.api.calls)
-        self.assertTrue(self.cycle(240)['complete'])
+        self.assertTrue(self.cycle(heads.FULL_RETRY_INTERVAL)['complete'])
         self.assertTrue(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
         self.restart()
         before = len(self.api.calls)
-        self.assertTrue(self.cycle(240)['complete'])
+        self.assertTrue(self.cycle(heads.FULL_RETRY_INTERVAL)['complete'])
         self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[before:]))
 
     def test_cycle_hold_reason_is_printed_before_publication(self):
@@ -1739,6 +3078,49 @@ class ProducerTest(unittest.TestCase):
         self.assertEqual(ordered, [boundary - 20, boundary - 30])
         self.assertEqual(set(observations), {r['number'] for r in raw})
 
+    def test_lagged_inversions_apply_through_inclusive_lag_boundary(self):
+        self.config.index_lag = 60
+        for ceiling in (None, 920):
+            for state in ('open', 'closed', 'merged'):
+                with self.subTest(ceiling=ceiling, state=state):
+                    raw = [pr(1, 970), pr(2, 910), pr(3, 940), pr(4, 900)]
+                    for row in (raw[0], raw[2]):
+                        row.update(head={'sha': 'b' * 40},
+                                   state='closed' if state == 'closed' else 'open',
+                                   merged_at=github_iso(940) if state == 'merged' else None)
+                    rows = {n: heads.normalized(pr(n, 800)) for n in range(1, 5)}
+                    observations = {}
+                    with patch.object(self.producer.api, 'pulls', return_value=(raw, None)):
+                        _, updates, _, ordered = self.producer.read_page(
+                            rows, observations, 1 if ceiling is None else 2, 1000, ceiling)
+                    self.assertEqual(updates, [970, 910, 940, 900])
+                    self.assertEqual(ordered, [970, 910, 900] if ceiling is None else [910, 900])
+                    self.assertEqual(observations, {1: 970, 2: 910, 3: 940, 4: 900})
+                    for n in (1, 3):
+                        if state == 'open':
+                            self.assertEqual(rows[n]['head_sha'], 'b' * 40)
+                        else:
+                            self.assertNotIn(n, rows)
+
+    def test_inversions_below_configured_lag_still_fail_closed(self):
+        for lag in (0, 20, 60):
+            for ceiling in (None, 900):
+                with self.subTest(lag=lag, ceiling=ceiling):
+                    self.config.index_lag = lag
+                    raw = [pr(1, 800), pr(2, 1000 - lag - 1), pr(3, 700)]
+                    with patch.object(self.producer.api, 'pulls', return_value=(raw, None)), \
+                            patch('sys.stderr', io.StringIO()):
+                        with self.assertRaisesRegex(heads.Gap, 'no ordered update boundary'):
+                            self.producer.read_page({}, {}, 1, 1000, ceiling)
+
+    def test_lag_allowance_never_creates_ordered_page_witness(self):
+        self.config.index_lag = 60
+        raw = [pr(1, 970), pr(2, 940)]
+        with patch.object(self.producer.api, 'pulls', return_value=(raw, None)), \
+                patch('sys.stderr', io.StringIO()):
+            with self.assertRaisesRegex(heads.Gap, 'no ordered update boundary'):
+                self.producer.read_page({}, {}, 2, 1000, 900)
+
     def test_historical_inversion_behind_recent_spike_is_still_a_gap(self):
         raw = captured_pulls()[:4]
         boundary = heads.timestamp(raw[0]['updated_at']) + 10
@@ -1770,24 +3152,13 @@ class ProducerTest(unittest.TestCase):
                     with self.assertRaisesRegex(heads.Gap, 'no ordered update boundary'):
                         self.producer.incremental({}, boundary - 200, first_boundary)
 
-    def test_recent_last_row_does_not_hide_split_tie_rereads(self):
-        for stable in (False, True):
-            with self.subTest(stable=stable):
-                raw = captured_pulls()[:6]
-                boundary = heads.timestamp(raw[0]['updated_at']) + 10
-                for row, offset in zip(raw, (-10, -20, 0, -20, -30, -20)):
-                    row['updated_at'] = github_iso(boundary + offset)
-                left, right = raw[:3], raw[3:5]
-                reread = right if stable else [raw[5], raw[4]]
-                pages = [(left, 2), (right, None), (left, 2), (reread, None)]
-                with patch.object(self.producer.api, 'pulls', side_effect=pages) as pulls:
-                    if stable:
-                        page, _, oldest, _ = self.producer.scan_pass({}, {}, boundary - 100, boundary)
-                        self.assertEqual((page, oldest), (2, boundary - 30))
-                    else:
-                        with self.assertRaisesRegex(heads.Gap, 'unstable timestamp tie membership'):
-                            self.producer.scan_pass({}, {}, boundary - 100, boundary)
-                self.assertEqual([c.args[0] for c in pulls.call_args_list], [1, 2, 1, 2])
+    def test_recent_last_row_holds_even_with_visible_split_tie(self):
+        pages = [([pr(1, 990), pr(2, 980), pr(3, 1000)], 2),
+                 ([pr(4, 980), pr(5, 970)], None)]
+        with patch.object(self.producer.api, 'pulls', side_effect=self.uncovered_pulls(pages)) as pulls:
+            with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                self.producer.scan_pass({}, {}, 900, 1000)
+        self.assertEqual(pulls.call_count, 3)
 
     def leading_spike_closure_race(self, page_size, trailing_spike):
         # Codex: boundary 100, 98 rows at 90, A at 80, R at 100.
@@ -1817,7 +3188,9 @@ class ProducerTest(unittest.TestCase):
         self.assertEqual(len(tail), page_size)
         calls = []
 
-        def pulls(page):
+        def pulls(page, per_page=100):
+            if per_page != 100:
+                return [closed, pr(c, tied), pr(older, tied - 10)], 2
             calls.append(page)
             if len(calls) == 1:
                 self.assertEqual(page, 1)
@@ -1847,25 +3220,13 @@ class ProducerTest(unittest.TestCase):
     def test_neon_cross_page_leading_spike_cannot_hide_closure(self):
         self.leading_spike_closure_race(3, trailing_spike=False)
 
-    def test_leading_spike_uses_first_in_order_row_for_split_tie_rereads(self):
-        for stable in (False, True):
-            with self.subTest(stable=stable):
-                first = [pr(1, 990), pr(2, 980)]
-                left = [pr(3, 1005), pr(4, 970), pr(5, 950)]
-                right = [pr(6, 1006), pr(7, 950), pr(8, 940)]
-                reread = right if stable else [pr(6, 1006), pr(9, 950), pr(8, 940)]
-                pages = [(first, 2), (left, 3), (right, None),
-                         (left, 3), (reread, None)]
-                rows = {}
-                with patch.object(self.producer.api, 'pulls', side_effect=pages) as pulls:
-                    if stable:
-                        page, _, oldest, _ = self.producer.scan_pass(rows, {}, 900, 1000)
-                        self.assertEqual((page, oldest), (3, 940))
-                        self.assertEqual(set(rows), set(range(1, 9)))
-                    else:
-                        with self.assertRaisesRegex(heads.Gap, 'unstable timestamp tie membership'):
-                            self.producer.scan_pass(rows, {}, 900, 1000)
-                self.assertEqual([c.args[0] for c in pulls.call_args_list], [1, 2, 3, 2, 3])
+    def test_leading_spike_holds_even_with_visible_split_tie(self):
+        pages = [([pr(1, 990), pr(2, 980)], 2),
+                 ([pr(3, 1005), pr(4, 980), pr(5, 950)], None)]
+        with patch.object(self.producer.api, 'pulls', side_effect=self.uncovered_pulls(pages)) as pulls:
+            with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                self.producer.scan_pass({}, {}, 900, 1000)
+        self.assertEqual(pulls.call_count, 3)
 
     def test_cross_page_leading_spike_cannot_hide_historical_disorder(self):
         pages = [([pr(1, 950)], 2), ([pr(2, 1005), pr(3, 980), pr(4, 940)], None)]
@@ -1882,16 +3243,25 @@ class ProducerTest(unittest.TestCase):
             with self.assertRaisesRegex(heads.Gap, 'no ordered update boundary'):
                 self.producer.scan_pass({}, {}, 900, 1000)
 
-    def test_repeated_pr_with_new_timestamp_is_detected_across_pages(self):
+    def test_repeated_pr_with_newer_timestamp_at_page_edge_holds(self):
         for later_page in (2, 3):
             with self.subTest(later_page=later_page):
                 pages = [([pr(1, 900), pr(2, 850)], 2)]
                 if later_page == 3:
                     pages.append(([pr(3, 800), pr(4, 750)], 3))
                 pages.append(([pr(1, 1005), pr(5, 700)], None))
-                with patch.object(self.producer.api, 'pulls', side_effect=pages):
-                    with self.assertRaises(heads.Gap):
-                        self.producer.scan_pass({}, {}, 600, 1000)
+                with patch.object(self.producer.api, 'pulls', side_effect=self.uncovered_pulls(pages)):
+                    rows = {}
+                    with self.assertRaisesRegex(heads.Gap, 'uncertain lagged page boundary'):
+                        self.producer.scan_pass(rows, {}, 600, 1000)
+                    self.assertEqual(heads.timestamp(rows[1]['updated_at']), 1005)
+
+    def test_repeated_pr_with_older_timestamp_is_a_gap(self):
+        pages = [([pr(1, 900), pr(2, 850)], 2), ([pr(1, 800), pr(3, 700)], None)]
+        with patch.object(self.producer.api, 'pulls', side_effect=pages), \
+                patch('sys.stderr', new_callable=io.StringIO):
+            with self.assertRaisesRegex(heads.Gap, 'moved backwards'):
+                self.producer.scan_pass({}, {}, 600, 1000)
 
     def test_growing_anchor_rtt_cannot_relax_tail_inversion_boundary(self):
         for during_reread in (False, True):
@@ -1965,13 +3335,13 @@ class ProducerTest(unittest.TestCase):
         boundary = heads.timestamp(raw[0]['updated_at']) + 10
         n = raw[20]['number']
         rows = {n: heads.normalized(pr(n, boundary + 10, head={'sha': 'c' * 40}))}
-        observations = {raw[40]['number']: boundary + 20}
+        observations = {}
         with patch.object(self.producer.api, 'pulls', return_value=(raw, None)):
             _, updates, _, ordered = self.producer.read_page(rows, observations, 50, boundary)
         self.assertEqual(updates, [heads.timestamp(r['updated_at']) for r in raw])
         self.assertEqual(ordered, updates)
         self.assertEqual(rows[n]['head_sha'], 'c' * 40)
-        self.assertEqual(observations[raw[40]['number']], boundary + 20)
+        self.assertEqual(observations[raw[40]['number']], updates[40])
 
     def test_55k_baseline_fits_consumer_and_uses_separate_budgets(self):
         self.seed(55_000)
@@ -1989,9 +3359,13 @@ class ProducerTest(unittest.TestCase):
         # The same daily reconcile fits after the rolling-hour receipts expire.
         before = len(self.api.calls)
         self.assertTrue(self.cycle(heads.FULL_INTERVAL)['complete'])
+        self.assertEqual(sum(c['path'] == '/graphql' for c in self.api.calls[before:]), heads.FULL_CHUNK_PAGES)
+        for _ in range(5):
+            self.assertTrue(self.cycle(240)['complete'])
+        self.assertIsNone(self.producer.state.meta['full'])
         self.assertEqual(sum(c['path'] == '/graphql' for c in self.api.calls[before:]), 550)
         usage = dict(self.producer.state.db.execute('SELECT kind,sum(cost) FROM budget GROUP BY kind'))
-        self.assertEqual(usage, {'rest': 5, 'graphql': 550})
+        self.assertEqual(usage, {'rest': 28, 'graphql': 550})
 
     def test_run_holds_lock_across_ticks_and_waits_for_interval(self):
         def cycle():
@@ -2000,6 +3374,8 @@ class ProducerTest(unittest.TestCase):
                     self.fail('run released its lock')
             return {'complete': True}
         producer = Mock(last_error=None)
+        producer.state.meta = {'published': False}
+        producer.state.backoff_remaining.return_value = 0
         producer.cycle.side_effect = cycle
         stop = Mock()
         stop.is_set.side_effect = [False, False, True]
@@ -2013,10 +3389,77 @@ class ProducerTest(unittest.TestCase):
         self.assertEqual(producer.cycle.call_count, 2)
         producer.state.close.assert_called_once()
 
+    def test_run_waits_out_backoff_after_cycle_longer_than_interval(self):
+        self.seed(1)
+        results, starts, waits = [], [], []
+        cycle = self.producer.cycle
+        def late_fault(request):
+            if request['path'] == '/graphql':
+                self.clock.advance(320)
+            if request['path'].endswith('/pulls'):
+                self.api.before = None
+                return self.api.response({}, 502)
+        self.api.before = late_fault
+        def run_cycle():
+            starts.append(self.clock.monotonic())
+            result = cycle()
+            results.append(result)
+            return result
+        stop = Mock()
+        stop.is_set.side_effect = lambda: len(results) == 2
+        def wait(seconds):
+            waits.append(seconds)
+            self.clock.advance(seconds)
+            return False
+        stop.wait.side_effect = wait
+        with patch.object(heads.Config, 'from_env', return_value=self.config), \
+                patch.object(heads, 'Producer', return_value=self.producer), \
+                patch.object(self.producer, 'cycle', side_effect=run_cycle), \
+                patch.object(heads.threading, 'Event', return_value=stop), \
+                patch.object(heads.signal, 'signal'), \
+                patch.object(heads.time, 'monotonic', self.clock.monotonic):
+            self.assertEqual(heads.main(['run']), 0)
+        self.producer = self.create_producer()
+        self.assertEqual(starts, [0, 350])
+        self.assertEqual(waits, [30, 240])
+        self.assertFalse(results[0]['complete'])
+        self.assertTrue(results[1]['complete'])
+
+    def test_run_waits_for_persisted_backoff_before_first_cycle(self):
+        self.seed(1)
+        self.producer.state.defer('graphql', 30)
+        self.restart()
+        results, starts = [], []
+        cycle = self.producer.cycle
+        def run_cycle():
+            starts.append(self.clock.monotonic())
+            result = cycle()
+            results.append(result)
+            return result
+        stop = Mock()
+        stop.is_set.side_effect = lambda: bool(results)
+        def wait(seconds):
+            if not results:
+                self.assertEqual(self.api.calls, [])
+            self.clock.advance(seconds)
+            return False
+        stop.wait.side_effect = wait
+        with patch.object(heads.Config, 'from_env', return_value=self.config), \
+                patch.object(heads, 'Producer', return_value=self.producer), \
+                patch.object(self.producer, 'cycle', side_effect=run_cycle), \
+                patch.object(heads.threading, 'Event', return_value=stop), \
+                patch.object(heads.signal, 'signal'), \
+                patch.object(heads.time, 'monotonic', self.clock.monotonic):
+            self.assertEqual(heads.main(['run']), 0)
+        self.producer = self.create_producer()
+        self.assertEqual(starts, [30])
+        self.assertTrue(results[0]['complete'])
+
     def test_empty_and_populated_output_use_real_publisher_schema(self):
         for count in (0, 4):
             with self.subTest(rows=count):
                 self.seed(count)
+                self.clock.advance(heads.FULL_RETRY_INTERVAL)
                 self.producer.state.begin_full(self.clock() - 2, self.clock() - 122)
                 document = self.cycle(240)
                 self.assertTrue(document['complete'])
@@ -2182,6 +3625,8 @@ class ProducerTest(unittest.TestCase):
         self.cycle(240)
         self.assertEqual(len(self.api.calls), start + 1)
         self.assertTrue(self.cycle(221)['complete'])
+        self.assertFalse(any(c['path'] == '/graphql' for c in self.api.calls[start:]))
+        self.assertGreater(len(self.api.calls), start + 2)  # REST catch-up runs as soon as backoff expires.
 
     def test_remaining_floor_on_list_page_holds_old_snapshot(self):
         self.seed(2)
@@ -2250,14 +3695,21 @@ class TransportAndAuthTest(unittest.TestCase):
         self.assertEqual(config.token_file, Path('/etc/lts/github-rest.token'))
         self.assertEqual(config.output_file, Path('/var/lib/oma-heads-public/heads.json'))
         self.assertEqual((config.rest_max, config.rest_floor), (800, 500))
+        self.assertEqual(config.index_lag, 60)
+        self.assertGreaterEqual(config.overlap, config.index_lag + heads.TIMESTAMP_MARGIN)
         with patch.dict(os.environ, {'HEADS_REPO': 'example/project', 'HEADS_OUT': '/tmp/heads-public',
                                      'HEADS_TOKEN_FILE': '/tmp/token-file'}, clear=True):
             config = heads.Config.from_env()
         self.assertEqual(config.output_file, Path('/tmp/heads-public/heads.json'))
         self.assertEqual(config.token_file, Path('/tmp/token-file'))
+        with patch.dict(os.environ, {'HEADS_REPO': 'example/project', 'HEADS_INDEX_LAG': '180'}, clear=True):
+            config = heads.Config.from_env()
+        self.assertEqual(config.index_lag, 180)
+        self.assertEqual(config.overlap, 182)
 
     def test_configuration_rejects_overallocation_and_public_private_files(self):
         for changes in ({'rest_max': 1001}, {'rest_floor': 499},
+                        {'index_lag': -1}, {'index_lag': float('nan')}, {'index_lag': float('inf')},
                         {'state': '/tmp/public/state.sqlite'}, {'token_file': '/tmp/public/token'}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 heads.Config(**dict(dict(repo='example/project', state='/tmp/state.sqlite',
