@@ -781,6 +781,9 @@ else
   # where a claim reads main to check and to land: only the ref named is written. The lane's overlap runs two claims in one checkout, and
   # each fetch also moved refs/remotes/origin/main: two at once, and one of them failed on its lock with main already in
   # its own ref (22 Dec, run 51136812018: 5 times, three claims of 53 to 60 files given up))
+  if site_claim_rest_on; then
+    site_claim_main_fetch || die "cannot fetch main"
+  else
   for (( t = 1; ; t++ )); do
     # (each try is cut after SITE_MAIN_FETCH_SECONDS (300): a refused read can hold for 20 minutes)
     w=${SITE_MAIN_FETCH_SECONDS:-300}; [[ $w =~ ^[1-9][0-9]{0,3}$ ]] || w=300
@@ -788,6 +791,7 @@ else
     (( t < 3 )) || die "cannot fetch main"
     w=${SITE_MAIN_RETRY_SECONDS:-10}; [[ $w =~ ^[0-9]{1,3}$ ]] || w=10; sleep $(( 10#$w * t ))
   done
+  fi
 fi
 
 # --- the first addition of each statement and reduction on main ------------------------------------------------------

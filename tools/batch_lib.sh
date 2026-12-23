@@ -1,4 +1,76 @@
 #!/usr/bin/env bash
+
+# Claim-start REST is independent of the open-batch map's switches. Exact blobs
+# only (on, with zero or one trailing newline), read from main without lazy Git.
+# Prefer the job's checkout of main, as the other .github controls do; a cached
+# WS may predate rollout. The reader rechecks the REMOTE tip's verified switch.
+site_claim_rest_on() {
+  local at row dir=$WS ref=${BATCH_MAIN_REF:-refs/batch/main}
+  if [[ -n ${ROOT:-} ]] && at=$(GIT_NO_LAZY_FETCH=1 git -C "$ROOT" rev-parse -q --verify refs/remotes/origin/main 2>/dev/null) &&
+      [[ $(GIT_NO_LAZY_FETCH=1 git -C "$ROOT" rev-parse -q --verify HEAD 2>/dev/null) == "$at" ]]; then
+    dir=$ROOT; ref=$at
+  elif ! GIT_NO_LAZY_FETCH=1 git -C "$dir" rev-parse -q --verify "$ref^{commit}" > /dev/null 2>&1; then
+    ref=refs/remotes/origin/main
+  fi
+  row=$(GIT_NO_LAZY_FETCH=1 git -C "$dir" ls-tree "$ref" -- .github/site-claim-rest-main 2>/dev/null) || return 1
+  [[ $row != 100755\ * ]] || row="100644${row:6}"
+  [[ $row == $'100644 blob b3d86404ab540b6e27a80c1e6db0d9c0113e2ddd\t.github/site-claim-rest-main' ||
+     $row == $'100644 blob e8fd903040e47074997a7e14b6fcb3e41f6606d6\t.github/site-claim-rest-main' ]]
+}
+
+# Only called when ON. OFF retains the original Git retry block byte for byte.
+# All ON retries, waits, REST locks/calls/object import share the run's deadline.
+site_claim_main_fetch() {
+  local start now t=0 w wait_s end=0 d git_s token gd job head rc reason=unavailable
+  start=$(date +%s)
+  for d in "${SITE_DEADLINE:-0}" "${BATCH_PR_DEADLINE:-0}" "${deadline:-0}"; do
+    if [[ $d =~ ^[0-9]{1,12}$ ]] && (( 10#$d > 0 && (end == 0 || 10#$d < end) )); then end=$(( 10#$d )); fi
+  done
+  log "starting main fetch"
+  for (( t = 1; t <= 3; t++ )); do
+    w=${SITE_MAIN_FETCH_SECONDS:-300}; [[ $w =~ ^[1-9][0-9]{0,3}$ ]] || w=300
+    now=$(date +%s)
+    (( end == 0 || w < end - now - 5 )) || w=$(( end - now - 5 ))
+    if (( w < 1 )); then t=$(( t - 1 )); reason=deadline; break; fi
+    if timeout -k 5 "$w" "${G[@]}" fetch -q --no-tags --refmap= origin "+refs/heads/main:$MAIN_REF"; then
+      log "main fetched by Git in $(( $(date +%s) - start ))s (try $t)"; return 0
+    fi
+    (( t < 3 )) || break
+    wait_s=${SITE_MAIN_RETRY_SECONDS:-10}; [[ $wait_s =~ ^[0-9]{1,3}$ ]] || wait_s=10
+    wait_s=$(( 10#$wait_s * t ))
+    if (( end > 0 && $(date +%s) + wait_s + 6 >= end )); then reason=deadline; break; fi
+    sleep "$wait_s"
+  done
+  git_s=$(( $(date +%s) - start ))
+  w=${SITE_CLAIM_REST_MAIN_SECONDS:-120}; [[ $w =~ ^[1-9][0-9]{0,2}$ ]] || w=120
+  (( w <= 600 )) || w=600
+  now=$(date +%s)
+  (( end == 0 || w < end - now - 5 )) || w=$(( end - now - 5 ))
+  token=${GITHUB_TOKEN:-}; [[ ${SITE_CLAIM_REST_MAIN_JOB:-0} != 1 ]] || token=${GH_TOKEN:-}
+  if (( w < 1 )) || [[ $reason == deadline ]]; then reason=deadline
+  elif [[ ! $token =~ ^ghs_[A-Za-z0-9_.=-]+$ ]]; then reason='lane token unavailable'
+  elif ! command -v python3 > /dev/null || ! command -v curl > /dev/null; then reason='reader dependencies unavailable'
+  elif [[ ! -r $ROOT/.github/batch_map_rest_main.py || ! -r $ROOT/.github/site_claim_rest_objects.py ]]; then reason='reader unavailable'
+  elif ! gd=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse --absolute-git-dir); then reason='git directory unavailable'
+  else
+    job="$gd/oma-site-claim-rest-main/${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-job}"
+    rc=0
+    head=$(SITE_CLAIM_REST_MAIN_UNTIL=$end BATCH_MAIN_REF=$MAIN_REF GITHUB_TOKEN=$token \
+      timeout -k 5 "$w" python3 -I "$ROOT/.github/batch_map_rest_main.py" "$gd" "$w" "$job" 2> "$BC/main-rest.log") || rc=$?
+    cat "$BC/main-rest.log" >&2
+    if (( rc == 0 )) && [[ $head =~ ^[0-9a-f]{40}$ ]] &&
+        [[ $(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse --verify "$MAIN_REF") == "$head" ]]; then
+      # The verified trees and checkout blobs are here. Other missing blobs may
+      # use existing bounded REST readers or fail/hold; never a hidden Git fetch.
+      export GIT_NO_LAZY_FETCH=1
+      log "main read over REST in $(( $(date +%s) - now ))s after $t refused Git tries"; return 0
+    fi
+    reason=$(sed -n 's/^site claim REST main: failed: //p' "$BC/main-rest.log" | tail -1)
+    [[ -n $reason ]] || reason="reader exited $rc (timeout or incomplete objects)"
+  fi
+  log "main fetch: Git $t tries (${git_s}s), REST refused: $reason"
+  return 1
+}
 # Shared by the batch job's two inputs: [batch] pull requests (tools/batch_pr.sh) and submissions received by the site
 # (tools/site_batch.sh). Sourced, never run. The functions read the caller's globals at call time: WS (the checkout of
 # main), REPO, BC (work dir), G (git -C "$WS"), BATCH_PUSH_GAP/BATCH_PUSH_STAMP (landing gap).

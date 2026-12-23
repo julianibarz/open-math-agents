@@ -44,6 +44,8 @@ permissions:
 # credit in bulk. "0" turns it off (one by one, as before). The merger (backlog.yml) does not read this.
 env:
   OMA_CREDIT_BATCH: "1"
+  # Every GH_TOKEN below is this job's github.token, never a personal credential.
+  SITE_CLAIM_REST_MAIN_JOB: "1"
   # Shadow of credit at the checking server's accept (go-shadow, s2): the repository variable SITE_ACCEPT_SHADOW=1 makes
   # every site lane, split job and claim report the files it lands to the site's accept action (tools/site_batch.sh
   # accept_shadow: best effort, one try, records only, credits nothing; default 0: no call). RECHECK_ONE_IN (default 0:
