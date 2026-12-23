@@ -161,5 +161,45 @@ class BackoffTests(unittest.TestCase):
         self.assertEqual(state["wait_until"], self.now + 7200)
 
 
+class BlockerEntryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "entry"
+        self.identity = ("a" * 40, "b" * 40, "c" * 40)
+        self.header = "oma-rest-recheck 2 " + " ".join(self.identity)
+        self.complete = (self.header + " 2\nfiles/a\nfiles/é\noma-rest-recheck end\n").encode()
+
+    def test_complete_present_absent_and_empty(self):
+        self.path.write_bytes(self.complete)
+        self.assertEqual(mod.blocker_entry(self.path, "files/é"), (*self.identity, 0))
+        self.assertEqual(mod.blocker_entry(self.path, "files/absent"), (*self.identity, 1))
+        self.path.write_text(self.header + " 0\noma-rest-recheck end\n")
+        self.assertEqual(mod.blocker_entry(self.path, "files/a"), (*self.identity, 1))
+
+    def test_every_truncation_and_incorrect_count_is_unread(self):
+        for cut in range(len(self.complete)):
+            self.path.write_bytes(self.complete[:cut])
+            with self.subTest(cut=cut), self.assertRaises(mod.obj.NoAnswer):
+                mod.blocker_entry(self.path, "files/é")
+        for data in (self.complete.replace(b" 2\n", b" 1\n"),
+                     self.complete.replace(b"files/a\n", b""),
+                     self.complete + b"extra\n"):
+            self.path.write_bytes(data)
+            with self.assertRaises(mod.obj.NoAnswer):
+                mod.blocker_entry(self.path, "files/absent")
+
+    def test_read_failure_is_not_absence(self):
+        self.path.write_bytes(self.complete)
+        with patch.object(Path, "read_bytes", side_effect=OSError("read failed")):
+            with self.assertRaises(OSError):
+                mod.blocker_entry(self.path, "files/absent")
+        # The CLI maps a failed read to 2, including an error opening a directory.
+        for path in (self.path.parent / "missing", self.path.parent):
+            result = subprocess.run([sys.executable, "-I", mod.__file__, "--blocker-entry", str(path), "files/absent"], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, b"")
+
+
 if __name__ == "__main__":
     unittest.main()

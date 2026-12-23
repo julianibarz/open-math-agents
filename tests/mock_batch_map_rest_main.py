@@ -85,7 +85,7 @@ def commit_rows(selected):
 
 def comparison():
     have, head = path.removeprefix("compare/").split("...")
-    size, page = int(query["per_page"][0]), int(query["page"][0])
+    size, page = int(query["per_page"][0]), int(query.get("page", ["1"])[0])
     heads = git("rev-list", "--reverse", "--topo-order", head, "^" + have).decode().splitlines()
     behind = git("rev-list", have, "^" + head).decode().splitlines()
     status = "diverged" if heads and behind else "ahead" if heads else "behind" if behind else "identical"
@@ -95,8 +95,22 @@ def comparison():
         base = None
     # GitHub caps Compare commits at 250 TOTAL, regardless of pagination.
     selected = heads[:250][(page - 1) * size:page * size]
-    return {"total_commits": len(heads), "status": status,
-            "merge_base_commit": {"sha": base}, "commits": commit_rows(selected)}
+    commits = commit_rows(selected)
+    if settings.get("bad_head_commit"):
+        for row in commits:
+            row["commit"]["message"] += "wrong bytes"
+    files = []
+    if base:
+        rows = git("diff", "--name-status", "--no-renames", "-z", base, head).decode().split("\0")[:-1]
+        files = [{"filename": name, "status": {"A": "added", "D": "removed", "M": "modified"}[status],
+                  "sha": rev(f"{base if status == 'D' else head}:{name}")}
+                 for status, name in zip(rows[::2], rows[1::2])]
+    if settings.get("omit_file"):
+        files = files[1:]
+    if settings.get("full_files"):
+        files = files * 300
+    return {"total_commits": len(heads), "status": status, "base_commit": {"sha": have},
+            "merge_base_commit": {"sha": base}, "commits": commits, "files": files}
 
 
 def history():
@@ -127,6 +141,9 @@ def answer():
         return {"message": "fixture refused"}
     if path == "git/ref/heads/main":
         return {"object": {"type": "commit", "sha": rev("main")}}
+    if path.startswith("git/ref/pull/"):
+        ref = "refs/" + path.removeprefix("git/ref/")
+        return {"ref": ref, "object": {"type": "commit", "sha": rev(ref)}}
     if path.startswith("compare/"):
         return comparison()
     if path == "commits":
