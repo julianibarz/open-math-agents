@@ -139,11 +139,11 @@ export default defineConfig({
       // is the first 16 hex of its sha256; the test key hz1-test-1 is never taken unless OMA_HZ1_RECEIPT_TEST is "1",
       // which is never declared here). Declared because the hourly deploy (--force) replaces variables set in the dashboard.
       OMA_ACCEPT_SHADOW: bindings.text("1"),
-      // LIVE credit at the checking server's accept (lib/acceptshadow.ts, lib/submitstore.ts acceptCreditStmts): "1" makes
-      // a file accepted with a verified production receipt final at that acceptance (state 'accepted', credit owed, the
-      // GitHub mirror later); "0" (default) as before. Only with the owner's and Julian's go.
+      // LIVE mirror acceptance (lib/acceptshadow.ts, lib/submitstore.ts acceptCreditStmts): "1" makes
+      // a file accepted with a verified production receipt wait for the mirror (state 'accepted', no credit yet).
+      // The mirror landing report finalizes credit; "0" (default) as before. Only with the owner's and Julian's go.
       OMA_ACCEPT_CREDIT: bindings.text("0"),
-      // The kill switch of credit at acceptance (lib/acceptenv.ts): "1" refuses every accept write (shadow included) and
+      // The kill switch of live acceptance (lib/acceptenv.ts): "1" refuses every accept write (shadow included) and
       // the mirror's actions; rows already credited stay credited. The D1 row sub_meta 'accept_kill' (a runner re-check
       // mismatch) does the same. Keep it "1" when turning OMA_ACCEPT_CREDIT off while accepted rows are not mirrored yet
       // (their paths stay held as landed: lib/submitstore.ts acceptedUnmirrored).

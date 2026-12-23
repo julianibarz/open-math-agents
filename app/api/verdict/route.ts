@@ -97,8 +97,7 @@ async function post(req: Request) {
   let claimed: ClaimedSource = null;
   // When the file reached main (lib/points.ts pointsAtMerge): points are scored at that time, as the ledger scores them.
   let mergedAt: number | null = null;
-  // a receipt credited at the checking server's acceptance (OMA_ACCEPT_CREDIT; not on main yet): its source is the site's
-  // own body, whose sha256 the receipt signed (never GitHub's: the file is not there)
+  // a mirrored acceptance (OMA_ACCEPT_CREDIT): use the site's signed body at its final mirror commit
   let acceptedAt = false;
   if (b.receipt !== undefined) {
     // A file received through the site (lib/submitcore.ts) and landed by the batch job (tools/site_batch.sh): only from
@@ -112,7 +111,7 @@ async function post(req: Request) {
     const rec = await store.receiptForCredit(seq);
     if (!rec) return json({ error: "no_such_receipt" }, 404);
     if (rec.state === "accepted") {
-      // (OMA_ACCEPT_CREDIT only: its receipt verified and creditable, mergeSha its env_commit, as owed() gave it; else as
+      // (OMA_ACCEPT_CREDIT only: its receipt verified and creditable, mergeSha its mirror commit, as owed() gave it; else as
       // any receipt not landed)
       // (OMA_ACCEPT_CREDIT on, the kill switch off: lib/acceptenv.ts, loaded only here; not loadable: off)
       const ae = await import("@/lib/acceptenv").catch(() => null), sh = ae?.acceptShadowEnv();
@@ -121,11 +120,11 @@ async function post(req: Request) {
       if (!gate.ok) return json({ error: gate.error, hint: "report the landing to /api/queue first" }, 409);
       acceptedAt = true;
     } else if (rec.state !== "landed" || rec.landedSha !== b.mergeSha) return json({ error: "not_landed", hint: "report the landing to /api/queue first" }, 409);
-    pr = receiptAsPr(acceptedAt ? { ...rec, landedSha: b.mergeSha } : rec, SITE, b.status === "modified" ? "modified" : "added");
+    pr = receiptAsPr(acceptedAt ? { ...rec, landedSha: b.mergeSha } : rec, SITE, !acceptedAt && b.status === "modified" ? "modified" : "added");
     // (a body kept in the files' bucket that could not be read now: GitHub's copy only, never an empty payload)
     claimed = rec.bodyUnavailable ? null : { source: rec.content, blob: rec.gitBlob };
     // the landing commit's time (tools/site_batch.sh), else when the site recorded the landing
-    // (accepted: when the site recorded the acceptance, its landed_at, whatever the caller sends)
+    // (accepted: when the mirror finalized the landing, its landed_at, whatever the caller sends)
     mergedAt = acceptedAt ? mergeTime(rec.landedAt) : mergeTime(b.mergedAt) ?? mergeTime(rec.landedAt);
   } else {
     const n = Number(b.pr);

@@ -45,7 +45,7 @@ async function get(req: Request) {
     if (!paths.length || paths.length > 200 || !paths.every((p) => PATH_SHAPE_RE.test(p)) || (by !== "" && !HANDLE_RE.test(by))) return json({ error: "bad_request" }, 400);
     const live = store ? await submitLive() : false;
     if (!store || !live) return json(await earliestView(store, live, paths, by));   // (no read at all)
-    // (OMA_ACCEPT_CREDIT: a receipt credited at acceptance and not on main yet answers for its path, marked accepted:
+    // (OMA_ACCEPT_CREDIT: a receipt checked and waiting for the mirror and not on main yet answers for its path, marked accepted:
     // lib/acceptholds.ts; /api/desk/taken reads the same view and key)
     const acc = await acceptHolds();
     // Public and unauthenticated: the same set of paths and author is answered from a cache for EARLIEST_TTL seconds
@@ -94,18 +94,18 @@ async function get(req: Request) {
  *          only while OMA_ACCEPT_SHADOW is "1" (else 404 accept_shadow_disabled): records in sub_accept what crediting
  *          these checking-server accepts now WOULD decide (would_credit, refuse reasons); changes nothing else, never a
  *          state, a credit or the claims' order: {ok, shadow: true, results: [{seq, wouldCredit, wouldCreditSansLedger, refuse (all reasons),
- *          sigOk, credited}]}.
+ *          sigOk, credited, accepted?}]}.
  *          With OMA_ACCEPT_CREDIT "1" (LIVE, off by default): a file whose row says would_credit with a production receipt,
- *          still held by this claim, becomes 'accepted' (final, credit owed, mirror pending) in the same batch;
- *          credited: true for each such file (shadow: false); the first ~75 s after the switch is first seen on (the D1
+ *          still held by this claim, becomes 'accepted' (checked, waiting to land; no credit yet) in the same batch;
+ *          accepted: true and credited: false until mirrored for each such file (shadow: false); the first ~75 s after the switch is first seen on (the D1
  *          row sub_meta 'accept_credit_on') still a shadow (shadow: true). With a lane key (the accept lane): admit,
  *          envOnMain, admitAt and replacesBlob are the site's own (lib/acceptadmit.ts laneAdmit), the lane's ignored;
  *          refuse carries "admit:<code>"
  *   mirror_pending {limit, after?}: the bulk mirror's work list (tools/accept_mirror.sh; read only): {ok, more, files:
  *          [{seq, path, sha256, gitBlob, content, acceptedAt, envCommit, acceptance, receipt: {record, sig, key_id}}]}, ascending seq
  *   mirror_requeue {seqs, acceptances, reason}: atomically return matching pending acceptances to the queue.
- *   mirrored {seqs, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state
- *          'done'); idempotent, never a credit: {ok, updated}. All three: 409 accept_killed (the kill switch) or
+ *   mirrored {seqs, acceptances, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state
+ *          'done'); latches finality and makes credit due idempotently: {ok, updated}. All three: 409 accept_killed (the kill switch) or
  *          accept_credit_off (OMA_ACCEPT_CREDIT off)
  *   pr_ledger_put {gen, part, parts, seed, base_gen, final, through_at, from_at, rows: [{path, filing_at, pr, merged, blob}], epoch,
  *          contract: 12} (or the probe {probe: true}, or {invalidate: true, reason, contract: 12}): the PR ledger bridge
@@ -126,8 +126,8 @@ async function get(req: Request) {
  *   path_reserve {holder, items: [{path, seq?}] (or paths), ttl?}: a publisher's final reservation of the paths it is about
  *          to push (lib/acceptshadow.ts pathReserve; tools/path_reserve.sh), the one action that also takes the merger's
  *          backlog.yml@main token: {ok, required, reserved, until?, results: {<path>: {ok, by?}}}. A path held by a
- *          receipt credited at acceptance (mirror not done) answers ok: false, by "receipt <seq>": not pushed. With every
- *          accept switch off and no credited row unmirrored nothing can hold a path: all ok, nothing written (reserved:
+ *          receipt checked and waiting for the mirror (mirror not done) answers ok: false, by "receipt <seq>": not pushed. With every
+ *          accept switch off and no row waiting for the mirror nothing can hold a path: all ok, nothing written (reserved:
  *          false); required: whether a credit at acceptance may exist (the holds, lib/acceptholds.ts)
  */
 async function post(req: Request) {
@@ -215,7 +215,7 @@ async function post(req: Request) {
       const needsLocalOnly = b.needsLocalOnly === true;
       if (noLocal && needsLocalOnly) return json({ error: "bad_request", hint: "noLocal and needsLocalOnly" }, 400);
       // newPaths (true or 1; the accept lane's ACCEPT_LANE_NEW_PATHS): only whole submissions none of whose files has its
-      // path on main in the site's index (lib/submitstore.ts claim), so files that cannot be credited at acceptance are
+      // path on main in the site's index (lib/submitstore.ts claim), so files that cannot be accepted for mirroring are
       // never claimed only to be given back; echoed, so the caller knows the site applied it. Absent: as before
       const newPaths = b.newPaths === true || b.newPaths === 1;
       // openPrs: every open pull request, [batch] ones included, not rejected, from the merger's list (fresh: getPrList;
@@ -266,7 +266,7 @@ async function post(req: Request) {
       return json({ ok: true, released, ...(released.length ? {} : { note: "that receipt is not quarantined" }) });
     }
     case "owed": {
-      // (OMA_ACCEPT_CREDIT on and not killed: the receipts credited at acceptance too, landedSha their env_commit)
+      // (OMA_ACCEPT_CREDIT on and not killed: final mirrored receipts too, landedSha their mirror commit)
       const sh = (await acceptEnv())?.acceptShadowEnv();
       const withAccepted = !!sh && sh.credit && !sh.kill && (await acceptKillRecord(sh.db)) === null;
       if (withAccepted) await ensureAcceptSchema(sh!.db);
@@ -325,7 +325,7 @@ async function post(req: Request) {
         files = ad.files;
         console.log({ event: "queue_lane_admit", mode: lane, main: ad.main, admit: ad.codes });
       }
-      // OMA_ACCEPT_CREDIT on: also credited at acceptance, in the same batch, each file only on its own row's evaluation
+      // OMA_ACCEPT_CREDIT on: accepted for the mirror, in the same batch, each file only on its own row's evaluation
       // (lib/submitstore.ts acceptCreditStmts), once the switch has been armed longer than the holds' cache of "none"
       // (lib/acceptshadow.ts acceptCreditArmed: until then a shadow); off: shadow only
       const armed = sh.credit && (await acceptCreditArmed(sh.db, now));
@@ -352,26 +352,26 @@ async function post(req: Request) {
         return json({ ok: true, more: r.more, files: r.files });
       }
       // {seqs, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state 'done');
-      // idempotent, never a credit, a state or points: {ok, updated}
+      // idempotent finality; credit is now due through the normal ledger sweep: {ok, updated}
       const seqs = Array.isArray(b.seqs) && b.seqs.length >= 1 && b.seqs.length <= 2000 && b.seqs.every((x: unknown) => Number.isSafeInteger(x) && (x as number) > 0)
         ? (b.seqs as number[]) : null;
+      // Never infer the identity from the current row: an old report must not mutate a newer acceptance.
+      const acceptances = Array.isArray(b.acceptances) && seqs && b.acceptances.length === seqs.length &&
+        b.acceptances.every((x: MirrorAcceptance, i: number) => x && x.seq === seqs[i] &&
+          (x.claim === null || (typeof x.claim === "string" && x.claim.length <= 128)) &&
+          (x.hzKeyId === null || (typeof x.hzKeyId === "string" && x.hzKeyId.length <= 128)) &&
+          (x.hzSeq === null || Number.isSafeInteger(x.hzSeq)) &&
+          typeof x.acceptedAt === "string" && x.acceptedAt.length > 0 && x.acceptedAt.length <= 40)
+        ? b.acceptances as MirrorAcceptance[] : null;
+      if (!acceptances) return json({ error: "bad_request", hint: "acceptances: echo each mirror_pending acceptance in seqs order" }, 400);
       if (b.action === "mirror_requeue") {
-        // Never infer the identity from the current row: an old report must not mutate a newer acceptance.
-        const acceptances = Array.isArray(b.acceptances) && seqs && b.acceptances.length === seqs.length &&
-          b.acceptances.every((x: MirrorAcceptance, i: number) => x && x.seq === seqs[i] &&
-            (x.claim === null || (typeof x.claim === "string" && x.claim.length <= 128)) &&
-            (x.hzKeyId === null || (typeof x.hzKeyId === "string" && x.hzKeyId.length <= 128)) &&
-            (x.hzSeq === null || Number.isSafeInteger(x.hzSeq)) &&
-            typeof x.acceptedAt === "string" && x.acceptedAt.length > 0 && x.acceptedAt.length <= 40)
-          ? b.acceptances as MirrorAcceptance[] : null;
-        if (!acceptances) return json({ error: "bad_request", hint: "acceptances: echo each mirror_pending acceptance in seqs order" }, 400);
         if (!seqs || typeof b.reason !== "string" || !b.reason.trim() || b.reason.length > 240) return json({ error: "bad_request", hint: "seqs: 1-2000 receipt numbers; reason: 1-240 characters" }, 400);
         const updated = await store.mirrorRequeue(acceptances, b.reason.trim(), now);
         console.log({ event: "accept_mirror_requeued", files: seqs.length, updated, reason: b.reason.trim() });
         return json({ ok: true, updated });
       }
       if (!seqs || typeof b.mirror_sha !== "string" || !/^[0-9a-f]{40}$/.test(b.mirror_sha)) return json({ error: "bad_request", hint: "seqs: 1-2000 receipt numbers; mirror_sha: 40 hex" }, 400);
-      const updated = await store.mirrored(seqs, b.mirror_sha, now);
+      const updated = await store.mirrored(acceptances, b.mirror_sha, now);
       const lag = b.lagSeconds && typeof b.lagSeconds === "object" ? b.lagSeconds as Record<string, unknown> : null;
       console.log({ event: "accept_mirrored", files: seqs.length, updated, sha: b.mirror_sha, already: b.already === true,
         lag: lag ? { min: Number(lag.min), median: Number(lag.median), max: Number(lag.max), n: Number(lag.n) } : null });
@@ -430,11 +430,11 @@ async function post(req: Request) {
       const a = await acceptEnv();
       const h = a?.acceptHoldsEnv() ?? null;
       const allOk = () => Object.fromEntries(body.items.map((it) => [it.path, { ok: true }]));
-      // (no submissions binding: no receipt can be credited at acceptance; nothing to reserve against)
+      // (no submissions binding: no receipt can be accepted for mirroring; nothing to reserve against)
       if (!h) return json({ ok: true, required: false, reserved: false, results: allOk() });
       await store.init();
       const required = h.credit || h.kill || (await acceptUnmirroredExist(h.db));
-      // (every accept switch off and no credited row unmirrored: nothing written, as before; the shadow records leases, so
+      // (every accept switch off and no row waiting for the mirror: nothing written, as before; the shadow records leases, so
       // its rows show the receipts a live credit would have refused 'path_reserved')
       if (!required && !a?.acceptShadowEnv()) return json({ ok: true, required: false, reserved: false, results: allOk() });
       const r = await pathReserve(h.db, body, now);

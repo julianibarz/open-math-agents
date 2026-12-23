@@ -134,6 +134,8 @@ function hist(db, commit, agoMs, o = {}) {
 }
 const marks = (db) => db.prepare("SELECT COUNT(*) AS n FROM sub_lane_skip2").get().n;
 const states = (db) => Object.fromEntries(db.prepare("SELECT seq, state FROM sub_queue ORDER BY seq").all().map((r) => [r.seq, r.state]));
+// Every initial acceptance is pending, never a credit; refused rows have no accepted flag.
+const pendingAccepted = (r) => { assert.equal(r.credited, false, `receipt ${r.seq} must wait for the mirror`); return r.accepted === true; };
 const quietly = async (f) => { const logs = []; const ol = console.log; console.log = (...x) => logs.push(x.map((v) => JSON.stringify(v)).join(" ")); try { return [await f(), logs]; } finally { console.log = ol; } };
 
 test("r7: a lane accept with a valid receipt and no admit is admitted by the site's own checks (r6: refused not_admitted)", async () => {
@@ -143,14 +145,14 @@ test("r7: a lane accept with a valid receipt and no admit is admitted by the sit
   const [[st0, b0], logs0] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [laneFile(70, "proofs/a.lean", null)] }));
   assert.equal(st0, 200);
   // (r8: no signed env_commit, so no envOnMain from the site: env_commit_unknown too, the accept pinned to the admission's commit)
-  assert.deepEqual(b0.results.map((r) => [r.seq, r.credited, r.refuse.filter((x) => x !== "unsigned")]), [[70, false, ["not_admitted", "admit:receipt_refused", "env_commit_unknown"]]]);
+  assert.deepEqual(b0.results.map((r) => [r.seq, pendingAccepted(r), r.refuse.filter((x) => x !== "unsigned")]), [[70, false, ["not_admitted", "admit:receipt_refused", "env_commit_unknown"]]]);
   const [[, b1]] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [laneFile(70, "proofs/a.lean", await k.sign(record(70, "proofs/a.lean")))] }));
-  assert.deepEqual(b1.results.map((r) => [r.seq, r.credited, r.sigOk, r.refuse]), [[70, false, true, ["not_admitted", "admit:land_stop_unknown"]]]);
+  assert.deepEqual(b1.results.map((r) => [r.seq, pendingAccepted(r), r.sigOk, r.refuse]), [[70, false, true, ["not_admitted", "admit:land_stop_unknown"]]]);
   assert.deepEqual([states(db)[70], marks(db)], ["claimed", 0], "deferred: no mark, no rejection");
-  // the sync recorded MAIN with its facts: the same accept is admitted and credited (the lane sent no admit, no envOnMain)
+  // the sync recorded MAIN with its facts: the same accept is admitted and waits for the mirror (no lane admit/envOnMain)
   hist(db, MAIN, 60_000);
   const [[, b2], logs] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [laneFile(70, "proofs/a.lean", await k.sign(record(70, "proofs/a.lean")))] }));
-  assert.deepEqual(b2.results.map((r) => [r.seq, r.credited, r.sigOk, r.refuse]), [[70, true, true, []]]);
+  assert.deepEqual(b2.results.map((r) => [r.seq, pendingAccepted(r), r.sigOk, r.refuse]), [[70, true, true, []]]);
   assert.equal(states(db)[70], "accepted");
   assert.ok(logs.some((l) => l.includes('"event":"queue_lane_admit"') && l.includes('"ok":1')), logs.join("\n"));
   assert.ok(logs0.some((l) => l.includes('"receipt_refused":1')), logs0.join("\n"));
@@ -170,7 +172,7 @@ test("a lane's admit and envOnMain are ignored: asserting 'ok' never admits a fi
     laneFile(72, "proofs/c.lean", await k.sign(record(72, "proofs/c.lean", { env_commit: OLD })), { ...ok, envCommit: OLD, envOnMain: { env: OLD, main: MAIN } }),
     laneFile(73, "proofs/flg.lean", await k.sign(record(73, "proofs/flg.lean")), ok),   // (its statement flagged in review)
   ] }));
-  assert.deepEqual(body.results.map((r) => [r.seq, r.credited, r.refuse]), [
+  assert.deepEqual(body.results.map((r) => [r.seq, pendingAccepted(r), r.refuse]), [
     [70, true, []],
     [71, false, ["not_admitted", "admit:headers_unverifiable", "path_on_main"]],   // (stack s1: r3's path_on_main too)
     [72, false, ["not_admitted", "admit:env_unknown", "env_commit_unknown"]],
@@ -179,7 +181,7 @@ test("a lane's admit and envOnMain are ignored: asserting 'ok' never admits a fi
   // the land audit's stop on the index commit: nothing admitted, whatever the lane says
   hist(db, MAIN, 60_000, { landStop: 1 });
   const [[, b2]] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [laneFile(74, "proofs/e.lean", await k.sign(record(74, "proofs/e.lean")), ok)] }));
-  assert.deepEqual(b2.results.map((r) => [r.seq, r.credited, r.refuse]), [[74, false, ["not_admitted", "admit:land_stop"]]]);
+  assert.deepEqual(b2.results.map((r) => [r.seq, pendingAccepted(r), r.refuse]), [[74, false, ["not_admitted", "admit:land_stop"]]]);
   assert.deepEqual(states(db), { 70: "accepted", 71: "claimed", 72: "claimed", 73: "claimed", 74: "claimed" });
   assert.equal(marks(db), 0);
 });
@@ -199,7 +201,7 @@ test("envOnMain from the history: a recorded env_commit within the window is adm
     await f(70, "proofs/a.lean", E1), await f(71, "proofs/b.lean", E2), await f(72, "proofs/c.lean", E3),
     await f(73, "proofs/d.lean", E4), await f(74, "proofs/e.lean", E5), await f(75, "statements/t1.lean", E5), await f(76, "proofs/f.lean", E6),
   ] }));
-  assert.deepEqual(body.results.map((r) => [r.seq, r.credited, r.refuse]), [
+  assert.deepEqual(body.results.map((r) => [r.seq, pendingAccepted(r), r.refuse]), [
     [70, true, []],
     [71, false, ["not_admitted", "admit:env_unknown", "env_commit_unknown"]],
     [72, false, ["not_admitted", "admit:env_unknown", "env_commit_unknown"]],
@@ -218,18 +220,18 @@ test("an unknown env_commit is deferred and retryable: given back, then admitted
   const NEW = "b".repeat(40);
   const file = async () => laneFile(70, "proofs/a.lean", await k.sign(record(70, "proofs/a.lean", { env_commit: NEW })), { envCommit: NEW });
   const [[, b1]] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [await file()] }));
-  assert.deepEqual(b1.results.map((r) => [r.credited, r.refuse]), [[false, ["not_admitted", "admit:env_unknown", "env_commit_unknown"]]]);
+  assert.deepEqual(b1.results.map((r) => [pendingAccepted(r), r.refuse]), [[false, ["not_admitted", "admit:env_unknown", "env_commit_unknown"]]]);
   // the lane gives it back (live: a defer with a delay, no mark), and it is queued again, never rejected
-  const [[st]] = await quietly(() => post({ action: "report", claim: CLAIM, results: [{ seq: 70, outcome: "defer", retryAt: ISO(600_000), reason: "accept lane: not credited at acceptance" }] }));
+  const [[st]] = await quietly(() => post({ action: "report", claim: CLAIM, results: [{ seq: 70, outcome: "defer", retryAt: ISO(600_000), reason: "accept lane: not admitted" }] }));
   assert.equal(st, 200);
   assert.deepEqual([states(db)[70], marks(db)], ["queued", 0]);
-  // main moved to NEW and the site's sync published it (main_sync and its history): the same receipt, claimed again, credits
+  // main moved to NEW and the site's sync published it (main_sync and its history): the same receipt is accepted, waiting to land
   const store = globalThis.__store;
   db.prepare("UPDATE main_sync SET commit_sha = ?, obs_commit = ?").run(NEW, NEW);
   hist(db, NEW, 10_000);
   db.prepare("UPDATE sub_queue SET state = 'claimed', claim = ?, claim_until = ?, retry_at = NULL WHERE seq = 70").run(CLAIM, ISO(3600_000));
   const [[, b2]] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [await file()] }));
-  assert.deepEqual(b2.results.map((r) => [r.credited, r.refuse]), [[true, []]]);
+  assert.deepEqual(b2.results.map((r) => [pendingAccepted(r), r.refuse]), [[true, []]]);
   assert.ok(store);
 });
 
@@ -259,7 +261,7 @@ test("shadow: not_admitted is recorded with its reason code, and the summary cou
     laneFile(73, "proofs/d.lean", await k.sign(record(73, "proofs/d.lean", { verdict: "rejected" }))),         // flags_unknown, and not_accepted
   ] }));
   assert.equal(body.shadow, true);
-  assert.deepEqual(body.results.map((r) => [r.seq, r.credited, r.refuse]), [
+  assert.deepEqual(body.results.map((r) => [r.seq, pendingAccepted(r), r.refuse]), [
     [70, false, ["not_admitted", "admit:flags_unknown"]],
     [71, false, ["not_admitted", "admit:headers_unverifiable", "path_on_main"]],   // (stack s1: r3's path_on_main too)
     [72, false, ["not_admitted", "admit:env_unknown", "env_commit_unknown"]],
@@ -282,16 +284,44 @@ test("shadow: not_admitted is recorded with its reason code, and the summary cou
   assert.equal(sum.wouldCredit, 0);
 });
 
-test("the GitHub lanes' (OIDC) accept is unchanged: their own admit 'ok' and envOnMain are taken, no history needed", async () => {
+test("OIDC accepts wait, then become final at the mirror without any catalogue history", async () => {
   const { db, dbx } = await setup([[80, "proofs/g.lean"]]);
   const { k } = await laneSite(dbx, { credit: true });
   db.prepare("UPDATE sub_queue SET claim = 'c2026121912000099'").run();
   const OLDER = "d".repeat(40);
   const { POST } = await import("../app/api/queue/route.ts");
-  const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify({ action: "accept", oidc: "good", claim: "c2026121912000099",
-    files: [{ ...laneFile(80, "proofs/g.lean", await k.sign(record(80, "proofs/g.lean", { env_commit: OLDER }))), envCommit: OLDER, admit: "ok", envOnMain: { env: OLDER, main: MAIN }, admitAt: MAIN, replacesBlob: null }] }) }));
-  assert.deepEqual((await r.json()).results.map((x) => [x.seq, x.credited, x.refuse]), [[80, true, []]]);
+  const files = [{ ...laneFile(80, "proofs/g.lean", await k.sign(record(80, "proofs/g.lean", { env_commit: OLDER }))),
+    envCommit: OLDER, admit: "ok", envOnMain: { env: OLDER, main: MAIN }, admitAt: MAIN, replacesBlob: null }];
+  const post = async (body) => {
+    const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify({ oidc: "good", ...body }) }));
+    assert.equal(r.status, 200);
+    return r.json();
+  };
+  const accept = () => post({ action: "accept", claim: "c2026121912000099", files });
+  assert.deepEqual((await accept()).results.map((x) => [x.seq, x.accepted, x.credited, x.refuse]), [[80, true, false, []]]);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM main_sync_hist").get().n, 0);
+  const store = globalThis.__store;
+  assert.deepEqual(await store.owed(NOW, 20, true), []);
+  assert.deepEqual({ ...db.prepare("SELECT state, credit, landed_sha, landed_at FROM sub_queue WHERE seq = 80").get() },
+    { state: "accepted", credit: null, landed_sha: null, landed_at: null });
+  const pending = (await store.submission("sub1")).receipts.find((x) => x.seq === 80);
+  assert.equal(pending.mirrorState, "pending");
+  db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, 1, 'x')").run(sha(80), blob(80));
+  const acceptances = (await post({ action: "mirror_pending", limit: 20 })).files.map((x) => x.acceptance);
+  assert.equal(acceptances.length, 1);
+  const landed = "e".repeat(40);
+  const [first] = await quietly(() => post({ action: "mirrored", seqs: [80], acceptances, mirror_sha: landed }));
+  assert.deepEqual(first, { ok: true, updated: 1 });
+  assert.deepEqual((await accept()).results.map((x) => [x.seq, x.accepted, x.credited]), [[80, true, true]]);
+  assert.deepEqual((await store.owed(NOW, 20, true)).map((x) => [x.seq, x.landedSha]), [[80, landed]]);
+  assert.equal((await store.submission("sub1")).receipts.find((x) => x.seq === 80).mirrorState, "done");
+  // An unrelated later catalogue version and an absent history cannot remove this latched finality.
+  db.prepare("UPDATE main_sync SET commit_sha = ?, obs_commit = ?").run("f".repeat(40), "f".repeat(40));
+  db.prepare("DELETE FROM main_sync_hist").run();
+  assert.deepEqual((await store.owed(NOW, 20, true)).map((x) => [x.seq, x.landedSha]), [[80, landed]]);
+  const [second] = await quietly(() => post({ action: "mirrored", seqs: [80], acceptances, mirror_sha: "f".repeat(40) }));
+  assert.deepEqual(second, { ok: true, updated: 0 });
+  assert.equal((await store.acceptedReceipt(80)).mirrorSha, landed);
 });
 
 // ---- r8: Julian's review of r7 (P1: a path on main; P2: the accept pinned to the admission's commit, main_sync_hist
@@ -307,7 +337,7 @@ test("r8 P1: a path on main is checked first for every path: a statement or redu
   onMain.run(S9, "9".repeat(40)); onMain.run(R9, blob(71)); onMain.run(PA, blob(72));
   const f = async (seq, path) => laneFile(seq, path, await k.sign(record(seq, path)));
   const [[, body], logs] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [await f(70, S9), await f(71, R9), await f(72, PA), await f(73, NEWS)] }));
-  assert.deepEqual(body.results.map((r) => [r.seq, r.credited, r.refuse]), [
+  assert.deepEqual(body.results.map((r) => [r.seq, pendingAccepted(r), r.refuse]), [
     [70, false, ["not_admitted", "admit:already_on_main", "path_on_main"]],   // (r7: credited, admit "ok"; stack s1: r3's path_on_main too)
     [71, false, ["not_admitted", "admit:already_on_main", "path_on_main"]],   // (r7: credited, admit "ok"; stack s2: r5's path_on_main, any occupant)
     [72, false, ["not_admitted", "admit:already_on_main", "path_on_main"]],   // (r7: headers_unverifiable; stack s2: r5's path_on_main)
@@ -336,7 +366,7 @@ test("r8 P2: the accept is pinned to the commit the admission was decided at: an
   const r = await acceptShadow(dbx, CLAIM, ad.files, NOW, { verify, maxAgeMs: 1800000 });
   // (stack s1: the pin is r3's admitAt, so admit_stale too)
   assert.deepEqual(r.map((x) => [x.wouldCredit, x.refuse.filter((y) => y !== "prereq_changed")]), [[false, ["env_commit_unknown", "admit_stale"]]]);
-  // back on the admission's commit: credited
+  // back on the admission's commit: would credit after landing
   db.prepare("UPDATE main_sync SET commit_sha = ?, obs_commit = ?").run(MAIN, MAIN);
   const r2 = await acceptShadow(dbx, CLAIM, ad.files, NOW, { verify, maxAgeMs: 1800000 });
   assert.deepEqual(r2.map((x) => [x.wouldCredit, x.refuse]), [[true, []]]);
@@ -402,16 +432,16 @@ test("r8 P2: main rolled back (an invalidation): main_sync_hist emptied in the s
   assert.deepEqual(ad.files.map((f) => [f.admit, f.envOnMain]), [["env_unknown", null]]);
 });
 
-test("hz1's own seq (prod 19 Dec): a lane accept whose record carries hz1's counter is admitted and credited through its claim's batch only", async () => {
+test("hz1's own seq (prod 19 Dec): a lane accept whose record carries hz1's counter is admitted to wait for the mirror through its claim's batch only", async () => {
   const { db, dbx } = await setup();
   const { k, post } = await laneSite(dbx);
   hist(db, MAIN, 60_000);
   // (another claim's batch: receipt_refused at the admission, receipt_mismatch at the accept; never credited)
   const [[, b0]] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [laneFile(71, "proofs/b.lean",
     await k.sign(record(71, "proofs/b.lean", { seq: 1713, client_batch_id: "c20261219120000hzl0a1b2c3e-p1" })))] }));
-  assert.deepEqual(b0.results.map((r) => [r.seq, r.credited, r.sigOk, r.refuse.includes("receipt_mismatch"), r.refuse.includes("admit:receipt_refused")]), [[71, false, false, true, true]]);
+  assert.deepEqual(b0.results.map((r) => [r.seq, pendingAccepted(r), r.sigOk, r.refuse.includes("receipt_mismatch"), r.refuse.includes("admit:receipt_refused")]), [[71, false, false, true, true]]);
   const [[, b1]] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [laneFile(70, "proofs/a.lean",
     await k.sign(record(70, "proofs/a.lean", { seq: 1712, client_batch_id: `${CLAIM}-p1` })))] }));
-  assert.deepEqual(b1.results.map((r) => [r.seq, r.credited, r.sigOk, r.refuse]), [[70, true, true, []]]);
+  assert.deepEqual(b1.results.map((r) => [r.seq, pendingAccepted(r), r.sigOk, r.refuse]), [[70, true, true, []]]);
   assert.equal(states(db)[70], "accepted");
 });

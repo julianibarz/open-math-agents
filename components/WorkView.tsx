@@ -263,16 +263,18 @@ export default function WorkView({ w, q = {} }: { w: Work; q?: WorkQuery }) {
               {mine.counts.withheld > 0 && <> · {n(mine.counts.withheld)} merged, credit withheld</>}
               {mine.counts.refused > 0 && <> · {n(mine.counts.refused)} merged, credit refused</>}
             </p>
-            {mine.waiting.length > 0 && <p className="sub">
+            {mine.waiting.some((f) => !f.mirrorPending) && <p className="sub">
               No time is given for these: the order is not strictly first come, first served (each person has a share), and tests against past days were often wrong by several times. The place counts files received before yours.
             </p>}
             <Rows rows={mine.waiting} of={mine.counts.waiting} row={(f) => {
               const l = fileLabel(f.path);
               return <div className="history-row" key={f.seq}>
                 <span className="chk">{l.kind}</span>
-                <div>{l.id}{f.reason && <span className="queue-note">Put back in line: {f.reason.slice(0, 200)}</span>}</div>
+                <div>{l.id}{f.mirrorPending ? <span className="queue-note">Checked, waiting to land</span>
+                  : f.reason && <span className="queue-note">Put back in line: {f.reason.slice(0, 200)}</span>}</div>
                 <time dateTime={f.at} title={utc(f.at)}>Received {dayOf(f.at)}</time>
-                <span className="profile-points">{line ? <><b>about #{n(sitePlace(line, f.seq))}</b><small>of {n(line.total)} by date received</small></> : <small>Place unavailable</small>}</span>
+                <span className="profile-points">{f.mirrorPending ? <small>Waiting for the mirror</small>
+                  : line ? <><b>about #{n(sitePlace(line, f.seq))}</b><small>of {n(line.total)} by date received</small></> : <small>Place unavailable</small>}</span>
               </div>;
             }} />
           </>}

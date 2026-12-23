@@ -1,9 +1,9 @@
 # The final reservation of a path, publisher's side (sourced, or run as `bash tools/path_reserve.sh reserve ...`;
 # trusted code, never pull request content). Julian's P1 (19 Dec 2026 13:36Z), the cross-lane race: a pull request
 # passed the accepted-hold check (tools/batch_pr.sh filing order, tools/site_receipt.sh), a site receipt of the same path
-# was credited at acceptance after that check, and the pull request still landed: two credit identities for one path.
+# was accepted for mirroring after that check, and the pull request still landed: two credit identities for one path.
 # The fix is one shared reservation per path on the site (D1 sub_path_reserve, lib/acceptshadow.ts PATH_RESERVE_*):
-# the accept takes it in the transaction that credits, and every publisher takes it right before every push that may
+# the accept takes it in the transaction that queues mirroring, and every publisher takes it right before every push that may
 # land the path. Whoever is first holds the path; a publisher that does not get it does not push that path (held, never
 # rejected for it; nothing is revoked) and an accept that finds a live lease does not credit ('path_reserved').
 #

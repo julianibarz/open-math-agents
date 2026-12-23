@@ -1,3 +1,4 @@
+import { mirrorAcceptances } from "./mirror_identity.mjs";
 // POST /api/queue's accept actions (app/api/queue/route.ts) over real tables (node:sqlite), the Worker's settings
 // stubbed (lib/acceptenv.ts): every switch off answers as before (404, today's owed), the kill switch (OMA_ACCEPT_KILL or
 // the D1 row a re-check mismatch writes) refuses accept writes and the mirror's actions, the credit off refuses the mirror.
@@ -96,7 +97,7 @@ test("the kill switch: OMA_ACCEPT_KILL or a re-check mismatch refuses every acce
   const { db, dbx } = await setup();
   const { POST } = await import("../app/api/queue/route.ts");
   const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
-  const mirrored = { action: "mirrored", oidc: "good", seqs: [5], mirror_sha: "a".repeat(40), already: false, lagSeconds: { min: 1, median: 2, max: 3, n: 1 } };
+  const mirrored = { action: "mirrored", oidc: "good", seqs: [5], acceptances: [{seq: 5, claim: null, hzKeyId: null, hzSeq: null, acceptedAt: ISO(0)}], mirror_sha: "a".repeat(40), already: false, lagSeconds: { min: 1, median: 2, max: 3, n: 1 } };
   const pending = { action: "mirror_pending", oidc: "good", limit: 200 };
   // shadow on: accept records; the mirror refused (the credit is off)
   globalThis.__acc = acc(dbx);
@@ -337,6 +338,11 @@ test("mirror_requeue uses mirror auth/switches, validates reports, and never rel
   globalThis.__acc = null;
   assert.deepEqual(await post(report), [409, { error: "accept_credit_off" }]);
   globalThis.__acc = acc(dbx, { credit: true });
+  const landing = { ...report, action: "mirrored", mirror_sha: "a".repeat(40) };
+  for (const extra of [{ acceptances: undefined }, { acceptances: [] }, { acceptances: [{seq: 6}] },
+    { acceptances: [{ ...report.acceptances[0], hzSeq: 1.5 }] }, { mirror_sha: "invalid" }]) {
+    assert.equal((await post({ ...landing, ...extra }))[0], 400, "mirrored requires the persisted acceptance identity");
+  }
   for (const oidc of [undefined, "bad", "ingest", "merger"]) assert.deepEqual(await post({ ...report, oidc }), [401, { error: "unauthorized" }]);
   for (const extra of [{ acceptances: undefined }, { acceptances: [] }, { acceptances: [{seq: 6}] }, { seqs: [] }, { seqs: [0] }, { seqs: ["5"] }, { seqs: Array(2001).fill(5) }, { reason: "" }, { reason: "  " }, { reason: 5 }, { reason: "x".repeat(241) }]) {
     assert.equal((await post({ ...report, ...extra }))[0], 400);
@@ -352,6 +358,7 @@ test("mirror_requeue uses mirror auth/switches, validates reports, and never rel
   const before = JSON.stringify(db.prepare("SELECT * FROM sub_queue").all());
   for (const field of [{ claim: "new-claim" }, { hzKeyId: "new-key" }, { hzSeq: 77 }, { acceptedAt: ISO(1) }]) {
     assert.deepEqual(await post({ ...report, acceptances: [{ ...report.acceptances[0], ...field }] }), [200, { ok: true, updated: 0 }]);
+    assert.deepEqual(await post({ ...landing, acceptances: [{ ...report.acceptances[0], ...field }] }), [200, { ok: true, updated: 0 }]);
     assert.equal(JSON.stringify(db.prepare("SELECT * FROM sub_queue").all()), before);
   }
   globalThis.__acc = acc(dbx);
@@ -361,7 +368,7 @@ test("mirror_requeue uses mirror auth/switches, validates reports, and never rel
   assert.deepEqual(await post(report), [200, { ok: true, updated: 1 }]);
   assert.deepEqual(await post(report), [200, { ok: true, updated: 0 }]);
   assert.equal(db.prepare("SELECT attempts FROM sub_queue WHERE seq = 5").get().attempts, 1);
-  assert.deepEqual({ ...db.prepare("SELECT state, credit FROM sub_queue WHERE seq = 5").get() }, { state: "queued", credit: "ok" });
+  assert.deepEqual({ ...db.prepare("SELECT state, credit FROM sub_queue WHERE seq = 5").get() }, { state: "queued", credit: null });
   assert.equal(db.prepare("SELECT reason FROM sub_queue WHERE seq = 5").get().reason, "already proved: twin other is on main");
   assert.deepEqual(await post({ action: "owed", oidc: "good" }), [200, { ok: true, files: [] }]);
   db.exec("UPDATE sub_queue SET state = 'accepted'; UPDATE sub_accept SET mirror_state = 'pending'");
@@ -369,5 +376,5 @@ test("mirror_requeue uses mirror auth/switches, validates reports, and never rel
   assert.deepEqual(await post(mirrored), [200, { ok: true, updated: 1 }]);
   assert.deepEqual(await post(report), [200, { ok: true, updated: 0 }]);
   assert.deepEqual(await post(mirrored), [200, { ok: true, updated: 0 }]);
-  assert.deepEqual({ ...db.prepare("SELECT state, credit, landed_sha FROM sub_queue WHERE seq = 5").get() }, { state: "accepted", credit: "ok", landed_sha: null });
+  assert.deepEqual({ ...db.prepare("SELECT state, credit, landed_sha FROM sub_queue WHERE seq = 5").get() }, { state: "accepted", credit: "owed", landed_sha: mirrored.mirror_sha });
 });

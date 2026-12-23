@@ -126,7 +126,7 @@ const mainReader = (t: Trace): OnMain => async (ids) => {
 };
 
 /** The proofs waiting in the site's queue that keep these problems (or steps) from `me` now, by id (lib/deskholds.ts:
- * credited at acceptance, or accepted by the checking server and still open, any author; or another author's of the last
+ * accepted for mirroring, or accepted by the checking server and still open, any author; or another author's of the last
  * SITE_HOLD_MS, not a capped handle), the problem's twin listing too (as GET /api/desk/taken). Within the request's
  * budget `b`; null when the queue cannot tell: the desk then answers 503 (as before 21 Dec with DESK_FAIL_OPEN=1). */
 type SiteHold = DeskHold;

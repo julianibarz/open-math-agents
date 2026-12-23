@@ -1,9 +1,12 @@
 """The shell mock's requeue protocol, without opening loopback sockets."""
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -43,6 +46,79 @@ class MirrorRequeueMock(unittest.TestCase):
         return self.post(dict(action="mirror_requeue", seqs=[1], acceptances=[identity or self.identity],
                               reason="already_proved:twin beta is on main"))
 
+    def row(self, seq, *, acceptance=None, sig="signature"):
+        content = "fixture bytes"
+        sha = hashlib.sha256(content.encode()).hexdigest()
+        blob = hashlib.sha1(f"blob {len(content)}\0{content}".encode()).hexdigest()
+        record = dict(seq=seq, path=f"proofs/p{seq}.lean", key_id="key-a", verdict="accepted",
+                      sha256=sha, git_blob=blob, env_commit="a" * 40, prereqs=[])
+        return dict(seq=seq, path=record["path"], content=content, sha256=sha, gitBlob=blob,
+                    acceptedAt=self.identity["acceptedAt"],
+                    acceptance=acceptance if acceptance is not None else {**self.identity, "seq": seq, "hzSeq": seq},
+                    receipt=dict(record=json.dumps(record), sig=sig, key_id="key-a"))
+
+    def run_rows(self, rows):
+        """Run production row validation/report construction, then replay requests through the real mock handler."""
+        (self.site / "mirror.rows").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        (self.site / "mirror_pending.json").write_text(json.dumps(rows))
+        repo = self.site / "repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        source = (ROOT / "tools/accept_mirror.sh").read_text()
+        functions = source[source.index("round_rows() {"):source.index("# Recover reports across")]
+        functions += source[source.index("report_requeue_identity() {"):source.index("# Same lint/length rules")]
+        functions += source[source.index("drop_done() {"):source.index("landed() {")]
+        script = f"""set -euo pipefail
+BC={shlex.quote(str(self.site))}; G=(git -C {shlex.quote(str(repo))})
+GOT={len(rows)}; MORE=0; REPORT_FAILED=0; KILL_STOP=0
+SUB_RE='^(proofs|reductions|statements)/[A-Za-z0-9_.-]+[.]lean$'
+SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ACCEPTANCE=(); HELD=(); ADD=(); ALREADY=(); CONFLICT=()
+declare -A SKIP_ID=()
+log() {{ printf '%s\\n' "$*" >&2; }}
+# This test covers the queue contract; signature verification has its own shell cases.
+sig_ok() {{ jq -e '.sig != ""' <<< "$1" >/dev/null; }}
+queue_api() {{ printf '%s\\n' "$1" >> "$BC/reports.jsonl"; }}
+mirror() {{ printf '%s\\n' "${{SEQ[@]}}"; }}
+"""
+        result = subprocess.run(["bash"], input=script + functions + "\nround_rows\n", text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reports = self.site / "reports.jsonl"
+        bodies = [json.loads(line) for line in reports.read_text().splitlines()] if reports.exists() else []
+        for body in bodies:
+            self.assertEqual(self.post(body), [200, dict(ok=True, updated=1)], body)
+        return result, bodies
+
+    def test_mismatched_row_identity_is_held_while_other_rows_continue(self):
+        wrong = self.row(6, acceptance=self.row(5)["acceptance"])
+        result, bodies = self.run_rows([wrong, self.row(7, sig=""), self.row(1)])
+        self.assertEqual(result.stdout.strip(), "1")
+        self.assertIn("receipt 6 (proofs/p6.lean): MISMATCH", result.stderr)
+        self.assertIn("receipt 7 (proofs/p7.lean): MISMATCH", result.stderr)
+        self.assertIn("signature not verified under a pinned key", result.stderr)
+        self.assertEqual(bodies, [dict(action="mirror_requeue", seqs=[7], acceptances=[self.row(7)["acceptance"]],
+                                     reason="receipt_mismatch")])
+
+    def test_invalid_identity_fields_are_held_without_reports(self):
+        changes = [{"seq": True}, {"seq": "1"}, {"seq": 1.5}, {"claim": []}, {"claim": "x" * 129},
+                   {"hzKeyId": 1}, {"hzKeyId": "x" * 129}, {"hzSeq": True}, {"hzSeq": 1.5},
+                   {"hzSeq": 9007199254740992}, {"acceptedAt": None}, {"acceptedAt": ""},
+                   {"acceptedAt": "x" * 41}]
+        rows = [self.row(n, acceptance={**self.row(n)["acceptance"], **change})
+                for n, change in enumerate(changes, start=10)]
+        for field in self.identity:
+            row = self.row(10 + len(rows))
+            del row["acceptance"][field]
+            rows.append(row)
+        result, bodies = self.run_rows([*rows, self.row(1)])
+        self.assertEqual(result.stdout.strip(), "1")
+        self.assertEqual(bodies, [])
+        self.assertEqual(result.stderr.count("MISMATCH"), len(rows))
+
+    def test_nullable_identity_fields_are_echoed_for_requeue(self):
+        row = self.row(1, acceptance={**self.identity, "claim": None, "hzKeyId": None, "hzSeq": None}, sig="")
+        result, bodies = self.run_rows([row])
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(bodies[0]["acceptances"], [row["acceptance"]])
+
     def test_requeue_identity_replay_and_new_acceptance(self):
         for field in ({"claim": "other"}, {"hzKeyId": "other"}, {"hzSeq": 48}, {"acceptedAt": "later"}):
             self.assertEqual(self.report({**self.identity, **field}), [200, dict(ok=True, updated=0)])
@@ -70,8 +146,22 @@ class MirrorRequeueMock(unittest.TestCase):
             (self.site / marker).touch()
             self.assertEqual(self.report()[0], code)
             (self.site / marker).unlink()
-        self.assertEqual(self.post(dict(action="mirrored", seqs=[1], mirror_sha="a" * 40))[0], 200)
+        self.assertEqual(self.post(dict(action="mirrored", seqs=[1], acceptances=[self.identity], mirror_sha="a" * 40))[0], 200)
         self.assertEqual(self.report(), [200, dict(ok=True, updated=0)])
+
+    def test_mirrored_identity_and_finality_are_latched(self):
+        body = dict(action="mirrored", seqs=[1], acceptances=[self.identity], mirror_sha="a" * 40)
+        self.assertEqual(self.post({**body, "acceptances": []})[0], 400)
+        for change in ({"claim": "new"}, {"hzKeyId": "new"}, {"hzSeq": 99}, {"acceptedAt": "later"}):
+            self.assertEqual(self.post({**body, "acceptances": [{**self.identity, **change}]}),
+                             [200, dict(ok=True, updated=0)])
+        self.assertEqual(self.post(body), [200, dict(ok=True, updated=1)])
+        self.assertEqual(self.post({**body, "mirror_sha": "b" * 40}), [200, dict(ok=True, updated=0)])
+        self.assertEqual(self.report(), [200, dict(ok=True, updated=0)])
+        newer = {**self.identity, "claim": "new", "hzSeq": 99}
+        self.publish(newer)
+        self.assertEqual(self.post({**body, "acceptances": [newer]}), [200, dict(ok=True, updated=0)])
+        self.assertEqual(self.report(newer), [200, dict(ok=True, updated=0)])
 
 
 if __name__ == "__main__":

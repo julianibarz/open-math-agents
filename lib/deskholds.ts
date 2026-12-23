@@ -7,7 +7,7 @@ import { SITE_HOLD_MS, siteHolds } from "@/lib/taken-core";
 /**
  * B(2), 21 Dec 2026: the receipts in the site's queue that keep proof paths from an asker (lib/taken-core.ts siteHolds,
  * the one rule of GET /api/desk/taken and the desk's handouts, app/api/desk/next):
- *   final   credited at acceptance (while lib/acceptholds.ts says those holds are on), or accepted by the checking server
+ *   final   accepted for mirroring (while lib/acceptholds.ts says those holds are on), or accepted by the checking server
  *           and still open (checked): ONE shared set for every asker and path (lib/submitstore.ts deskFinalHolds, partial
  *           indexes only), cached FINAL_TTL_S seconds (this isolate, then the data centre's cache)
  *   window  another author's receipt of the last SITE_HOLD_MS (not a capped handle): per path and handle the earliest of

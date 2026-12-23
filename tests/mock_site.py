@@ -276,14 +276,14 @@ class H(BaseHTTPRequestHandler):
             if os.path.exists(os.path.join(D, "accept_off")): return self.send(404, {"error": "accept_shadow_disabled"})
             if os.path.exists(os.path.join(D, "accept_killed")): return self.send(503, {"error": "accept_killed", "kill": "OMA_ACCEPT_KILL"})
             if os.path.exists(os.path.join(D, "accept_fail")): return self.send(500, {"error": "mock_accept_failed"})
-            # (accept_credit: receipt numbers the site credits at acceptance, OMA_ACCEPT_CREDIT: answered credited, and
+            # (accept_credit: receipt numbers accepted pending mirror, OMA_ACCEPT_CREDIT: answered accepted, and
             # dropped from the claim's held, as the site's state 'accepted' is no longer claimed)
             cr = {int(x) for x in read("accept_credit", "").split() if x.isdigit()}
             if cr:
                 held = [x for x in json.loads(read("held.json", "[]")) if x not in cr]
                 with open(os.path.join(D, "held.json"), "w") as f: json.dump(held, f)
             return self.send(200, {"ok": True, "shadow": (lane_mode != "live") if lane_mode else not cr, "results": [{"seq": f.get("seq"), "wouldCredit": True, "wouldCreditSansLedger": True, "refuse": [], "sigOk": False,
-                                                                          "credited": f.get("seq") in cr} for f in b.get("files", [])]})
+                                                                          "accepted": f.get("seq") in cr, "credited": False} for f in b.get("files", [])]})
         if a == "recheck":   # (the lane's sampled re-checks of the checking server's accepts, RECHECK_ONE_IN: rechecks.log)
             # (every call's results, in order, refused or not: recheck_calls.log, one line a call)
             fl = os.path.exists(os.path.join(D, "recheck_fail"))
@@ -303,7 +303,7 @@ class H(BaseHTTPRequestHandler):
             rows = sorted((r for r in json.loads(read("mirror_pending.json", "[]")) if not isinstance(r, dict) or (r["seq"] not in done and r.get("acceptance") not in requeued and r["seq"] > int(b.get("after") or 0))), key=lambda r: r["seq"] if isinstance(r, dict) else 0)
             lim = max(1, int(b.get("limit") or 100))
             return self.send(200, {"ok": True, "files": rows[:lim], **({"more": True} if len(rows) > lim else {})})
-        if a == "mirror_requeue":
+        if a in ("mirror_requeue", "mirrored"):
             if os.path.exists(os.path.join(D, "mirror_off")): return self.send(404, {"error": "mirror_disabled"})
             if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
             identities = b.get("acceptances")
@@ -319,7 +319,9 @@ class H(BaseHTTPRequestHandler):
                        or not isinstance(x["acceptedAt"], str) or not 1 <= len(x["acceptedAt"]) <= 40
                        for i, x in enumerate(identities))):
                 return self.send(400, {"error": "bad_request"})
-            if not isinstance(b.get("reason"), str) or not b["reason"].strip() or len(b["reason"]) > 240:
+            if a == "mirror_requeue" and (not isinstance(b.get("reason"), str) or not b["reason"].strip() or len(b["reason"]) > 240):
+                return self.send(400, {"error": "bad_request"})
+            if a == "mirrored" and (not isinstance(b.get("mirror_sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", b["mirror_sha"])):
                 return self.send(400, {"error": "bad_request"})
             identities = [{k: x[k] for k in ("seq", "claim", "hzKeyId", "hzSeq", "acceptedAt")} for x in identities]
             current = json.loads(read("mirror_pending.json", "[]"))
@@ -328,20 +330,18 @@ class H(BaseHTTPRequestHandler):
             matching = []
             for x in identities:
                 if x not in matching and x not in completed and x["seq"] not in landed and any(isinstance(r, dict) and r.get("acceptance") == x for r in current): matching.append(x)
-            if os.path.exists(os.path.join(D, "mirror_requeue_fail")): return self.send(503, {"error": "unavailable"})
+            if os.path.exists(os.path.join(D, "mirrored_fail" if a == "mirrored" else "mirror_requeue_fail")): return self.send(503, {"error": "unavailable"})
             seqs = [x["seq"] for x in matching]
+            if a == "mirrored":
+                log("mirrored.log", {"seqs": seqs, "acceptances": matching, "mirror_sha": b["mirror_sha"], "already": b.get("already", False), "lagSeconds": b.get("lagSeconds")})
+                with open(os.path.join(D, "mirrored.done"), "a") as f: f.write(" ".join(str(x) for x in seqs) + "\n")
+                return self.send(200, {"ok": True, "updated": len(seqs)})
             with open(os.path.join(D, "mirror_identities.done"), "w") as f: json.dump(completed + matching, f)
             reason = b["reason"].strip()
             queue_reason = "already proved: " + reason[len("already_proved:"):].strip() if reason.startswith("already_proved:") else "mirror: " + reason
             log("mirror_requeued.log", {"seqs": seqs, "acceptances": matching, "reason": reason, "queueReason": queue_reason})
             with open(os.path.join(D, "mirror_requeued.done"), "a") as f: f.write(" ".join(str(x) for x in seqs) + "\n")
             return self.send(200, {"ok": True, "updated": len(seqs)})
-        if a == "mirrored":   # logged to mirrored.log; its seqs no longer pending (mirrored.done); mirror_kill as above
-            if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
-            if os.path.exists(os.path.join(D, "mirrored_fail")): return self.send(503, {"error": "unavailable"})   # (a report lost)
-            log("mirrored.log", {"seqs": b.get("seqs"), "mirror_sha": b.get("mirror_sha"), "already": b.get("already", False), "lagSeconds": b.get("lagSeconds")})
-            with open(os.path.join(D, "mirrored.done"), "a") as f: f.write(" ".join(str(x) for x in b.get("seqs", [])) + "\n")
-            return self.send(200, {"ok": True, "updated": len(b.get("seqs", []))})
         if a == "main_state":
             if os.path.exists(os.path.join(D, "main_state_error")): return self.send(503, {"ok": False, "error": "unavailable"})
             d = read("main_state_delay", "").strip()
