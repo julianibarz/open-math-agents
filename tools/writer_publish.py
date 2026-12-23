@@ -570,6 +570,7 @@ def landed(repo, plan, tips, deep=False):
     main, journal = tips[MAIN], tips[JOURNAL]
     if not journal or journal == plan['journal_before']:
         return False
+    incomplete = None
     for ref, before, expected, observed in ((MAIN, plan.get('main_before'), plan['main_after'], main),
                                            (JOURNAL, plan.get('journal_before'), plan['journal_after'], journal)):
         if observed != expected:
@@ -595,11 +596,19 @@ def landed(repo, plan, tips, deep=False):
                             if any(line.startswith('parent ') for line in header.splitlines()):
                                 raise writer_mirror.Hold('recovery first-parent scan incomplete; attempt retained')
                         return False
+                except writer_mirror.Hold as error:
+                    if not writer_mirror.enabled():
+                        raise
+                    incomplete = error
+                    break  # The other ref may still prove the attempt absent.
                 except (OSError, subprocess.SubprocessError):
                     if writer_mirror.enabled():
-                        raise writer_mirror.Hold('recovery history unavailable; attempt retained') from None
+                        incomplete = writer_mirror.Hold('recovery history unavailable; attempt retained')
+                        break
                     raise
                 depth, timeout = RECOVERY_DEPTH, 60
+    if incomplete is not None:
+        raise incomplete
     return True
 
 
@@ -4280,6 +4289,8 @@ class SolePublisher:
                 self.tips = None  # A staged attempt is reconciled or fenced by the next step.
                 return
             self.inflight = None  # Not staged (the gate, the locks, the final read, the gap or stage refused).
+            if self.mirror is not None and time.time() < self.fetch_not_before:
+                return  # A throttled final read ends the pass, including mixed PR/site rebuilds.
             if not dropped:
                 if self.mirror is not None and definite_reject(getattr(self.clock, 'failure', None)):
                     # release_rejected fenced this process's old owner.

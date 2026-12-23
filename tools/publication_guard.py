@@ -26,11 +26,28 @@ def github_state(repo, batch, *, allow_missing=False):
     body = dict(query=query_for(member.pr for member in batch),
                 variables=dict(owner=owner, name=name))
     # Match the workflow's exported gh wrapper and installation budget.
-    result = subprocess.run(['bash', '-c', 'gh api graphql --input -'], input=json.dumps(body),
+    mirror = os.environ.get('OMA_PUBLISHER_MIRROR') == '1'
+    command = 'gh api graphql --input -'
+    if mirror:
+        import writer_mirror
+        command += f' -H "User-Agent: {writer_mirror.USER_AGENT}"'
+    result = subprocess.run(['bash', '-c', command], input=json.dumps(body),
                             capture_output=True, text=True, timeout=8)
+    if mirror and result.returncode and re.search(
+            r'(?:HTTP|returned error:)\s*(?:429|403)\b|(?:^|>)\s*429\b|'
+            r'rate[ -]limit|secondary[ -]limit|too many requests|abuse detection',
+            (result.stderr or '') + '\n' + (result.stdout or ''), re.IGNORECASE):
+        # Preserve rate classification even for empty/HTML output or stderr-only status.
+        # live_prs persists this safe diagnostic before planning_subset catches the error.
+        raise subprocess.CalledProcessError(result.returncode, result.args, stderr='GitHub rate limit')
     if result.returncode and not allow_missing:
         result.check_returncode()
-    response = json.loads(result.stdout)
+    try:
+        response = json.loads(result.stdout)
+    except ValueError:
+        if mirror and result.returncode:
+            result.check_returncode()
+        raise
     if result.returncode and not response.get('errors'):
         result.check_returncode()
     return response
