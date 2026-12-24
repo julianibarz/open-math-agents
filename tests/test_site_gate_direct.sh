@@ -31,6 +31,11 @@ batch = (root / 'tools/site_batch.sh').read_text()
 start = batch.index('    # (.github/publisher-lanes on main, read again before every push')
 end = batch.index('    # only what this claim still holds may land', start)
 (out / 'route.sh').write_text('for turn in 1; do\n' + batch[start:end] + '\ndone\n')
+for name in ['lane_stopped', 'land_finish', 'keep_place']:
+    (out / (name + '.sh')).write_text(re.search(r'^' + name + r'\(\) \{.*?^}', batch, re.M | re.S)[0] + '\n')
+start = batch.index('    rt=0; retip || rt=$?')
+end = batch.index('    if lu_over; then   # (cut at the time kept:', start)
+(out / 'push.sh').write_text('for turn in 1 2; do\n' + batch[start:end] + '\ndone\nland_finish\n')
 queue = (root / 'app/api/queue/route.ts').read_text()
 limits = re.search(r'const MAX_FILES = .*?;', queue)[0]
 clamp = re.search(r'const n = Math.min\(MAX_FILES,.*?;', queue)[0]
@@ -177,6 +182,57 @@ TEST_YIELD=7 route 1 1 0 0
 [[ $(paste -sd, "$fx/route.calls") == 'yield,sleep 7' ]] || fail 'direct merger turn yields'
 TEST_GAP=11 route 1 1 0 0
 [[ $(paste -sd, "$fx/route.calls") == 'yield,gap,sleep 11' ]] || fail 'direct push gap waits'
+
+# Real final push block, switch reader and queue-return functions. The claim starts with the gate on;
+# retip then changes the landing base. Pushes are recorded only, with no network or remote mutation.
+landing() (
+  SITE_LANE_GATE=$1; SITE_GATE_DIRECT=$2; local gate_mode=$3 off_at=${4:-1}
+  land_until=${5:-0}; SPLIT=''; turn=0
+  worker_control "$ON" "$ON"; SITE_GATE_DIRECT=1 worker
+  [[ $(cat "$fx/pre.result") == '0 time' ]] || return 1
+  source "$here/tools/batch_lib.sh"
+  for fn in lane_stopped land_finish keep_place; do source "$fx/$fn.sh"; done
+  WS=$fx/origin; ROOT=$WS; BC=$fx/landing; G=(git -C "$WS"); auth=()
+  mkdir -p "$BC"; : > "$fx/push.calls"
+  LIVE=$(git -C "$WS" rev-parse HEAD)
+  has_accepted=1; N=2; lapsed=0; stop=''; pushes=0; yield_waits=0; any_landed=0; BATCH_PUSH_STAMP=''
+  VERDICT=(accepted accepted); SEQ=(41 42); PATHS=(first.lean second.lean)
+  LANDED_AT=(); ALONE=(); TRIED_C=(); KEEP=(); REASON=(); RETRY=(); declare -A OWN_PUSH=()
+  log() { :; }; time_left() { return 0; }; lu_cap() { echo "$1"; }
+  yield_capped() { return 0; }; merger_push_ok() { return 0; }; path_reserve_on_commit() { return 1; }
+  drop_head() { :; }; requeue_postponed() { :; }; lu_stop() { echo cut >> "$fx/push.calls"; }
+  git() {
+    if [[ $gate_mode == unreadable && $turn -ge $off_at && " $* " == *' cat-file blob '* ]]; then return 1; fi
+    command git "$@"
+  }
+  retip() {
+    if (( turn >= off_at )) && [[ $gate_mode != unreadable ]]; then worker_control "$gate_mode" "$ON"; fi
+    LIVE=$(git -C "$WS" rev-parse HEAD)
+    C=$(git -C "$WS" commit-tree "$(git -C "$WS" rev-parse "$LIVE^{tree}")" -p "$LIVE" -m landing)
+    LANDED=("$(( turn - 1 ))")
+  }
+  timeout() { echo push >> "$fx/push.calls"; }
+  source "$fx/push.sh"
+  [[ ${SEQ[*]} == '41 42' && ${#KEEP[@]} == 0 ]] || return 1
+  if [[ $SITE_LANE_GATE != 1 || $SITE_GATE_DIRECT != 1 || $gate_mode == "$ON" ]]; then
+    [[ $(paste -sd, "$fx/push.calls") == push,push && ${#LANDED_AT[@]} == 2 && -z $stop ]]
+  elif (( land_until > 0 )); then
+    [[ $(cat "$fx/push.calls") == cut && ${VERDICT[*]} == 'accepted accepted' && -z $stop ]]
+  elif (( off_at == 1 )); then
+    [[ ! -s $fx/push.calls && $stop == publisher && ${VERDICT[*]} == 'defer defer' && ${#LANDED_AT[@]} == 0 && ${#RETRY[@]} == 2 ]]
+  else
+    [[ $(cat "$fx/push.calls") == push && $stop == publisher && ${VERDICT[*]} == 'accepted defer' && -n ${LANDED_AT[0]:-} && -z ${LANDED_AT[1]:-} && ${#RETRY[@]} == 1 ]]
+  fi
+)
+for gate_mode in none 'off 4102444800' 'use 1000' 'use invalid' unreadable; do
+  for off_at in 1 2; do
+    landing 1 1 "$gate_mode" "$off_at" || fail "direct gate stops push $off_at and returns unlanded files ($gate_mode)"
+  done
+done
+landing 1 1 "$ON" || fail 'direct gate on allows every push'
+landing 1 1 'off 4102444800' 1 1 || fail 'direct gate off preserves the cut-wave return'
+landing 0 1 'off 4102444800' || fail 'ordinary landing ignores the gate switch'
+landing 1 0 'off 4102444800' || fail 'non-direct landing retains existing push behavior'
 # The shared ordinary gap reader still applies the control file (150 -> 100 with a current merger group).
 (
   source "$here/tools/batch_lib.sh"

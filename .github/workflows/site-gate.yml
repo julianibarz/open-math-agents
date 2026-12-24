@@ -332,7 +332,8 @@ jobs:
           SITE_REMOTE_ACCEPT: check
           SITE_GATE_DIRECT: ${{ vars.SITE_GATE_DIRECT || '0' }}
           BATCH_LIST_SHARE: ${{ vars.BATCH_LIST_SHARE || '1' }}
-          # files per claim (default 100); may be 200, capped by the site at 200 files / 8 MB, as ordinary lanes
+          # files per claim (a soft cap: the site claims whole submissions); 100 at LANES=2 fits a claim's checks in an hour
+          # larger values may leave files unchecked at the deadline (deferred, not lost)
           SITE_BATCH_MAX: ${{ vars.SITE_GATE_BATCH_MAX || '100' }}
           # the open batches (the list every job shares) taken again every 30 minutes, not 10: one search a worker each time
           SITE_LANE_LIST_MINUTES: "30"
