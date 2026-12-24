@@ -27,6 +27,7 @@ on:
       credit_only: { description: "Send the credit of a batch already merged again (e.g. once the site lists statements it added); without a pull request, the held credit that became due", type: boolean, default: false }
       site_release: { description: "Receipt number of a site submission quarantined for lapsed claims: release it to the queue (docs/site-submissions.md); nothing else runs", required: false }
       lane: { description: "A site lane alone (site-0 to site-6, tools/site_lane.sh) in its own concurrency group; started by the loop's shard 0 and by the lane's previous run. gate: the site gate's workers (site-gate.yml). mirror: the accept mirror (tools/accept_mirror.sh; off unless the variable SITE_ACCEPT_MIRROR is 1)", required: false }
+      overlap_slot: { description: 'Optional "a" or "b"; set only by "Start the next loop"', required: false }
       after_failure: { description: "A loop or site lane started once after its previous run failed before work (a clone or setup step): if this one fails so too, it does not restart after setup failure again", required: false }
       empties: { description: "A site lane's run under the site lane split: how many of the lane's runs in a row before it found nothing for the checking server (set by the lane's previous run; from 3 the lane's next run starts after a pause, and at SITE_LANE_MAX_EMPTIES (8) the lane stops starting itself)", required: false }
 permissions:
@@ -52,7 +53,7 @@ env:
   SITE_ACCEPT_SHADOW: ${{ vars.SITE_ACCEPT_SHADOW || '0' }}
   RECHECK_ONE_IN: ${{ vars.RECHECK_ONE_IN || '0' }}
 concurrency:
-  group: ${{ inputs.lane && format('batch-pr-{0}', inputs.lane) || 'batch-pr' }}
+  group: ${{ inputs.lane && format('batch-pr-{0}', inputs.lane) || (inputs.overlap_slot == 'a' || inputs.overlap_slot == 'b') && format('batch-pr-slot-{0}', inputs.overlap_slot) || 'batch-pr' }}
   cancel-in-progress: false
 jobs:
   batch:
@@ -1126,6 +1127,25 @@ jobs:
           find "$BATCH_MAP_KEEP" -maxdepth 1 -type f -regextype posix-extended -regex '.*/[0-9a-f]{40}' -printf '%f\n' \
             | sort -u > "$RUNNER_TEMP/open-map-restored"
           echo "open-batch map restored: $(wc -l < "$RUNNER_TEMP/open-map-restored") entries (${MATCHED:-no save matched})"
+      - name: Read the loop overlap switch
+        id: loop_overlap
+        # Snapshot this checkout's exact "on" before work. An absent/off file must
+        # SKIP the gate, not report a successful handover to a later run.
+        if: ${{ github.ref == 'refs/heads/main' && !inputs.lane && hashFiles('.github/batch-loop-overlap') != '' }}
+        run: python3 -I tools/batch_loop_overlap.py mode >> "$GITHUB_OUTPUT"
+      - name: Wait for the previous loop's shard
+        id: loop_handover
+        # Every non-lane main run participates, including unslotted schedule/push
+        # and maintainer runs. Slot groups admit setup; this chain admits work.
+        # Failed/cancelled/skipped gates never certify the preceding chain.
+        if: ${{ steps.loop_overlap.outputs.enabled == '1' }}
+        timeout-minutes: 80
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHARD: ${{ matrix.shard }}
+        # 5 min discovery, 10 min same-index wait, then old-run completion only;
+        # at 75 min total, fail closed (the work step's default success() gate).
+        run: python3 -I -u tools/batch_loop_overlap.py gate
       - name: Check and land the batch
         id: work
         if: ${{ steps.stagger.outputs.past != '1' }}
@@ -1360,7 +1380,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr || '' }}
+          LOOP_OVERLAP: ${{ steps.loop_overlap.outputs.enabled }}
+          OVERLAP_SLOT: ${{ inputs.overlap_slot || '' }}
+          SHARD: ${{ matrix.shard }}
         run: |
+          # Already a per-shard drain step, after work and outbox uploads, not a
+          # run-end job. Keep that point: shard 0 alone starts an overlap successor,
+          # once on attempt 1, even while the other indices are still draining.
+          if [[ ${LOOP_OVERLAP:-} == 1 ]]; then
+            [[ $SHARD == 0 ]] || exit 0
+            python3 -I -u tools/batch_loop_overlap.py successor
+            exit 0
+          fi
           start=$(cat "$RUNNER_TEMP/work-start" 2>/dev/null || echo 0)
           if [[ -z $PR ]] && (( $(date +%s) - start < 1800 )); then
             echo "the loop ended within 30 minutes: not restarted (the schedule starts the next)"; exit 0
@@ -1602,6 +1633,7 @@ jobs:
         timeout-minutes: 19
         env:
           GH_TOKEN: ${{ github.token }}
+          OVERLAP_SLOT: ${{ inputs.overlap_slot || '' }}
         shell: bash
         run: |
           set -o pipefail
@@ -1632,8 +1664,12 @@ jobs:
             fi
             if [[ -n $others ]]; then echo "another batch-pr run is $status: no setup retry"; exit 0; fi
           done
+          # A replacement keeps its admission group, even without a checkout.
+          # Empty/invalid slot: the old dispatch argv is unchanged.
+          extra=()
+          case ${OVERLAP_SLOT:-} in a|b) extra=(-f "overlap_slot=$OVERLAP_SLOT");; esac
           # One dispatch even if its response is ambiguous; a second setup failure cannot dispatch again.
-          if timeout -k 5 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f after_failure=1; then
+          if timeout -k 5 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f after_failure=1 "${extra[@]}"; then
             echo "started the loop once after failed setup"
           else
             echo "could not confirm the setup retry: not dispatched again" >&2

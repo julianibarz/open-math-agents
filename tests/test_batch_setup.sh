@@ -309,6 +309,13 @@ awk '/^gh api.*\/actions\/runs\/9\/jobs/ { jobs = NR } /^sleep 600$/ { wait = NR
      /^gh api.*\/actions\/workflows/ { if (!runs) runs = NR }
      END { exit !(jobs && jobs < wait && wait < runs) }' "$T/calls" &&
   (( $(grep -c -- '--paginate' "$T/calls") == 6 )) || fail "jobs, then cooldown, then active-run checks"
+# Setup recovery replaces its own slot; it must not alternate or add a slot to an unslotted run.
+for slot in a b invalid; do
+  run_step retry "OVERLAP_SLOT=$slot"
+  expected='workflow run batch-pr.yml -R o/r --ref main -f after_failure=1'
+  [[ $slot == invalid ]] || expected="$expected -f overlap_slot=$slot"
+  (( RC == 0 )) && [[ $(cat "$T/dispatched") == "$expected" ]] || fail "retry slot $slot: $(cat "$T/log")"
+done
 # The incident: shard 0 failed checkout but shard 5 reached work. No marked run may replace its normal successor.
 for conclusion in success failure cancelled timed_out; do
   jq --arg c "$conclusion" '.[5].steps[0].conclusion = $c' "$T/base.jobs" > "$T/jobs"
