@@ -15,6 +15,7 @@ const stubs = {
   };`,
   "@/data/utility.json": "export default {};",
   "@/lib/points": `import { mergeTime, pointsAtMerge as realPoints } from '${new URL("../lib/points.ts", import.meta.url).href}';
+    export * from '${new URL("../lib/points.ts", import.meta.url).href}';
     export { mergeTime };
     export const pointsAtMerge = (p, mergedAt, openedAt) => {
       globalThis.fixture.scored.push({id:p.id, mergedAt, openedAt});
@@ -23,6 +24,7 @@ const stubs = {
   "@/lib/db": `export const deskOnline = true;
     export const verdict2 = async args => {
       const f = globalThis.fixture; f.writes.push(args);
+      if (f.creditSink) return f.creditSink(args);
       const duplicate = f.ledger.has(args.pr); f.ledger.set(args.pr, args);
       return {ok:true, duplicate};
     };
@@ -53,6 +55,8 @@ registerHooks({
   },
 });
 const { POST } = await import("../app/api/verdict/route.ts");
+const { d1CreditBatch, DESK_D1_SCHEMA } = await import("../lib/deskd1.ts");
+const { applyProfileSlice } = await import("../lib/ledgercore.ts");
 
 const ENV = "a".repeat(40), MIRROR = "b".repeat(40), LATER = "c".repeat(40);
 const RECEIVED = "2026-12-18T00:00:00.000Z", ACCEPTED = "2026-12-19T00:00:00.000Z";
@@ -102,6 +106,75 @@ async function send(overrides = {}) {
   }));
   return {status:response.status, body:await response.json()};
 }
+
+// Exercise a real idempotent credit store and the profile's actual merge function without sockets.
+// The ordinary database-profile read is represented by its persisted solution rows.
+async function withCreditStore(t) {
+  const f = await setup(t);
+  f.db.exec(DESK_D1_SCHEMA);
+  f.creditSink = async args => (await d1CreditBatch(f.dbx, [{ fn: "verdict2", args }]))[0].body;
+  await f.creditSink({ problem: "previous", handle: "alice", pr: "https://site.test/r/99#proofs/previous.lean",
+    verdict: "accepted", polarity: "proof", points: 12 });
+  f.profile = () => {
+    const solutions = f.db.prepare("SELECT * FROM oma_desk_solutions WHERE handle = 'alice' AND verdict = 'accepted'").all();
+    const p = { handle: "alice", solutions, points: solutions.reduce((n, s) => n + s.points, 0), events: [], live: [], claims: 0 };
+    return applyProfileSlice(p, "alice", { name: "alice", rows: [], events: [], closures: [] }, () => false);
+  };
+  return f;
+}
+
+test("pending acceptance and requeue never add or subtract visible profile points, even with legacy credit labels", async t => {
+  for (const credit of [null, "owed", "held", "withheld", "ok", "refused"]) {
+    const f = await withCreditStore(t), ids = mirrorAcceptances(f.db, [1]);
+    f.db.prepare("UPDATE sub_queue SET credit = ? WHERE seq = 1").run(credit);
+    const before = f.profile();
+    assert.equal(before.points, 12);
+    assert.deepEqual(await f.store.owed(new Date(LANDED), 10, true), []);
+    assert.equal((await send()).status, 409);
+    assert.equal(await f.store.mirrorRequeue(ids, "basis_changed", new Date(LANDED)), ["ok", "refused"].includes(credit) ? 0 : 1);
+    assert.deepEqual(f.profile(), before, `${credit}: no provisional credit or loss of previous points`);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test("mirror, real landing, replays and owed sweep settle the same receipt exactly once and preserve profile points", async t => {
+  for (const first of ["mirror", "real landing after requeue"]) {
+    const f = await withCreditStore(t), ids = mirrorAcceptances(f.db, [1]), now = new Date(LANDED);
+    const claim = "c20261220000000abcd";
+    const land = () => f.store.report(claim, [{ seq: 1, outcome: "landed", sha: MIRROR }], now);
+    if (first === "mirror") {
+      assert.equal(await f.store.mirrored(ids, MIRROR, now, LANDED), 1);
+      assert.deepEqual(await land(), [{ seq: 1, ok: false }], "real landing cannot overwrite a mirrored acceptance");
+    } else {
+      assert.equal(await f.store.mirrorRequeue(ids, "basis_changed", now), 1);
+      assert.deepEqual((await f.store.claim(1, 10000, claim, 3600, now, LANDED)).map(x => x.seq), [1]);
+      assert.deepEqual(await land(), [{ seq: 1, ok: true }]);
+      assert.equal(await f.store.mirrored(ids, MIRROR, now, LANDED), 0, "a stale mirror cannot overwrite the real landing");
+    }
+    assert.equal(f.profile().points, 12, "landing alone is not a paid score");
+    const due = () => f.store.owed(now, 10, true);
+    assert.deepEqual((await due()).map(x => [x.seq, x.landedSha]), [[1, MIRROR]]);
+    assert.deepEqual((await f.store.owed(now, 10)).map(x => x.seq), first === "mirror" ? [] : [1], "OFF keeps the ordinary landing sweep");
+    // Credit succeeds but its queue acknowledgement is lost: the next sweep resends the same receipt URL.
+    assert.equal((await send()).status, 200);
+    assert.equal(f.profile().points, 19);
+    assert.equal(await f.store.mirrored(ids, LATER, now, LANDED), 0);
+    await land();
+    assert.deepEqual((await due()).map(x => [x.seq, x.landedSha]), [[1, MIRROR]]);
+    assert.equal((await send()).status, 200);
+    assert.equal(await f.store.credit([{ seq: 1, credit: "ok" }], now), 1);
+    const paid = f.profile();
+    assert.equal(paid.points, 19);
+    assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM oma_desk_solutions WHERE pr_url = ?").get(LINK).n, 1);
+    assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM oma_desk_events WHERE detail = ?").get(LINK).n, 1);
+    assert.equal(await f.store.mirrorRequeue(ids, "basis_changed", now), 0);
+    assert.equal(await f.store.mirrored(ids, LATER, now, LANDED), 0);
+    await land();
+    assert.equal(await f.store.credit([{ seq: 1, credit: "owed" }], now), 0);
+    assert.deepEqual(await due(), []);
+    assert.deepEqual(f.profile(), paid, "a requeue or landing replay cannot lower or duplicate paid points");
+  }
+});
 
 test("an accepted row waits: verdict refuses both environment and mirror SHA before any ledger work", async t => {
   const f = await setup(t);
