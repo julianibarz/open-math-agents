@@ -106,6 +106,9 @@ updated = text
 for begin, finish, body in ((start, end, block), (
         '      # BEGIN checkout recovery (tools/mirror_workflow.py)\n', '      # END checkout recovery\n', recovery), (
         '      # BEGIN mirror fallback (tools/mirror_workflow.py)\n', '      # END mirror fallback\n', fallback)):
+    # The early overlap admission exit must also skip generated setup steps.
+    body = re.sub(r'^        if: \$\{\{ (.*) \}\}$',
+                  r"        if: ${{ steps.loop_admission.outputs.skip != '1' && (\1) }}", body, flags=re.M)
     a, rest = updated.split(begin, 1)
     _, b = rest.split(finish, 1)
     updated = a + begin + body + finish + b

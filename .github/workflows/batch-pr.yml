@@ -53,7 +53,7 @@ env:
   SITE_ACCEPT_SHADOW: ${{ vars.SITE_ACCEPT_SHADOW || '0' }}
   RECHECK_ONE_IN: ${{ vars.RECHECK_ONE_IN || '0' }}
 concurrency:
-  group: ${{ inputs.lane && format('batch-pr-{0}', inputs.lane) || (inputs.overlap_slot == 'a' || inputs.overlap_slot == 'b') && format('batch-pr-slot-{0}', inputs.overlap_slot) || 'batch-pr' }}
+  group: ${{ inputs.lane && format('batch-pr-{0}', inputs.lane) || (!inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && (inputs.overlap_slot == 'a' || inputs.overlap_slot == 'b')) && format('batch-pr-slot-{0}', inputs.overlap_slot) || 'batch-pr' }}
   cancel-in-progress: false
 jobs:
   batch:
@@ -82,7 +82,8 @@ jobs:
                 # from the site's queue back to back while it is long, tools/site_lane.sh); a maintainer's pull request,
                 # dry run, credit or site release: 1
         shard: ${{ fromJSON(inputs.lane && format('[{0}]', toJSON(inputs.lane)) || (inputs.pr || inputs.dry_run || inputs.credit_only || inputs.site_release) && '[0]' || '[0, 1, 2, 3, 4, 5]') }}
-    timeout-minutes: 300
+    # Slot jobs use the hosted six-hour limit; the gate reserves work/drain time.
+    timeout-minutes: ${{ !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && (inputs.overlap_slot == 'a' || inputs.overlap_slot == 'b') && 360 || 300 }}
     env:
       # Temporary hold only. This contains no keys or verdicts.
       BATCH_HF_HOLD: ${{ vars.BATCH_HF_HOLD || '' }}
@@ -139,13 +140,75 @@ jobs:
       # the landing's yield (SITE_LAND_YIELD_CAP, BATCH_LAND_YIELD_CAP). Rollback: revert the commit (unset: 480).
       BATCH_STARVED_GAP: "0"
     steps:
+      - name: Skip a redundant scheduled or pushed loop
+        id: loop_admission
+        # Before all setup, including lane dispatch and clone bootstrap. A remote
+        # switch read is necessary here because there is no checkout yet.
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'push') }}
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - <<'PY_ADMISSION'
+          import base64, json, os, subprocess, time
+          end = time.monotonic() + 150
+          repo = os.environ['GITHUB_REPOSITORY']
+          def api(path):
+              return subprocess.run(['gh', 'api', f'repos/{repo}/{path}'], capture_output=True,
+                                    check=True, timeout=max(.1, min(20, end - time.monotonic())))
+          skip = False
+          try:
+              try:
+                  flag = api('contents/.github/batch-loop-overlap?ref=main')
+              except subprocess.CalledProcessError as error:
+                  if b'(HTTP 404)' not in error.stderr:
+                      raise
+              else:
+                  if base64.b64decode(json.loads(flag.stdout)['content']) in (b'on', b'on\n'):
+                      # Waiting states first: a run that starts during discovery
+                      # must still be seen by the final in_progress query.
+                      for status in ('requested', 'waiting', 'pending', 'queued', 'in_progress'):
+                          seen = set()
+                          for page in range(1, 11):
+                              if time.monotonic() >= end:
+                                  raise TimeoutError('admission deadline')
+                              data = json.loads(api(f'actions/workflows/batch-pr.yml/runs?branch=main&status={status}&per_page=100&page={page}').stdout)
+                              rows = data['workflow_runs']
+                              if (not isinstance(rows, list) or len(rows) > 100
+                                      or type(data['total_count']) is not int or data['total_count'] < len(rows)):
+                                  raise ValueError('invalid listing')
+                              for row in rows:
+                                  if not isinstance(row['display_title'], str):
+                                      raise ValueError('missing title')
+                                  if row['id'] in seen:
+                                      raise ValueError('changing listing')
+                                  seen.add(row['id'])
+                                  if (row['id'] != int(os.environ['GITHUB_RUN_ID'])
+                                          and not row['display_title'].startswith('batch-pr site lane ')):
+                                      skip = True
+                              if skip or len(seen) == data['total_count']:
+                                  break
+                              if len(rows) != 100:
+                                  raise ValueError('incomplete listing')
+                          else:
+                              raise ValueError('active listing too large')
+                          if skip:
+                              break
+          except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+              # Unknown admission is a successful no-work exit, never setup_retry.
+              skip = True
+          if skip:
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                  print('skip=1', file=out)
+              print('another loop is active or admission is unknown: ending before setup')
+          PY_ADMISSION
       # A runner that is not GitHub-hosted (a rented one) takes only this repository's own runs from main: a schedule, a
       # dispatch or a push, on refs/heads/main, in lefttosolve2/open-math-agents; anything else stops here (a fork, a
       # trigger added by mistake, a dispatch from another branch). Not a boundary by itself: a pull request's copy of
       # this file could drop the step, so the runner group must also be limited to batch-pr.yml on refs/heads/main
       # (the merger, backlog.yml, always runs GitHub-hosted). GitHub-hosted runs skip it, unchanged.
       - name: Rented runner, this repository's main only
-        if: ${{ runner.environment != 'github-hosted' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (runner.environment != 'github-hosted') }}
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
@@ -159,6 +222,7 @@ jobs:
           fi
           echo "rented runner: $EVENT on $REF of $REPOSITORY"
       - name: The job's start
+        if: ${{ steps.loop_admission.outputs.skip != '1' }}
         # Count checkout, dispatch and both staggers in the lane and restart budgets.
         run: |
           date +%s > "$RUNNER_TEMP/job-start"
@@ -172,6 +236,7 @@ jobs:
       # OMA_NO_LOCAL_CHECKS=1 forces land mode and SITE_REMOTE_FAULT=defer (tools/site_batch.sh), so then only the
       # server itself is required; tools/batch_check.sh and tools/check.sh refuse to start under it.
       - name: Lean on this runner (SITE_NO_LOCAL_LEAN)
+        if: ${{ steps.loop_admission.outputs.skip != '1' }}
         id: nolocal
         env:
           KIND: ${{ runner.environment }}
@@ -199,7 +264,7 @@ jobs:
           fi
           echo "SITE_NO_LOCAL_LEAN=1: no Lean on this runner; [batch] pull requests are left to a hosted runner, the site's claims go to the checking server"
       - name: The site lane asked for
-        if: ${{ inputs.lane }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (inputs.lane) }}
         env:
           LANE: ${{ inputs.lane }}
           OTHER: ${{ (inputs.pr || inputs.dry_run || inputs.credit_only || inputs.site_release) && '1' || '' }}
@@ -215,7 +280,7 @@ jobs:
         # seconds, never the shard's failure; a lane not started now is started by the next loop run. The site gate too
         # (lane gate, site-gate.yml) while the repository variable SITE_GATE_WORKERS is over 0: its plan reads its switches.
         # The accept mirror too (lane mirror, the job accept_mirror) while the repository variable SITE_ACCEPT_MIRROR is 1.
-        if: ${{ matrix.shard == 0 && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (matrix.shard == 0 && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release) }}
         continue-on-error: true
         timeout-minutes: 3
         env:
@@ -247,7 +312,7 @@ jobs:
         # (21-22 Dec: GitHub's HTTP 429s killed every shard before work; Stagger the loop's start was AFTER checkout.
         # The six loop shards now read main 25 s apart; the lanes dispatched just above take the following six slots,
         # including site-0. No tools from the checkout are needed here; the dispatch and gate jobs do not wait.)
-        if: ${{ !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (!inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release) }}
         env:
           SHARD: ${{ matrix.shard }}
         run: |
@@ -261,7 +326,7 @@ jobs:
       # BEGIN mirror bootstrap (tools/mirror_workflow.py)
       - name: Prepare mirror bootstrap
         id: mirror_boot
-        if: ${{ env.OMA_MIRROR_URL != '' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (env.OMA_MIRROR_URL != '') }}
         env:
           NOLOCAL: ${{ steps.nolocal.outputs.nolocal }}
         run: |
@@ -627,6 +692,7 @@ jobs:
           OMA_BOOTSTRAP_EOF
       # END mirror bootstrap
       - uses: actions/checkout@v4
+        if: ${{ steps.loop_admission.outputs.skip != '1' }}
         id: co1
         continue-on-error: true
         # Git itself waits and tries again after an HTTP 429 (22 Dec: one refused blob fetch of the sparse checkout killed
@@ -648,11 +714,11 @@ jobs:
             data
             .github
       - name: Main could not be read, wait before try 2
-        if: ${{ steps.co1.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.co1.outcome == 'failure') }}
         run: d=$(( 60 + RANDOM % 60 )); echo "::warning title=batch-pr::the checkout of main failed; try 2 in $d s"; sleep "$d"
       - uses: actions/checkout@v4
         id: co2
-        if: ${{ steps.co1.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.co1.outcome == 'failure') }}
         continue-on-error: true
         env:
           GIT_HTTP_MAX_RETRIES: '3'
@@ -667,11 +733,11 @@ jobs:
             data
             .github
       - name: Main could not be read, wait before try 3
-        if: ${{ steps.co2.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.co2.outcome == 'failure') }}
         run: d=$(( 180 + RANDOM % 120 )); echo "::warning title=batch-pr::the checkout of main failed; try 3 in $d s"; sleep "$d"
       - uses: actions/checkout@v4
         id: co3
-        if: ${{ steps.co2.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.co2.outcome == 'failure') }}
         continue-on-error: ${{ env.OMA_MIRROR_URL != '' }}
         env:
           GIT_HTTP_MAX_RETRIES: '3'
@@ -688,7 +754,7 @@ jobs:
       # BEGIN checkout recovery (tools/mirror_workflow.py)
       - name: Recover checkout from the mirror
         id: co_mirror
-        if: ${{ env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure') }}
         continue-on-error: true
         timeout-minutes: 25
         env:
@@ -702,7 +768,7 @@ jobs:
           bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror
       - uses: actions/cache/restore@v4
         id: co_cache
-        if: ${{ env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure' && (steps.co_mirror.outcome != 'success' || steps.co_mirror.outputs.ok != '1') }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure' && (steps.co_mirror.outcome != 'success' || steps.co_mirror.outputs.ok != '1')) }}
         continue-on-error: true
         timeout-minutes: 10
         with:
@@ -711,7 +777,7 @@ jobs:
           restore-keys: oma-ws-v1-
       - name: Recover checkout from the fallback cache
         id: co_cache_use
-        if: ${{ env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure' && (steps.co_mirror.outcome != 'success' || steps.co_mirror.outputs.ok != '1') && steps.co_cache.outputs.cache-matched-key != '' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure' && (steps.co_mirror.outcome != 'success' || steps.co_mirror.outputs.ok != '1') && steps.co_cache.outputs.cache-matched-key != '') }}
         continue-on-error: true
         timeout-minutes: 25
         env:
@@ -726,7 +792,7 @@ jobs:
           bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" cache
       - name: Require a recovered checkout
         id: co_ready
-        if: ${{ env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure') }}
         env:
           READY: ${{ (steps.co_mirror.outcome == 'success' && steps.co_mirror.outputs.ok == '1') || (steps.co_cache_use.outcome == 'success' && steps.co_cache_use.outputs.ok == '1') }}
         run: |
@@ -735,7 +801,7 @@ jobs:
       - name: Check the site lanes started
         # (the lanes Start the site lanes dispatched, ~60 s on: a run that failed to start, startup_failure, dispatched
         # again once, tools/lane_dispatch.sh; best effort, never the shard's failure)
-        if: ${{ matrix.shard == 0 && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (matrix.shard == 0 && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release) }}
         continue-on-error: true
         timeout-minutes: 5
         env:
@@ -749,6 +815,7 @@ jobs:
       # sandbox, which only a Lean check needs (/mnt/oma must then be writable by the runner's user, as on the rented
       # boxes); else the sandbox Lean runs in (bubblewrap), as before.
       - name: Work directory
+        if: ${{ steps.loop_admission.outputs.skip != '1' }}
         env:
           NOLOCAL: ${{ steps.nolocal.outputs.nolocal }}
         run: |
@@ -759,7 +826,7 @@ jobs:
           sudo mkdir -p /mnt/oma && sudo chown "$(id -u):$(id -g)" /mnt/oma
           mkdir -p "$BC"
       - name: Sandbox (bubblewrap)
-        if: ${{ steps.nolocal.outputs.nolocal != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.nolocal.outputs.nolocal != '1') }}
         run: |
           command -v bwrap > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap > /dev/null; }
           # Ubuntu 24.04 confines unprivileged user namespaces with AppArmor; bubblewrap needs them
@@ -780,7 +847,7 @@ jobs:
       # does not wait. After the work directory: the restarts' time budget still counts from the job's start.
       - name: Stagger the loop's start
         id: stagger
-        if: ${{ !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (!inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release) }}
         timeout-minutes: 12   # (shard 5: 5 steps of at most 120 s)
         env:
           SHARD: ${{ matrix.shard }}
@@ -801,7 +868,7 @@ jobs:
           if (( d > 0 )); then echo "loop start spread out: $SHARD waits ${d}s before reading GitHub"; sleep "$d"; fi
       - name: Pinned formal-conjectures
         id: fc
-        if: ${{ steps.nolocal.outputs.nolocal != '1' && steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.nolocal.outputs.nolocal != '1' && steps.stagger.outputs.past != '1') }}
         run: |
           C=$(python3 -I -c 'import json;print(json.load(open("data/catalog.json"))["meta"]["upstreamCommit"])')
           echo "commit=$C" >> "$GITHUB_OUTPUT"
@@ -809,7 +876,7 @@ jobs:
           git remote add origin https://github.com/google-deepmind/formal-conjectures
           git fetch -q --depth 1 origin "$C" && git checkout -q FETCH_HEAD
       - uses: actions/cache/restore@v4
-        if: ${{ steps.nolocal.outputs.nolocal != '1' && steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.nolocal.outputs.nolocal != '1' && steps.stagger.outputs.past != '1') }}
         with:
           path: |
             /mnt/oma/elan
@@ -818,13 +885,13 @@ jobs:
           fail-on-cache-miss: true   # the prebuilt tree (warm-lean-cache.yml)
       - uses: actions/cache/restore@v4
         id: pinned_cache
-        if: ${{ steps.nolocal.outputs.nolocal != '1' && steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.nolocal.outputs.nolocal != '1' && steps.stagger.outputs.past != '1') }}
         continue-on-error: true
         with:
           path: /mnt/oma/fc-pinned-build
           key: lean-pinned-v1-${{ runner.arch }}-${{ steps.fc.outputs.commit }}-${{ hashFiles('tools/lean_warm_modules.txt') }}
       - name: Stage trusted pinned builds
-        if: steps.pinned_cache.outputs.cache-hit == 'true'
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.pinned_cache.outputs.cache-hit == 'true') }}
         continue-on-error: true
         run: cp -a /mnt/oma/fc-pinned-build/. "$OMA_FC/.lake/build/"
       # Main's clone, kept across jobs (18 Dec: the clone took 25-45 min in every job, 8 full clones a loop): a cache of
@@ -838,6 +905,7 @@ jobs:
       # 9.5 GB) with it, so that lean-mnt-v1-* is never evicted for it; the older days' saves are then dropped. A cache
       # only: none of this can fail the job.
       - name: The day of main's cached clone
+        if: ${{ steps.loop_admission.outputs.skip != '1' }}
         id: ws_day
         run: echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
       # First, the clone main-clone.yml gives out every two hours (the artifact oma-ws-clone, .github/main_clone.sh): the
@@ -847,7 +915,7 @@ jobs:
       # (main-clone.yml renews the day's save itself, every other day)
       - name: Main's clone from main-clone's artifact
         id: ws_art
-        if: ${{ (env.OMA_MIRROR_URL == '' || steps.co3.outcome != 'failure') && steps.stagger.outputs.past != '1' && (vars.MAIN_CLONE_ARTIFACT || '1') != '0' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && ((env.OMA_MIRROR_URL == '' || steps.co3.outcome != 'failure') && steps.stagger.outputs.past != '1' && (vars.MAIN_CLONE_ARTIFACT || '1') != '0') }}
         continue-on-error: true
         timeout-minutes: 32
         env:
@@ -857,13 +925,13 @@ jobs:
       - name: What a take cut off left
         # (up to 13 GB, and the cache's restore must not be unpacked over a half-made clone)
         id: ws_left
-        if: ${{ steps.ws_art.outcome != 'skipped' && steps.ws_art.outputs.ok != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.ws_art.outcome != 'skipped' && steps.ws_art.outputs.ok != '1') }}
         continue-on-error: true
         timeout-minutes: 3
         run: bash .github/main_clone.sh clean
       - uses: actions/cache/restore@v4
         id: ws_cache
-        if: ${{ steps.stagger.outputs.past != '1' && steps.ws_art.outputs.ok != '1' && env.OMA_MIRROR_URL == '' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.stagger.outputs.past != '1' && steps.ws_art.outputs.ok != '1' && env.OMA_MIRROR_URL == '') }}
         continue-on-error: true
         timeout-minutes: 10
         with:
@@ -880,7 +948,7 @@ jobs:
         # instead timed out twice under the same 429s, exit 124. One ws-cache= line per job: fetch-ok, fetch-retried-ok,
         # stale-kept, damaged or unusable)
         id: ws_reuse
-        if: ${{ steps.ws_art.outputs.ok == '1' || steps.ws_cache.outputs.cache-matched-key != '' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.ws_art.outputs.ok == '1' || steps.ws_cache.outputs.cache-matched-key != '') }}
         continue-on-error: true
         timeout-minutes: 17
         env:
@@ -894,7 +962,7 @@ jobs:
       # BEGIN mirror fallback (tools/mirror_workflow.py)
       - name: Main from the mirror
         id: mirror
-        if: ${{ env.OMA_MIRROR_URL != '' && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_reuse.outputs.ok != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (env.OMA_MIRROR_URL != '' && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_reuse.outputs.ok != '1') }}
         continue-on-error: true
         timeout-minutes: 25
         env:
@@ -906,7 +974,7 @@ jobs:
           bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror
       - uses: actions/cache/restore@v4
         id: mirror_cache
-        if: ${{ env.OMA_MIRROR_URL != '' && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_reuse.outputs.ok != '1' && (steps.mirror.outcome != 'success' || steps.mirror.outputs.ok != '1') }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (env.OMA_MIRROR_URL != '' && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_reuse.outputs.ok != '1' && (steps.mirror.outcome != 'success' || steps.mirror.outputs.ok != '1')) }}
         continue-on-error: true
         timeout-minutes: 10
         with:
@@ -915,7 +983,7 @@ jobs:
           restore-keys: oma-ws-v1-
       - name: Main from the fallback cache
         id: mirror_cache_use
-        if: ${{ env.OMA_MIRROR_URL != '' && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_reuse.outputs.ok != '1' && (steps.mirror.outcome != 'success' || steps.mirror.outputs.ok != '1') && steps.mirror_cache.outputs.cache-matched-key != '' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (env.OMA_MIRROR_URL != '' && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_reuse.outputs.ok != '1' && (steps.mirror.outcome != 'success' || steps.mirror.outputs.ok != '1') && steps.mirror_cache.outputs.cache-matched-key != '') }}
         continue-on-error: true
         timeout-minutes: 25
         env:
@@ -926,7 +994,7 @@ jobs:
         run: bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" cache
       # END mirror fallback
       - name: Main with history, for the checks and the batch commit
-        if: ${{ steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.stagger.outputs.past != '1') }}
         # 18 Dec: the clone took 25-30 min (a slow GitHub); with no limit it could take the job past its 300 min. A cap,
         # and one more try after a failed or stuck clone (an HTTP 429, say). Its own 45 minutes: the cache's checks and
         # fetch are the step above, with theirs. A site lane that has to clone first waits for its clone slot (tools/site_lanes.sh
@@ -974,7 +1042,7 @@ jobs:
       # restored clone kept stale, Main's clone from the cache: its main is not today's)
       - name: Room for main's cached clone
         id: ws_room
-        if: ${{ steps.ws_art.outputs.ok != '1' && steps.stagger.outputs.past != '1' && steps.ws_cache.outputs.cache-hit != 'true' && steps.mirror_cache.outputs.cache-hit != 'true' && steps.co_cache.outputs.cache-hit != 'true' && steps.ws_reuse.outputs.stale != '1' && steps.mirror_cache_use.outputs.stale != '1' && steps.co_cache_use.outputs.stale != '1' && github.ref == 'refs/heads/main' && (format('{0}', matrix.shard) == '0' && !inputs.lane || startsWith(format('{0}', matrix.shard), 'site-')) && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.ws_art.outputs.ok != '1' && steps.stagger.outputs.past != '1' && steps.ws_cache.outputs.cache-hit != 'true' && steps.mirror_cache.outputs.cache-hit != 'true' && steps.co_cache.outputs.cache-hit != 'true' && steps.ws_reuse.outputs.stale != '1' && steps.mirror_cache_use.outputs.stale != '1' && steps.co_cache_use.outputs.stale != '1' && github.ref == 'refs/heads/main' && (format('{0}', matrix.shard) == '0' && !inputs.lane || startsWith(format('{0}', matrix.shard), 'site-')) && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release) }}
         continue-on-error: true
         timeout-minutes: 12
         env:
@@ -1048,7 +1116,7 @@ jobs:
           echo "main's clone: room to save ($size compressed bytes with headers; the repository's caches hold $used bytes)"
       - uses: actions/cache/save@v4
         id: ws_cache_save
-        if: ${{ steps.ws_room.outputs.save == '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.ws_room.outputs.save == '1') }}
         continue-on-error: true
         timeout-minutes: 10
         with:
@@ -1056,7 +1124,7 @@ jobs:
           key: oma-ws-v1-${{ steps.ws_day.outputs.day }}
       - name: Drop older saves of main's clone
         # (remaining older saves are cleaned up only once today's save is listed; GitHub deletes one id at a time)
-        if: ${{ steps.ws_cache_save.outcome == 'success' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.ws_cache_save.outcome == 'success') }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1073,7 +1141,7 @@ jobs:
           done <<< "$got"
           echo "older saves of main's clone dropped: $dropped"
       - name: Main's work tree, for the checks and the batch commit
-        if: ${{ steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.stagger.outputs.past != '1') }}
         timeout-minutes: 45
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1095,7 +1163,7 @@ jobs:
       # entry that is missing, damaged or out of date (main took one of the head's commits) is read again from the head.
       - uses: actions/cache/restore@v4
         id: open_map_restore
-        if: ${{ github.ref == 'refs/heads/main' && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (github.ref == 'refs/heads/main' && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && steps.stagger.outputs.past != '1') }}
         continue-on-error: true
         timeout-minutes: 5
         with:
@@ -1105,7 +1173,7 @@ jobs:
       # (its few lines are saved whenever a batch was left unread: the map's own save needs more heads than before)
       - uses: actions/cache/restore@v4
         id: open_unread_restore
-        if: ${{ github.ref == 'refs/heads/main' && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (github.ref == 'refs/heads/main' && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && steps.stagger.outputs.past != '1') }}
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1116,7 +1184,7 @@ jobs:
         # what this job started from, so that its save is kept only when it covers more (Prune the open-batch map); a
         # failure here: that save needs 90% of the heads
         id: open_map_heads
-        if: ${{ github.ref == 'refs/heads/main' && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (github.ref == 'refs/heads/main' && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && steps.stagger.outputs.past != '1') }}
         continue-on-error: true
         env:
           MATCHED: ${{ steps.open_map_restore.outputs.cache-matched-key }}
@@ -1129,26 +1197,24 @@ jobs:
           echo "open-batch map restored: $(wc -l < "$RUNNER_TEMP/open-map-restored") entries (${MATCHED:-no save matched})"
       - name: Read the loop overlap switch
         id: loop_overlap
-        # Snapshot this checkout's exact "on" before work. An absent/off file must
-        # SKIP the gate, not report a successful handover to a later run.
-        if: ${{ github.ref == 'refs/heads/main' && !inputs.lane && hashFiles('.github/batch-loop-overlap') != '' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (github.ref == 'refs/heads/main' && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && hashFiles('.github/batch-loop-overlap') != '') }}
         run: python3 -I tools/batch_loop_overlap.py mode >> "$GITHUB_OUTPUT"
       - name: Wait for the previous loop's shard
         id: loop_handover
-        # Every non-lane main run participates, including unslotted schedule/push
-        # and maintainer runs. Slot groups admit setup; this chain admits work.
-        # Failed/cancelled/skipped gates never certify the preceding chain.
-        if: ${{ steps.loop_overlap.outputs.enabled == '1' }}
+        # Already admitted in a slot group: gate even if this checkout switched off.
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (github.ref == 'refs/heads/main' && !inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && (inputs.overlap_slot == 'a' || inputs.overlap_slot == 'b')) }}
         timeout-minutes: 80
         env:
           GH_TOKEN: ${{ github.token }}
           SHARD: ${{ matrix.shard }}
-        # 5 min discovery, 10 min same-index wait, then old-run completion only;
-        # at 75 min total, fail closed (the work step's default success() gate).
+          OVERLAP_SLOT: ${{ inputs.overlap_slot || '' }}
+          SHARD_SITE_AFTER: ${{ vars.SHARD_SITE_DEADLINE_AFTER_LOOP || '' }}
+        # The 75-minute bound ends successfully with ready=0: no work, but normal
+        # successor dispatch remains eligible. The work/drain budget starts here.
         run: python3 -I -u tools/batch_loop_overlap.py gate
       - name: Check and land the batch
         id: work
-        if: ${{ steps.stagger.outputs.past != '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (steps.stagger.outputs.past != '1' && steps.loop_handover.outputs.ready != '0') }}
         timeout-minutes: 280   # the loop starts no batch after 200 minutes; a big one may still take a while
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1306,13 +1372,13 @@ jobs:
             # 500, the lanes down). 10 Dec: a shard's one claim of 100 files held 4 of the 6 shards for 80-231 minutes
             # each (42% of their time), checking no [batch] meanwhile
             # (200 minutes less both checkout and loop staggers, rounding the deduction up)
-            BATCH_LOOP_MINUTES=$(( 200 - (${LOOP_START_DELAY:-0} + 59) / 60 )) BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS="$SHARD_SITE_CLAIMS" SITE_BATCH_MAX="$SHARD_SITE_MAX" SITE_DEADLINE_AFTER_LOOP="${SHARD_SITE_AFTER:-4200}" \
+            BATCH_LOOP_MINUTES=${BATCH_OVERLAP_MINUTES:-$(( 200 - (${LOOP_START_DELAY:-0} + 59) / 60 ))} BATCH_SHARDS=6 BATCH_SHARD=${{ matrix.shard }} SITE_CLAIMS_PER_PASS="$SHARD_SITE_CLAIMS" SITE_BATCH_MAX="$SHARD_SITE_MAX" SITE_DEADLINE_AFTER_LOOP="${BATCH_OVERLAP_SITE_AFTER:-${SHARD_SITE_AFTER:-4200}}" \
               bash tools/batch_pr.sh --loop 2>&1 | tee batch-report.txt   # shard 0 also sweeps
           fi
       - name: Free the new checking server
         # (SITE_AX_LANE: a run that was cancelled or killed: its stop, if it met one, goes to main, then its hold is taken
         # away. Nothing to do after a lane that ended by itself)
-        if: ${{ always() && steps.work.outcome != 'skipped' && inputs.lane && inputs.lane == vars.SITE_AX_LANE }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.work.outcome != 'skipped' && inputs.lane && inputs.lane == vars.SITE_AX_LANE) }}
         continue-on-error: true
         timeout-minutes: 4
         env:
@@ -1326,7 +1392,7 @@ jobs:
       # when all 3 failed the job's last step (The recheck outbox was not uploaded) fails the job, loudly, with the seqs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
         id: outbox_up1
-        if: ${{ always() && steps.work.outcome != 'skipped' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.work.outcome != 'skipped') }}
         continue-on-error: true
         timeout-minutes: 5
         with:
@@ -1335,13 +1401,13 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
       - name: The recheck outbox's upload failed, wait before trying again
-        if: ${{ always() && steps.outbox_up1.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.outbox_up1.outcome == 'failure') }}
         continue-on-error: true
         timeout-minutes: 2
         run: echo "::warning::the recheck outbox's upload failed (try 1 of 3)"; sleep 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
         id: outbox_up2
-        if: ${{ always() && steps.outbox_up1.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.outbox_up1.outcome == 'failure') }}
         continue-on-error: true
         timeout-minutes: 5
         with:
@@ -1350,13 +1416,13 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
       - name: The recheck outbox's upload failed again, wait before the last try
-        if: ${{ always() && steps.outbox_up2.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.outbox_up2.outcome == 'failure') }}
         continue-on-error: true
         timeout-minutes: 3
         run: echo "::warning::the recheck outbox's upload failed (try 2 of 3)"; sleep 90
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4
         id: outbox_up3
-        if: ${{ always() && steps.outbox_up2.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.outbox_up2.outcome == 'failure') }}
         continue-on-error: true
         timeout-minutes: 5
         with:
@@ -1376,19 +1442,18 @@ jobs:
         # without starting a job, and cannot cancel it (run 48894209334, queued since 11 Dec 23:01 UTC, stopped the loop
         # from 12 Dec 19:50 to 13 Dec 06:31 UTC). A run waiting on the concurrency group is "pending" and still counts.
         # (the batch shards only: a site lane restarts itself, Start this lane again)
-        if: ${{ !cancelled() && steps.work.outcome != 'skipped' && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && !inputs.lane && !startsWith(format('{0}', matrix.shard), 'site-') }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (!cancelled() && (steps.work.outcome != 'skipped' || steps.loop_handover.outputs.ready == '0') && !inputs.dry_run && !inputs.credit_only && !inputs.site_release && !inputs.lane && !startsWith(format('{0}', matrix.shard), 'site-')) }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr || '' }}
           LOOP_OVERLAP: ${{ steps.loop_overlap.outputs.enabled }}
+          GATE_READY: ${{ steps.loop_handover.outputs.ready }}
           OVERLAP_SLOT: ${{ inputs.overlap_slot || '' }}
           SHARD: ${{ matrix.shard }}
         run: |
-          # Already a per-shard drain step, after work and outbox uploads, not a
-          # run-end job. Keep that point: shard 0 alone starts an overlap successor,
-          # once on attempt 1, even while the other indices are still draining.
-          if [[ ${LOOP_OVERLAP:-} == 1 ]]; then
-            [[ $SHARD == 0 ]] || exit 0
+          # Any ordinary shard at its existing post-work/outbox point may start
+          # the successor. All runners consult the same Actions run listing.
+          if [[ -z $PR && ( ${LOOP_OVERLAP:-} == 1 || ${GATE_READY:-} != '' ) ]]; then
             python3 -I -u tools/batch_loop_overlap.py successor
             exit 0
           fi
@@ -1424,7 +1489,7 @@ jobs:
         # the night): its next run ~60 s later (LANE_FAILURE_WAIT), with the input after_failure=1, and only when this
         # run was not itself started so (inputs.after_failure): one such restart per chain of runs, never a fast loop of
         # failing runs (a run that ran its work resets the chain). A run whose work step failed is left to the loop, as before.
-        if: ${{ !cancelled() && inputs.lane && startsWith(format('{0}', matrix.shard), 'site-') }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (!cancelled() && inputs.lane && startsWith(format('{0}', matrix.shard), 'site-')) }}
         env:
           GH_TOKEN: ${{ github.token }}
           LANE: ${{ matrix.shard }}
@@ -1476,7 +1541,7 @@ jobs:
       # read all of those a former job had not (an empty list then). None of this can fail or hold up the job
       - name: How long batches were left unread
         id: open_unread
-        if: ${{ always() && steps.work.outcome != 'skipped' && github.ref == 'refs/heads/main' && (format('{0}', matrix.shard) == '0' || startsWith(format('{0}', matrix.shard), 'site-')) && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.work.outcome != 'skipped' && github.ref == 'refs/heads/main' && (format('{0}', matrix.shard) == '0' || startsWith(format('{0}', matrix.shard), 'site-')) && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release) }}
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -1492,7 +1557,7 @@ jobs:
           echo "batches left unread: $n, saved for the next job"
           echo "key=oma-open-unread-v1-$BATCH_UNREAD_JOB-n$n" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/save@v4
-        if: ${{ always() && steps.open_unread.outputs.key }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.open_unread.outputs.key) }}
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -1511,7 +1576,7 @@ jobs:
       # the map is at most 3 x 100 MB. Older saves are dropped (newest 3 kept). None of this can fail or hold up the job.
       - name: Prune the open-batch map
         id: open_map
-        if: ${{ always() && steps.work.outcome != 'skipped' && github.ref == 'refs/heads/main' && (format('{0}', matrix.shard) == '0' || startsWith(format('{0}', matrix.shard), 'site-')) && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.work.outcome != 'skipped' && github.ref == 'refs/heads/main' && (format('{0}', matrix.shard) == '0' || startsWith(format('{0}', matrix.shard), 'site-')) && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release) }}
         continue-on-error: true
         timeout-minutes: 3
         env:
@@ -1559,14 +1624,14 @@ jobs:
           else echo "open-batch map: not saved ($why)"; fi
       - uses: actions/cache/save@v4
         id: open_map_save
-        if: ${{ always() && steps.open_map.outputs.save == '1' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.open_map.outputs.save == '1') }}
         continue-on-error: true
         timeout-minutes: 5
         with:
           path: /mnt/oma/open-map
           key: ${{ steps.open_map.outputs.key }}
       - name: Drop older open-batch map saves
-        if: ${{ always() && steps.open_map.outputs.drop == '1' && (!cancelled() || steps.open_map_save.outcome == 'success') }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.open_map.outputs.drop == '1' && (!cancelled() || steps.open_map_save.outcome == 'success')) }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1595,7 +1660,7 @@ jobs:
       # hosted runner's disk goes with the job. The job fails here (the last step: nothing above changes), with an error
       # annotation and the seqs in the log and the step summary, for an operator to send them to the site by hand
       - name: The recheck outbox was not uploaded (ALERT)
-        if: ${{ always() && steps.outbox_up3.outcome == 'failure' }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (always() && steps.outbox_up3.outcome == 'failure') }}
         timeout-minutes: 1
         run: |
           f=/mnt/oma/oma-recheck-outbox.jsonl
@@ -1608,7 +1673,7 @@ jobs:
       # starts the lane when Start this lane again could not (it leaves a lane whose last run was a success alone). Read
       # from the lane's own report, nothing asked of GitHub; the last step, so nothing above changes
       - name: No claim made, main could not be read
-        if: ${{ !cancelled() && steps.work.outcome == 'success' && inputs.lane && startsWith(format('{0}', matrix.shard), 'site-') }}
+        if: ${{ steps.loop_admission.outputs.skip != '1' && (!cancelled() && steps.work.outcome == 'success' && inputs.lane && startsWith(format('{0}', matrix.shard), 'site-')) }}
         timeout-minutes: 1
         run: |
           [[ $(cat "$RUNNER_TEMP/lane-end" 2>/dev/null) == time && -f batch-report.txt ]] || exit 0
@@ -1664,10 +1729,15 @@ jobs:
             fi
             if [[ -n $others ]]; then echo "another batch-pr run is $status: no setup retry"; exit 0; fi
           done
-          # A replacement keeps its admission group, even without a checkout.
-          # Empty/invalid slot: the old dispatch argv is unchanged.
+          # A replacement keeps its slot only while main still enables overlap.
+          # Unslotted retries retain the legacy command and make no switch read.
           extra=()
-          case ${OVERLAP_SLOT:-} in a|b) extra=(-f "overlap_slot=$OVERLAP_SLOT");; esac
+          case ${OVERLAP_SLOT:-} in a|b)
+            if flag=$(timeout 30 gh api "repos/${{ github.repository }}/contents/.github/batch-loop-overlap?ref=main") &&
+              python3 -Ic 'import base64,json,sys; sys.exit(base64.b64decode(json.load(sys.stdin)["content"]) not in (b"on", b"on\n"))' <<< "$flag"; then
+              extra=(-f "overlap_slot=$OVERLAP_SLOT")
+            fi
+          ;; esac
           # One dispatch even if its response is ambiguous; a second setup failure cannot dispatch again.
           if timeout -k 5 60 gh workflow run batch-pr.yml -R "${{ github.repository }}" --ref main -f after_failure=1 "${extra[@]}"; then
             echo "started the loop once after failed setup"

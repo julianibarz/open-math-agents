@@ -107,7 +107,10 @@ if (( slurp && filtered )); then
   echo 'the `--slurp` option is not supported with `--jq` or `--template`' >&2
   exit 1
 fi
-if [[ $* == *'/actions/runs/'*'/jobs?'* ]]; then
+if [[ $* == *'/contents/.github/batch-loop-overlap?'* ]]; then
+  [[ ${FLAG_FAIL:-0} != 1 ]] || exit 1
+  printf '{"content":"%s"}\n' "${FLAG_CONTENT-b24K}"
+elif [[ $* == *'/actions/runs/'*'/jobs?'* ]]; then
   [[ $* == *'--paginate --slurp'* ]] || exit 1
   if [[ ${JOBS_BAD_JSON:-0} == 1 ]]; then echo '{'; exit 0; fi
   # Independent pages, combined exactly as gh --slurp does.
@@ -315,6 +318,11 @@ for slot in a b invalid; do
   expected='workflow run batch-pr.yml -R o/r --ref main -f after_failure=1'
   [[ $slot == invalid ]] || expected="$expected -f overlap_slot=$slot"
   (( RC == 0 )) && [[ $(cat "$T/dispatched") == "$expected" ]] || fail "retry slot $slot: $(cat "$T/log")"
+done
+# A slotted setup retry observes rollback too; malformed/unreadable flags drop it.
+for flag in FLAG_CONTENT=b2ZmCg== FLAG_CONTENT=b24KCg== FLAG_CONTENT= FLAG_FAIL=1; do
+  run_step retry OVERLAP_SLOT=a "$flag"
+  (( RC == 0 )) && [[ $(cat "$T/dispatched") == 'workflow run batch-pr.yml -R o/r --ref main -f after_failure=1' ]] || fail "retry ignored off/unknown switch: $flag"
 done
 # The incident: shard 0 failed checkout but shard 5 reached work. No marked run may replace its normal successor.
 for conclusion in success failure cancelled timed_out; do

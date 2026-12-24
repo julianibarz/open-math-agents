@@ -1,8 +1,8 @@
-"""Opt-in batch-pr setup overlap: two dispatch slots, one ordered work chain.
+"""Opt-in batch-pr setup overlap: two dispatch slots and shard handover.
 
 Concurrency admits at most three running non-lane runs (slots a/b and batch-pr).
-The checkout switch controls handover and successor dispatch; it stays off by
-default. Historical reruns cannot re-enter an already released work chain.
+Only slotted runs take the handover gate, even after the switch is disabled.
+The switch controls successor slots. Historical slotted reruns cannot re-enter work.
 """
 import json
 import os
@@ -17,6 +17,7 @@ POLL_SECONDS = 30
 DISCOVERY_SECONDS = 300
 SHARD_SECONDS = 600
 TOTAL_SECONDS = 4500
+ACTIVE = ("requested", "waiting", "pending", "queued", "in_progress")
 GATE_NAME = "Wait for the previous loop's shard"
 WORK_NAME = "Check and land the batch"
 UNKNOWN = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
@@ -50,13 +51,14 @@ def run_meta(data, repo, run=None):
     return data
 
 
-def run_pages(read, repo):
+def run_pages(read, repo, status=None):
     """Validate newest-first pages; a partial or changing listing is unknown."""
     last_number = float("inf")
     seen = set()
     total = None
     for page in range(1, 11):
-        data = read(f"workflows/batch-pr.yml/runs?branch=main&per_page=100&page={page}")
+        query = f"&status={status}" if status else ""
+        data = read(f"workflows/batch-pr.yml/runs?branch=main{query}&per_page=100&page={page}")
         rows = data["workflow_runs"]
         if not isinstance(rows, list) or len(rows) > 100:
             raise ValueError("invalid run page")
@@ -82,26 +84,8 @@ def run_pages(read, repo):
 
 
 def is_loop(row):
-    # Slot runs deliberately have the SAME title as unslotted batch-pr runs.
-    # Maintainer runs are included too: none may punch a hole in the chain.
+    # Active requests are conservatively included: the runs API omits inputs.
     return not row["display_title"].startswith("batch-pr site lane ")
-
-
-def previous_loop(read, repo, current, number):
-    seen_current = False
-    for row in run_pages(read, repo):
-        if row["id"] == current:
-            if row["run_number"] != number:
-                raise ValueError("current run number differs")
-            seen_current = True
-        elif row["run_number"] < number:
-            if not seen_current:
-                raise ValueError("current run missing from listing")
-            if is_loop(row):
-                return row["id"]
-    if not seen_current:
-        raise ValueError("current run missing from listing")
-    return None
 
 
 def newer_loop(read, repo, current, number):
@@ -113,14 +97,27 @@ def newer_loop(read, repo, current, number):
             return newer
         if row["run_number"] <= number:
             break
-        # Even a completed/cancelled newer run owns the successor position;
-        # never create a second branch of the chain from an older run.
-        newer |= is_loop(row)
+        if not is_loop(row):
+            continue
+        if row["status"] in ACTIVE:
+            newer = True
+        elif row["status"] == "completed" and row.get("conclusion") == "success":
+            # Six shards with actual work distinguish a loop from pr/dry_run/
+            # credit_only/site_release (one job) and an early admission exit.
+            jobs = run_jobs(read, row["id"], row["run_attempt"])
+            batch = [j for j in jobs if j["name"] in {f"batch ({i})" for i in range(6)}]
+            if (len(batch) == 6 and len({j["name"] for j in batch}) == 6
+                    and all(ended(j) for j in batch)
+                    and any(work_ran(j) for j in batch)):
+                latest = run_meta(read(f"runs/{row['id']}"), repo, row["id"])
+                newer |= (latest["status"] in ACTIVE or (
+                    latest["run_attempt"] == row["run_attempt"]
+                    and latest["status"] == "completed" and latest.get("conclusion") == "success"))
     raise ValueError("current run missing from listing")
 
 
-def shard_job(read, run, attempt, shard):
-    """Only a unique job of this exact index and attempt is evidence."""
+def run_jobs(read, run, attempt):
+    """Read complete, attempt-specific job evidence."""
     jobs = {}
     total = None
     for page in range(1, 11):
@@ -138,13 +135,17 @@ def shard_job(read, run, attempt, shard):
                 raise ValueError("ambiguous job identity")
             jobs[jid] = job
         if len(jobs) == total:
-            matches = [j for j in jobs.values() if j["name"] == f"batch ({shard})"]
-            if len(matches) > 1:
-                raise ValueError("duplicate same-index jobs")
-            return matches[0] if matches else None
+            return list(jobs.values())
         if len(rows) != 100 or len(jobs) > total:
             raise ValueError("incomplete jobs listing")
     raise ValueError("jobs listing too large")
+
+
+def shard_job(read, run, attempt, shard):
+    matches = [j for j in run_jobs(read, run, attempt) if j["name"] == f"batch ({shard})"]
+    if len(matches) > 1:
+        raise ValueError("duplicate same-index jobs")
+    return matches[0] if matches else None
 
 
 def ended(job):
@@ -155,34 +156,46 @@ def shard_ended(read, run, attempt, shard):
     return ended(shard_job(read, run, attempt, shard))
 
 
-def certifies_chain(job, run_completed):
-    """A skipped/failed gate cannot certify its own predecessor's handover.
-
-    A completed pre-feature run with actual work is the serialized rollout
-    boundary. A missing index (e.g. maintainer run) must walk back further.
-    """
+def work_ran(job):
     if job is None:
         return False
     steps = job["steps"]  # omitted steps are unknown, not a legacy run
     if not isinstance(steps, list):
         raise ValueError("missing job steps")
-    gates = [s for s in steps if s["name"] == GATE_NAME]
-    if len(gates) > 1:
-        raise ValueError("duplicate handover steps")
-    if gates:
-        return gates[0]["status"] == "completed" and gates[0]["conclusion"] == "success"
     work = [s for s in steps if s["name"] == WORK_NAME]
-    return (run_completed and len(work) == 1 and work[0]["status"] == "completed"
+    return (len(work) == 1 and work[0]["status"] == "completed"
             and work[0]["conclusion"] in ("success", "failure", "cancelled", "timed_out"))
+
+
+def active_predecessors(read, repo, current, number):
+    """All older active owners, including skipped/failed intermediates' parents.
+
+    Query active states instead of walking completed history: a switch-off run
+    with a skipped gate is not a barrier to enabling overlap again.
+    """
+    found_current = False
+    older = {}
+    # Scan waiting states before in_progress: a queued run that starts between
+    # queries must not disappear between the two lists.
+    for status in ACTIVE:
+        for row in run_pages(read, repo, status):
+            if row["id"] == current:
+                if row["run_number"] != number:
+                    raise ValueError("current run number differs")
+                found_current = True
+            elif row["run_number"] < number and is_loop(row):
+                older[row["id"]] = row
+    if not found_current:
+        raise ValueError("current run missing from active listing")
+    return sorted(older, key=lambda rid: older[rid]["run_number"], reverse=True)
 
 
 def handover(read, repo, current, number, shard, *, now=time.monotonic, sleep=time.sleep, log=print,
              discovery_seconds=DISCOVERY_SECONDS, shard_seconds=SHARD_SECONDS, total_seconds=TOTAL_SECONDS):
-    """Wait for the immediate predecessor; carry unfulfilled gates backwards.
+    """Wait for this index in EVERY older active loop, under one total bound.
 
-    Never skip an unfinished same-index job, including one waiting in its gate.
-    Cancelled/failed setup jobs and absent indices cannot break the chain: after
-    they terminate, walk back to their predecessor under the SAME total budget.
+    An ended intermediate (including a timed-out gate) never hides an older
+    owner. Completion of a whole run needs no historical gate certificate.
     read(endpoint, deadline) must bound its own I/O by the given deadline.
     """
     start = now()
@@ -191,82 +204,111 @@ def handover(read, repo, current, number, shard, *, now=time.monotonic, sleep=ti
     def pause(deadline):
         sleep(max(0, min(POLL_SECONDS, deadline - now())))
 
-    def discover(rid, n):
-        deadline = min(end, now() + discovery_seconds)
-        while now() < deadline:
-            try:
-                return previous_loop(lambda route: read(route, deadline), repo, rid, n)
-            except UNKNOWN:
-                log("loop handover: previous run unknown; waiting")
-                pause(deadline)
+    deadline = min(end, start + discovery_seconds)
+    while now() < deadline:
+        try:
+            previous = active_predecessors(lambda route: read(route, deadline), repo, current, number)
+            break
+        except UNKNOWN:
+            log("loop handover: previous runs unknown; waiting")
+            pause(deadline)
+    else:
         raise TimeoutError("previous loop unknown after discovery bound; no work authorized")
 
-    previous = discover(current, number)
     shard_end = min(end, now() + shard_seconds)
     fallback_logged = False
-    while previous is not None and now() < end:
+    while previous and now() < end:
         fallback = now() >= shard_end
         if fallback and not fallback_logged:
             log("loop handover: shard wait bound reached; waiting for the old run to complete")
             fallback_logged = True
         deadline = end if fallback else shard_end
-        try:
-            meta = run_meta(read(f"runs/{previous}", deadline), repo, previous)
-            complete = meta["status"] == "completed"
-            if not fallback or complete:
-                job = shard_job(lambda route: read(route, deadline), previous, meta["run_attempt"], shard)
-                if complete and job is not None and not ended(job):
-                    raise ValueError("completed run has an unfinished shard")
-                if complete or ended(job):
-                    latest = run_meta(read(f"runs/{previous}", deadline), repo, previous)
+        for rid in list(previous):
+            try:
+                meta = run_meta(read(f"runs/{rid}", deadline), repo, rid)
+                complete = meta["status"] == "completed"
+                if complete or (not fallback and shard_ended(
+                        lambda route: read(route, deadline), rid, meta["run_attempt"], shard)):
+                    latest = run_meta(read(f"runs/{rid}", deadline), repo, rid)
                     if (latest["run_attempt"] == meta["run_attempt"]
                             and (not complete or latest["status"] == "completed")):
-                        if certifies_chain(job, complete):
-                            log(f"loop handover: old shard {shard} ended in run {previous}; chain confirmed")
-                            return
-                        log(f"loop handover: run {previous} ended without a handover for shard {shard}; carry its gate")
-                        previous = discover(previous, meta["run_number"])
-                        continue
-        except UNKNOWN:
-            log("loop handover: old run or shard unreadable; waiting")
-        pause(deadline)
-    if previous is None:
-        log("loop handover: no previous loop")
-        return
-    raise TimeoutError("old run completion unconfirmed at total wait bound; no work authorized")
+                        log(f"loop handover: old shard {shard} ended in run {rid}")
+                        previous.remove(rid)
+            except UNKNOWN:
+                log("loop handover: old run or shard unreadable; waiting")
+        if previous:
+            pause(deadline)
+    if previous:
+        raise TimeoutError("old run completion unconfirmed at total wait bound; no work authorized")
+    log("loop handover: all older active owners released")
 
 
 def next_slot(slot):
     return "b" if slot == "a" else "a"
 
 
-def successor(read, dispatch, repo, current, number, slot, shard, attempt, temp,
-              *, pr="", now=time.monotonic, wall=time.time, log=print):
-    """Shard 0 at its existing drain step, one attempt even on ambiguous failure.
+def work_budget(temp, *, wall=time.time, tail=""):
+    """Start the work/drain clock AFTER the gate; reserve cleanup before job end.
 
-    No shared cross-shard reservation is needed: all other indices and reruns
-    decline. An exclusive local marker also prevents a repeated invocation on
-    this runner. Newer runs suppress dispatch; an older draining run does not.
+    Slotted jobs use the hosted six-hour limit. Cap unusually slow setup/long
+    gate waits against that real limit without consuming the claim tail.
     """
-    if shard != 0 or attempt != 1:
+    start = int(wall())
+    job_start = int((temp / "job-start").read_text())
+    deadline = min(start + 280 * 60, job_start + 353 * 60)
+    after = int(tail) if tail.isascii() and tail.isdecimal() and len(tail) <= 6 else 4200
+    minutes = min(200, (deadline - start - after - 600) // 60)
+    (temp / "loop-deadline").write_text(str(deadline))
+    return minutes, after
+
+
+def successor(read, dispatch, repo, current, number, slot, shard, attempt, temp,
+              *, switched_on=True, gate_stopped=False, now=time.monotonic, wall=time.time,
+              sleep=time.sleep, log=print):
+    """Any finished shard may dispatch; the Actions run is the shared marker.
+
+    Re-read immediately before dispatch, with a short shard-spaced pause for
+    visibility. Read errors retry within the bound. Never retry an ambiguous
+    dispatch. Actions listing/dispatch is not an atomic compare-and-set.
+    """
+    if attempt != 1:
         return
     try:
-        start = int((temp / "work-start").read_text())
-        job_start = int((temp / "job-start").read_text())
-        if (not pr and wall() - start < 1800) or wall() >= job_start + 293 * 60:
+        start = int((temp / "work-start").read_text()) if not gate_stopped else int(wall())
+        deadline_file = temp / "loop-deadline"
+        job_deadline = (int(deadline_file.read_text()) if deadline_file.exists()
+                        else int((temp / "job-start").read_text()) + 293 * 60)
+        if (not gate_stopped and wall() - start < 1800) or wall() >= job_deadline:
             log("loop overlap: short work or job deadline; successor left to schedule")
             return
-        deadline = now() + min(120, job_start + 293 * 60 - wall())
-        if newer_loop(lambda route: read(route, deadline), repo, current, number):
-            log("loop overlap: a newer loop already exists; no successor dispatched")
+        deadline = now() + min(120, job_deadline - wall())
+        while now() < deadline:
+            try:
+                if newer_loop(lambda route: read(route, deadline), repo, current, number):
+                    log("loop overlap: a newer loop already exists; no successor dispatched")
+                    return
+                sleep(min(2 + shard, max(0, deadline - now())))
+                if now() >= deadline:
+                    return
+                if newer_loop(lambda route: read(route, deadline), repo, current, number):
+                    log("loop overlap: a newer loop appeared at re-check; no successor dispatched")
+                    return
+                break
+            except UNKNOWN:
+                log("loop overlap: successor discovery unknown; retrying")
+                sleep(min(10, max(0, deadline - now())))
+        else:
             return
-        # Write BEFORE the single mutation: a timeout may mean GitHub accepted it.
-        with (temp / "batch-loop-successor").open("x") as marker:
-            marker.write(next_slot(slot) + "\n")
-        dispatch(next_slot(slot), deadline)
-        log(f"loop overlap: started the next loop in slot {next_slot(slot)}")
+        target = next_slot(slot) if switched_on else ""
+        dispatch(target, deadline)
+        log(f"loop overlap: started the next loop ({target or 'batch-pr'})")
     except UNKNOWN as error:
         log(f"loop overlap: successor unconfirmed ({type(error).__name__}); not dispatched again")
+
+
+def output(name, value):
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+        print(f"{name}={value}", file=stream)
 
 
 def main(command=""):
@@ -275,11 +317,12 @@ def main(command=""):
         return
     if command not in ("", "gate", "successor"):
         raise ValueError("unknown overlap command")
-    # The workflow snapshots mode before work. Do not manufacture a successful
-    # gate if the checkout switch disappears afterwards, or dispatch while off.
-    if not enabled():
-        if command == "gate":
-            raise ValueError("overlap switch changed before the gate")
+    slot = os.environ.get("OVERLAP_SLOT", "")
+    slotted = slot in ("a", "b")
+    switched_on = enabled()
+    if command in ("", "gate") and not slotted:
+        return
+    if command == "successor" and not (switched_on or slotted):
         return
     repo = os.environ["GITHUB_REPOSITORY"]
     current = positive(int(os.environ["GITHUB_RUN_ID"]))
@@ -292,27 +335,39 @@ def main(command=""):
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("read deadline reached")
-        # GH_TOKEN is the job's existing installation token. No new credential,
-        # mutations, shell interpolation, or token in argv/logs.
+        # Existing installation token; no credential or shell interpolation.
         response = subprocess.run(["gh", "api", f"repos/{repo}/actions/{route}"],
                                   capture_output=True, timeout=min(20, left), check=True)
         return json.loads(response.stdout)
 
     attempt = positive(int(os.environ["GITHUB_RUN_ATTEMPT"]))
+    temp = Path(os.environ["RUNNER_TEMP"])
     if command == "successor":
-        def dispatch(slot, deadline):
+        def dispatch(target, deadline):
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("dispatch deadline reached")
-            subprocess.run(["gh", "workflow", "run", "batch-pr.yml", "-R", repo,
-                            "--ref", "main", "-f", f"overlap_slot={slot}"],
-                           timeout=min(60, left), check=True)
-        successor(read, dispatch, repo, current, number, os.environ.get("OVERLAP_SLOT", ""),
-                  shard, attempt, Path(os.environ["RUNNER_TEMP"]), pr=os.environ.get("PR", ""))
+            argv = ["gh", "workflow", "run", "batch-pr.yml", "-R", repo, "--ref", "main"]
+            if target:
+                argv += ["-f", f"overlap_slot={target}"]
+            subprocess.run(argv, timeout=min(60, left), check=True)
+        successor(read, dispatch, repo, current, number, slot, shard, attempt, temp,
+                  switched_on=switched_on, gate_stopped=os.environ.get("GATE_READY") == "0")
     else:
-        if attempt != 1:
-            raise ValueError("historical reruns cannot re-enter the overlap chain; dispatch a new run")
-        handover(read, repo, current, number, shard)
+        ready = False
+        try:
+            if attempt != 1:
+                raise ValueError("historical reruns cannot re-enter work; dispatch a fresh run")
+            handover(read, repo, current, number, shard)
+            ready = True
+        except UNKNOWN as error:
+            print(f"loop handover: {type(error).__name__}; ending without work")
+        minutes, after = work_budget(temp, tail=os.environ.get("SHARD_SITE_AFTER", ""))
+        ready = ready and minutes > 0
+        if ready:
+            with Path(os.environ["GITHUB_ENV"]).open("a") as stream:
+                print(f"BATCH_OVERLAP_MINUTES={minutes}\nBATCH_OVERLAP_SITE_AFTER={after}", file=stream)
+        output("ready", int(ready))
 
 
 if __name__ == "__main__":

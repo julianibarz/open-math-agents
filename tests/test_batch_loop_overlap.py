@@ -1,5 +1,9 @@
 """Offline workflow contract and fake-clock Actions API handover tests."""
+import base64
 import hashlib
+import json
+import io
+from contextlib import redirect_stdout
 import importlib.util
 import os
 from pathlib import Path
@@ -26,7 +30,7 @@ def run(n, **changes):
     return {"id": n, "run_number": n, "run_attempt": 1, "status": "in_progress",
             "path": overlap.WORKFLOW, "head_branch": "main", "event": "workflow_dispatch",
             "repository": {"full_name": "o/r"}, "head_repository": {"full_name": "o/r"},
-            "display_title": "batch-pr", **changes}
+            "display_title": "batch-pr", "conclusion": None, **changes}
 
 
 def job(shard, status="in_progress", **changes):
@@ -75,7 +79,7 @@ class HandoverTest(unittest.TestCase):
                 elapsed, calls, logs = self.exercise(response, shard=shard)
                 self.assertEqual(elapsed, 30)
                 self.assertEqual(sum("/jobs?" in route for _, route in calls), 2)
-                self.assertIn(f"old shard {shard} ended", logs[-1])
+                self.assertTrue(any(f"old shard {shard} ended" in line for line in logs))
 
     def test_shard_completion_does_not_wait_for_other_shards(self):
         def response(route, now):
@@ -108,13 +112,12 @@ class HandoverTest(unittest.TestCase):
                 self.assertTrue(all(t < 60 or t >= 120 for t, route in calls if "/jobs?" in route))
                 self.assertTrue(any("waiting for the old run to complete" in line for line in logs))
 
-    def test_completed_run_with_unreadable_jobs_does_not_certify_chain(self):
+    def test_completed_run_needs_no_gate_certificate_or_historical_jobs(self):
         def response(route, now):
             if route == "runs/19":
                 return run(19, status="completed", conclusion="cancelled")
-            raise OSError("jobs unavailable")
-        with self.assertRaisesRegex(TimeoutError, "no work authorized"):
-            self.exercise(response)
+            raise AssertionError("completed history must not be inspected")
+        self.assertEqual(self.exercise(response)[0], 0)
 
     def test_total_bound_and_unreadable_run_never_release(self):
         for unavailable in (False, True):
@@ -153,7 +156,7 @@ class HandoverTest(unittest.TestCase):
 
 
 class ListingTest(unittest.TestCase):
-    def test_previous_loop_behind_a_page_of_lanes_and_newer_pending_run(self):
+    def test_run_discovery_paginates_past_a_page_of_lanes(self):
         rows = [{**run(n), "display_title": "batch-pr site lane site-0"}
                 for n in range(202, 102, -1)]
         rows[0] = {**run(202), "status": "pending"}
@@ -164,19 +167,19 @@ class ListingTest(unittest.TestCase):
             calls.append(route)
             return {"total_count": 101, "workflow_runs": rows if route.endswith("page=1") else [run(102)]}
 
-        self.assertEqual(overlap.previous_loop(read, "o/r", 201, 201), 102)
+        self.assertEqual(list(overlap.run_pages(read, "o/r"))[-1]["id"], 102)
         self.assertEqual(len(calls), 2)
 
     def test_first_loop_requires_complete_listing(self):
-        self.assertIsNone(overlap.previous_loop(lambda _: {"total_count": 1, "workflow_runs": [run(20)]},
-                                               "o/r", 20, 20))
+        self.assertEqual(overlap.active_predecessors(lambda _: {"total_count": 1, "workflow_runs": [run(20)]},
+                                                    "o/r", 20, 20), [])
         for data in ({"total_count": 2, "workflow_runs": [run(20)]},
                      {"total_count": 1, "workflow_runs": [run(19)]},
                      {"total_count": 1000, "workflow_runs": [run(20), run(19)]},
                      {"total_count": 2, "workflow_runs": [run(20), run(19, display_title=None)]},
                      {"total_count": 3, "workflow_runs": [run(20), run(20), run(19)]}):
             with self.subTest(data=data), self.assertRaises(ValueError):
-                overlap.previous_loop(lambda _: data, "o/r", 20, 20)
+                overlap.active_predecessors(lambda _: data, "o/r", 20, 20)
 
     def test_jobs_on_later_page_and_truncation(self):
         rows = [job(3, "completed", id=n, name=f"other {n}") for n in range(1, 101)]
@@ -190,255 +193,398 @@ class ListingTest(unittest.TestCase):
 
 
 class ChainTest(unittest.TestCase):
-    def wait(self, current, response, *, shard=3, rows=None):
-        clock, calls = Clock(), []
-        rows = rows or [run(22, overlap_slot="b"), run(21, event="schedule"), run(20, overlap_slot="a")]
-        def read(route, deadline):
-            self.assertGreater(deadline, clock.t)
-            calls.append((clock.t, route))
-            if route.startswith("workflows/"):
-                return {"total_count": len(rows), "workflow_runs": rows}
-            return response(route, clock.t)
-        overlap.handover(read, "o/r", current, current, shard, now=clock.now, sleep=clock.sleep,
-                         log=lambda _: None, discovery_seconds=30, shard_seconds=120, total_seconds=210)
-        return clock.t, calls
-
-    def test_scheduled_run_between_slots_waits_and_successor_cannot_skip_its_gate(self):
+    def test_all_older_active_owners_checked_despite_terminated_intermediate(self):
         for shard in range(6):
-            with self.subTest(shard=shard):
-                def response(route, t):
+            for intermediate in ("cancelled", "failure", "success"):
+                clock = Clock()
+                def read(route, deadline):
+                    if route.startswith("workflows/"):
+                        # Completed run 21 (failed/timed-out gate, or redundant
+                        # schedule) is absent from the active-state listing.
+                        rows = [run(22), run(20)] if "status=in_progress" in route else []
+                        return {"total_count": len(rows), "workflow_runs": rows}
                     rid = int(route.split("/")[1])
+                    self.assertEqual(rid, 20)
                     if "/jobs?" not in route:
                         return run(rid)
-                    finish = 60 if rid == 20 else 90
-                    # At t < 60 the scheduled run is in its OWN gate. Afterwards
-                    # it works until t=90. Both intervals must block slot b.
-                    steps = [{"name": overlap.GATE_NAME,
-                              "status": "in_progress" if rid == 21 and t < 60 else "completed",
-                              "conclusion": None if rid == 21 and t < 60 else "success"}]
-                    return {"total_count": 1, "jobs": [job(shard, "completed" if t >= finish else "in_progress",
-                                                           run_id=rid, steps=steps)]}
-                self.assertEqual(self.wait(21, response, shard=shard)[0], 60)
-                elapsed, calls = self.wait(22, response, shard=shard)
-                self.assertEqual(elapsed, 90)
-                self.assertFalse(any(route.startswith("runs/20") for _, route in calls))
+                    return {"total_count": 1, "jobs": [job(shard,
+                        "completed" if clock.t >= 90 else "in_progress", run_id=20)]}
+                overlap.handover(read, "o/r", 22, 22, shard, now=clock.now, sleep=clock.sleep,
+                                 log=lambda _: None, shard_seconds=120, total_seconds=210)
+                self.assertEqual(clock.t, 90)
 
-    def test_cancelled_or_failed_predecessor_carries_its_gate_instead_of_releasing(self):
-        for gate in ("cancelled", "failure", "skipped", "missing-index"):
-            with self.subTest(gate=gate):
-                def response(route, t):
-                    rid = int(route.split("/")[1])
-                    if "/jobs?" not in route:
-                        return run(rid, status="completed" if rid == 21 else "in_progress")
-                    if rid == 21:
-                        jobs = [] if gate == "missing-index" else [job(3, "completed", run_id=21,
-                            steps=[{"name": overlap.GATE_NAME, "status": "completed", "conclusion": gate}])]
-                    else:
-                        jobs = [job(3, "completed" if t >= 90 else "in_progress", run_id=20)]
-                    return {"total_count": len(jobs), "jobs": jobs}
-                elapsed, calls = self.wait(22, response)
-                self.assertEqual(elapsed, 90)
-                self.assertTrue(any(route.startswith("runs/20/") for _, route in calls))
+    def test_ended_immediate_shard_does_not_hide_older_owner(self):
+        clock, calls = Clock(), []
+        def read(route, deadline):
+            calls.append(route)
+            if route.startswith("workflows/"):
+                rows = [run(22), run(21), run(20)] if "status=in_progress" in route else []
+                return {"total_count": len(rows), "workflow_runs": rows}
+            rid = int(route.split("/")[1])
+            if "/jobs?" not in route:
+                return run(rid)
+            return {"total_count": 1, "jobs": [job(3,
+                "completed" if rid == 21 or clock.t >= 30 else "in_progress", run_id=rid)]}
+        overlap.handover(read, "o/r", 22, 22, 3, now=clock.now, sleep=clock.sleep, log=lambda _: None)
+        self.assertEqual(clock.t, 30)
+        self.assertTrue(any("runs/20/" in c for c in calls))
 
-    def test_legacy_completed_work_is_rollout_boundary_but_missing_steps_are_unknown(self):
-        legacy = job(3, "completed", steps=[{"name": overlap.WORK_NAME,
-                                           "status": "completed", "conclusion": "success"}])
-        self.assertFalse(overlap.certifies_chain(legacy, False))
-        self.assertTrue(overlap.certifies_chain(legacy, True))
-        del legacy["steps"]
-        with self.assertRaises(KeyError):
-            overlap.certifies_chain(legacy, True)
-        self.assertFalse(overlap.certifies_chain(None, True))
+    def test_queued_to_running_transition_during_discovery_is_not_missed(self):
+        calls = []
+        def read(route):
+            calls.append(route)
+            # Run 19 leaves queued just before its page is read, then appears
+            # in the later in_progress read. The old reverse order missed it.
+            rows = [run(20), run(19)] if "status=in_progress" in route else []
+            return {"total_count": len(rows), "workflow_runs": rows}
+        self.assertEqual(overlap.active_predecessors(read, "o/r", 20, 20), [19])
+        self.assertLess(next(i for i, c in enumerate(calls) if "status=queued" in c),
+                        next(i for i, c in enumerate(calls) if "status=in_progress" in c))
 
-    def test_rerun_cannot_reenter_an_already_released_chain(self):
-        with patch.object(overlap, "enabled", return_value=True), \
-                patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "20",
-                                     "GITHUB_RUN_NUMBER": "20", "GITHUB_RUN_ATTEMPT": "2", "SHARD": "3"}), \
-                patch.object(overlap, "handover") as gate:
-            with self.assertRaisesRegex(ValueError, "historical reruns"):
-                overlap.main("gate")
-            gate.assert_not_called()
+    def test_reenable_does_not_scan_completed_switch_off_history(self):
+        calls = []
+        def read(route, deadline):
+            self.assertIn("&status=", route)
+            calls.append(route)
+            rows = [run(5000)] if "status=in_progress" in route else []
+            return {"total_count": len(rows), "workflow_runs": rows}
+        overlap.handover(read, "o/r", 5000, 5000, 2, log=lambda _: None)
+        self.assertEqual(len(calls), 5)
 
 
 class SuccessorTest(unittest.TestCase):
-    def exercise(self, slot="", *, rows=None, shards=(0,), attempts=(1,), fail=False, times=(0, 0, 3600), pr=""):
-        dispatched, reads = [], []
-        rows = rows or [run(20), run(19)]  # the older run is STILL DRAINING
+    def exercise(self, slot="", *, rows=None, shards=(0,), attempts=(1,), fail=False,
+                 times=(0, 0, 3600), switched_on=True, gate_stopped=False,
+                 extra_jobs=None, on_read=None):
+        dispatched, reads, clock = [], [], Clock()
+        rows = list(rows if rows is not None else [run(20), run(19)])
         def read(route, deadline):
             reads.append(route)
-            return {"total_count": len(rows), "workflow_runs": rows}
+            if on_read:
+                on_read(rows, len(reads))
+            if route.startswith("workflows/"):
+                return {"total_count": len(rows), "workflow_runs": list(rows)}
+            rid = int(route.split("/")[1])
+            if "/jobs?" not in route:
+                return next(r for r in rows if r["id"] == rid)
+            jobs = extra_jobs if extra_jobs is not None else [job(i, "completed", run_id=rid) for i in range(6)]
+            return {"total_count": len(jobs), "jobs": jobs}
         def dispatch(new_slot, deadline):
             dispatched.append(new_slot)
+            # The Actions run, shared by all independent runners, is the marker.
+            rows.insert(0, run(max(r["id"] for r in rows) + 1, status="queued"))
             if fail:
                 raise subprocess.TimeoutExpired("gh", 60)
         with tempfile.TemporaryDirectory() as directory:
             for shard in shards:
-                # Shards have separate hosted runners: no shared filesystem.
                 temp = Path(directory) / str(shard)
                 temp.mkdir(exist_ok=True)
-                (temp / "work-start").write_text(str(times[0]))
+                if not gate_stopped:
+                    (temp / "work-start").write_text(str(times[0]))
                 (temp / "job-start").write_text(str(times[1]))
                 for attempt in attempts:
                     overlap.successor(read, dispatch, "o/r", 20, 20, slot, shard, attempt, temp,
-                                      pr=pr, now=lambda: 0, wall=lambda: times[2], log=lambda _: None)
+                                      switched_on=switched_on, gate_stopped=gate_stopped,
+                                      now=clock.now, sleep=clock.sleep, wall=lambda: times[2], log=lambda _: None)
+                self.assertFalse((temp / "batch-loop-successor").exists())
         return dispatched, reads
 
-    def test_alternation_and_only_shard_zero_once_per_run_at_its_drain_step(self):
-        for slot, expected in (("", "a"), ("a", "b"), ("b", "a")):
-            with self.subTest(slot=slot):
-                dispatched, reads = self.exercise(slot, shards=(3, 1, 5, 0, 2, 4, 0), attempts=(1, 1, 2))
-                self.assertEqual(dispatched, [expected])
-        step = TEXT.split("      - name: Start the next loop\n")[1].split("      - name: Start this lane again")[0]
-        self.assertIn("steps.work.outcome != 'skipped'", step)
-        self.assertIn("!cancelled()", step)
-        self.assertIn("[[ $SHARD == 0 ]] || exit 0", step)
+    def test_any_first_finished_shard_dispatches_once_shared_across_runners(self):
+        for first in range(6):
+            for slot, expected in (("", "a"), ("a", "b"), ("b", "a")):
+                shards = (first, *[i for i in range(6) if i != first], first)
+                self.assertEqual(self.exercise(slot, shards=shards, attempts=(1, 1, 2))[0], [expected])
+        # Shard 0 need not ever reach this step (e.g. its setup failed).
+        self.assertEqual(self.exercise(shards=(5, 1, 4, 2, 3))[0], ["a"])
+        step = step_block(TEXT, "Start the next loop")
+        self.assertNotIn("[[ $SHARD == 0 ]]", step)
+        self.assertNotIn("needs:", step)
         self.assertLess(TEXT.index("id: work\n"), TEXT.index("id: outbox_up3\n"))
         self.assertLess(TEXT.index("id: outbox_up3\n"), TEXT.index("      - name: Start the next loop\n"))
-        self.assertLess(TEXT.index("      - name: Start the next loop\n"), TEXT.index("  setup_retry:\n"))
-        self.assertNotIn("needs:", step)  # still per-shard, never waits for the matrix
 
-    def test_ambiguous_dispatch_is_not_retried_and_old_attempt_never_dispatches(self):
-        self.assertEqual(self.exercise(fail=True, attempts=(1, 1, 2))[0], ["a"])
+    def test_ambiguous_dispatch_is_not_retried_and_reruns_do_not_dispatch(self):
+        self.assertEqual(self.exercise(fail=True, shards=(5, 3, 0), attempts=(1, 1, 2))[0], ["a"])
         self.assertEqual(self.exercise(attempts=(2,))[0:2], ([], []))
 
-    def test_newer_scheduled_or_slot_run_suppresses_duplicate_successor(self):
+    def test_only_active_or_successful_ordinary_loops_suppress(self):
         for event in ("schedule", "push", "workflow_dispatch"):
-            for status in ("queued", "pending", "in_progress", "completed"):
+            for status in ("queued", "pending", "in_progress", "waiting", "requested"):
                 rows = [run(21, event=event, status=status), run(20), run(19)]
                 self.assertEqual(self.exercise(rows=rows)[0], [])
-        rows = [run(21, display_title="batch-pr site lane gate"), run(20), run(19)]
+        for conclusion in ("failure", "cancelled", "timed_out", "skipped", "startup_failure", None):
+            rows = [run(21, status="completed", conclusion=conclusion), run(20), run(19)]
+            self.assertEqual(self.exercise(rows=rows)[0], ["a"])
+        rows = [run(21, status="completed", conclusion="success"), run(20)]
+        self.assertEqual(self.exercise(rows=rows)[0], [])
+        # pr/dry_run/credit_only/site_release all use one batch (0), never six.
+        for request in ("pr", "dry_run", "credit_only", "site_release"):
+            self.assertEqual(self.exercise(rows=rows, extra_jobs=[job(0, "completed", run_id=21)])[0], ["a"])
+        skipped = [job(i, "completed", run_id=21, steps=[{
+            "name": overlap.WORK_NAME, "status": "completed", "conclusion": "skipped"}]) for i in range(6)]
+        self.assertEqual(self.exercise(rows=rows, extra_jobs=skipped)[0], ["a"])
+        rows = [run(21, display_title="batch-pr site lane gate"), run(20)]
         self.assertEqual(self.exercise(rows=rows)[0], ["a"])
-        self.assertEqual(self.exercise(rows=[run(19)])[0], [])  # incomplete discovery
+        self.assertEqual(self.exercise(rows=[run(19)])[0], [])
 
-    def test_existing_short_work_and_job_deadline_limits(self):
-        for times in ((0, 0, 1799), (0, 0, 293 * 60)):
-            self.assertEqual(self.exercise(times=times)[0:2], ([], []))
+    def test_recheck_sees_siblings_dispatch_and_read_errors_retry(self):
+        def appear(rows, count):
+            if count == 2:
+                rows.insert(0, run(21, status="queued"))
+        self.assertEqual(self.exercise(on_read=appear)[0], [])
+        def unavailable(rows, count):
+            if count == 1:
+                raise OSError("temporary API failure")
+        dispatched, reads = self.exercise(on_read=unavailable)
+        self.assertEqual(dispatched, ["a"])
+        self.assertEqual(len(reads), 3)
+        def rerun(rows, count):
+            if count == 3:  # completed-success job evidence was just read
+                rows[0].update(status="in_progress", run_attempt=2, conclusion=None)
+        self.assertEqual(self.exercise(rows=[run(21, status="completed", conclusion="success"), run(20)],
+                                       on_read=rerun)[0], [])
+
+    def test_switch_off_drops_slot_and_timeout_may_continue_chain_without_work(self):
+        for slot in ("a", "b"):
+            self.assertEqual(self.exercise(slot, switched_on=False)[0], [""])
+        self.assertEqual(self.exercise(times=(0, 0, 1799))[0:2], ([], []))
+        self.assertEqual(self.exercise(times=(0, 0, 293 * 60))[0:2], ([], []))
         self.assertEqual(self.exercise(times=(0, 0, 1800))[0], ["a"])
-        self.assertEqual(self.exercise(times=(0, 0, 1799), pr="123")[0], ["a"])
+        self.assertEqual(self.exercise(gate_stopped=True, times=(0, 0, 90))[0], ["a"])
 
-    def test_dispatch_argv_uses_alternated_slot_and_existing_token(self):
-        def invoke(read, dispatch, *args, **kwargs):
-            dispatch("b", overlap.time.monotonic() + 90)
-        with patch.object(overlap, "enabled", return_value=True), \
-                patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "20",
-                    "GITHUB_RUN_NUMBER": "20", "GITHUB_RUN_ATTEMPT": "1", "SHARD": "0", "RUNNER_TEMP": "/tmp"}), \
-                patch.object(overlap, "successor", side_effect=invoke), \
-                patch.object(overlap.subprocess, "run") as call:
-            overlap.main("successor")
-        self.assertEqual(call.call_args.args[0], ["gh", "workflow", "run", "batch-pr.yml", "-R", "o/r",
-                                               "--ref", "main", "-f", "overlap_slot=b"])
-        self.assertEqual(call.call_args.kwargs, {"timeout": 60, "check": True})
+    def test_dispatch_argv_with_and_without_slot(self):
+        for slot in ("b", ""):
+            def invoke(read, dispatch, *args, **kwargs):
+                dispatch(slot, overlap.time.monotonic() + 90)
+            with patch.object(overlap, "enabled", return_value=bool(slot)), \
+                    patch.dict(os.environ, metadata(OVERLAP_SLOT="a")), \
+                    patch.object(overlap, "successor", side_effect=invoke), \
+                    patch.object(overlap.subprocess, "run") as call:
+                overlap.main("successor")
+            expected = ["gh", "workflow", "run", "batch-pr.yml", "-R", "o/r", "--ref", "main"]
+            if slot:
+                expected += ["-f", "overlap_slot=b"]
+            self.assertEqual(call.call_args.args[0], expected)
+            self.assertEqual(call.call_args.kwargs, {"timeout": 60, "check": True})
+
+
+def metadata(**changes):
+    return {"GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "20", "GITHUB_RUN_NUMBER": "20",
+            "GITHUB_RUN_ATTEMPT": "1", "SHARD": "3", "RUNNER_TEMP": "/tmp", **changes}
+
+
+def step_block(text, name):
+    return text.split(f"      - name: {name}\n", 1)[1].split("      - ", 1)[0]
+
+
+def script(text, name):
+    return "\n".join(line[10:] for line in step_block(text, name).split("        run: |\n")[1].splitlines()) + "\n"
+
+
+def expression(block, **changes):
+    expr = re.search(r"^        if: \$\{\{ (.*) \}\}$", block, re.M)[1]
+    values = {"github.ref": "refs/heads/main", "github.event_name": "workflow_dispatch",
+              "inputs.lane": "", "inputs.pr": "", "inputs.dry_run": False,
+              "inputs.credit_only": False, "inputs.site_release": "", "inputs.overlap_slot": "",
+              "hashFiles('.github/batch-loop-overlap')": "", "steps.loop_admission.outputs.skip": "",
+              "steps.loop_handover.outputs.ready": "", "steps.stagger.outputs.past": "",
+              "steps.work.outcome": "success", "cancelled()": False,
+              "startsWith(format('{0}', matrix.shard), 'site-')": False}
+    for key, value in {**values, **changes}.items():
+        expr = expr.replace(key, repr(value))
+    expr = re.sub(r"!(?!=)", " not ", expr.replace("&&", " and ").replace("||", " or "))
+    return eval(expr.strip(), {"__builtins__": {}}, {})
 
 
 def legacy_workflow():
-    """Reverse only the reviewed YAML edits, retaining the original fixed SHA."""
-    before, after = TEXT.split(MODE_START)
+    """Reverse the enumerated additions; keep the ORIGINAL fixed baseline SHA."""
+    legacy = TEXT
+    a = legacy.index("      - name: Skip a redundant scheduled or pushed loop\n")
+    b = legacy.index("      # A runner that is not GitHub-hosted", a)
+    legacy = legacy[:a] + legacy[b:]
+    legacy = re.sub(r"^        if: \$\{\{ steps.loop_admission.outputs.skip != '1' && \((.*)\) \}\}$",
+                    r"        if: ${{ \1 }}", legacy, flags=re.M)
+    legacy = legacy.replace("        if: ${{ steps.loop_admission.outputs.skip != '1' }}\n", "")
+    legacy = legacy.replace("        if: ${{ steps.pinned_cache.outputs.cache-hit == 'true' }}",
+                            "        if: steps.pinned_cache.outputs.cache-hit == 'true'", 1)
+    before, after = legacy.split(MODE_START)
     legacy = before + WORK_START + after.split(WORK_START, 1)[1]
-    def remove(text):
+    def replace(old, new=""):
         nonlocal legacy
-        if legacy.count(text) != 1:
-            raise AssertionError(f"expected exactly one declared edit: {text!r}")
-        legacy = legacy.replace(text, "", 1)
-    remove('      overlap_slot: { description: \'Optional "a" or "b"; set only by "Start the next loop"\', required: false }\n')
-    remove("(inputs.overlap_slot == 'a' || inputs.overlap_slot == 'b') && format('batch-pr-slot-{0}', inputs.overlap_slot) || ")
-    remove("          LOOP_OVERLAP: ${{ steps.loop_overlap.outputs.enabled }}\n"
-           "          OVERLAP_SLOT: ${{ inputs.overlap_slot || '' }}\n"
-           "          SHARD: ${{ matrix.shard }}\n")
-    remove(OVERLAP_DISPATCH)
-    remove("          OVERLAP_SLOT: ${{ inputs.overlap_slot || '' }}\n")
-    remove(RETRY_SLOT)
-    # Match the complete unique command suffix, never a site-lane array.
-    retry = '--ref main -f after_failure=1 "${extra[@]}"; then\n'
-    if legacy.count(retry) != 1:
-        raise AssertionError("expected exactly one retry slot edit")
-    legacy = legacy.replace(retry, '--ref main -f after_failure=1; then\n', 1)
+        if legacy.count(old) != 1:
+            raise AssertionError(f"expected exactly one declared edit: {old!r}")
+        legacy = legacy.replace(old, new, 1)
+    replace('      overlap_slot: { description: \'Optional "a" or "b"; set only by "Start the next loop"\', required: false }\n')
+    ordinary = "!inputs.lane && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release"
+    valid = "(inputs.overlap_slot == 'a' || inputs.overlap_slot == 'b')"
+    replace(f"({ordinary} && {valid}) && format('batch-pr-slot-{{0}}', inputs.overlap_slot) || ")
+    replace(f"    # Slot jobs use the hosted six-hour limit; the gate reserves work/drain time.\n"
+            f"    timeout-minutes: ${{{{ {ordinary} && {valid} && 360 || 300 }}}}\n", "    timeout-minutes: 300\n")
+    replace(" && steps.loop_handover.outputs.ready != '0'")
+    replace("(steps.work.outcome != 'skipped' || steps.loop_handover.outputs.ready == '0')", "steps.work.outcome != 'skipped'")
+    replace("${BATCH_OVERLAP_MINUTES:-$(( 200 - (${LOOP_START_DELAY:-0} + 59) / 60 ))}", "$(( 200 - (${LOOP_START_DELAY:-0} + 59) / 60 ))")
+    replace("${BATCH_OVERLAP_SITE_AFTER:-${SHARD_SITE_AFTER:-4200}}", "${SHARD_SITE_AFTER:-4200}")
+    replace("          LOOP_OVERLAP: ${{ steps.loop_overlap.outputs.enabled }}\n"
+            "          GATE_READY: ${{ steps.loop_handover.outputs.ready }}\n"
+            "          OVERLAP_SLOT: ${{ inputs.overlap_slot || '' }}\n"
+            "          SHARD: ${{ matrix.shard }}\n")
+    start = legacy.index("          # Any ordinary shard at its existing post-work/outbox point")
+    end = legacy.index('          start=$(cat "$RUNNER_TEMP/work-start"', start)
+    legacy = legacy[:start] + legacy[end:]
+    replace("          OVERLAP_SLOT: ${{ inputs.overlap_slot || '' }}\n")
+    start = legacy.index("          # A replacement keeps its slot only while main still enables overlap.")
+    end = legacy.index("          # One dispatch even if its response is ambiguous;", start)
+    legacy = legacy[:start] + legacy[end:]
+    replace('--ref main -f after_failure=1 "${extra[@]}"; then\n', '--ref main -f after_failure=1; then\n')
     return legacy
 
 
-OVERLAP_DISPATCH = '''          # Already a per-shard drain step, after work and outbox uploads, not a
-          # run-end job. Keep that point: shard 0 alone starts an overlap successor,
-          # once on attempt 1, even while the other indices are still draining.
-          if [[ ${LOOP_OVERLAP:-} == 1 ]]; then
-            [[ $SHARD == 0 ]] || exit 0
-            python3 -I -u tools/batch_loop_overlap.py successor
-            exit 0
-          fi
-'''
-RETRY_SLOT = '''          # A replacement keeps its admission group, even without a checkout.
-          # Empty/invalid slot: the old dispatch argv is unchanged.
-          extra=()
-          case ${OVERLAP_SLOT:-} in a|b) extra=(-f "overlap_slot=$OVERLAP_SLOT");; esac
-'''
+class GateCommandTest(unittest.TestCase):
+    def invoke(self, *, enabled=False, slot="a", error=None, attempt="1", now=4200):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "job-start").write_text("0")
+            env = metadata(OVERLAP_SLOT=slot, GITHUB_RUN_ATTEMPT=attempt, RUNNER_TEMP=str(root),
+                           GITHUB_OUTPUT=str(root / "output"), GITHUB_ENV=str(root / "env"))
+            budget = overlap.work_budget
+            with patch.object(overlap, "enabled", return_value=enabled), patch.dict(os.environ, env), \
+                    patch.object(overlap, "handover", side_effect=error) as gate, \
+                    patch.object(overlap, "work_budget", side_effect=lambda temp, **kw: budget(temp, wall=lambda: now, **kw)), \
+                    redirect_stdout(io.StringIO()):
+                overlap.main("gate")
+            read = lambda name: (root / name).read_text() if (root / name).exists() else ""
+            return gate.call_count, read("output"), read("env"), read("loop-deadline")
+
+    def test_only_slots_gate_even_with_switch_off(self):
+        for enabled in (False, True):
+            for slot in ("", "invalid"):
+                self.assertEqual(self.invoke(enabled=enabled, slot=slot), (0, "", "", ""))
+            for slot in ("a", "b"):
+                calls, output, env, deadline = self.invoke(enabled=enabled, slot=slot)
+                self.assertEqual((calls, output), (1, "ready=1\n"))
+                self.assertIn("BATCH_OVERLAP_MINUTES=200", env)
+                self.assertIn("BATCH_OVERLAP_SITE_AFTER=4200", env)
+                self.assertEqual(int(deadline), 4200 + 280 * 60)
+
+    def test_timeout_or_rerun_ends_successfully_without_work(self):
+        for error in (TimeoutError("gate bound"), OSError("API unavailable")):
+            self.assertEqual(self.invoke(error=error)[1:3], ("ready=0\n", ""))
+        self.assertEqual(self.invoke(attempt="2")[:3], (0, "ready=0\n", ""))
+
+    def test_post_gate_budget_reserves_tail_and_real_job_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            (temp / "job-start").write_text("0")
+            for start in (600, 4500, 5400, 7200, 18000, 22400):
+                for tail in ("", "bad", "004200", "999999", "0"):
+                    minutes, after = overlap.work_budget(temp, wall=lambda: start, tail=tail)
+                    deadline = int((temp / "loop-deadline").read_text())
+                    self.assertLessEqual(deadline, 353 * 60)
+                    self.assertEqual(after, int(tail) if tail.isdecimal() else 4200)
+                    if minutes > 0:
+                        self.assertLessEqual(start + minutes * 60 + after + 600, deadline)
+                    if start <= 4200 and after <= 4200:
+                        self.assertEqual(minutes, 200)
+
+    def test_api_existing_token_read_only_and_bounded_calls(self):
+        def gate(read, *args):
+            self.assertEqual(read("runs/19", overlap.time.monotonic() + 60), {"id": 19})
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(overlap, "enabled", return_value=False), patch.dict(os.environ,
+                    metadata(OVERLAP_SLOT="a", GITHUB_OUTPUT=f"{directory}/output", GITHUB_ENV=f"{directory}/env")), \
+                    patch.object(overlap, "handover", side_effect=gate), \
+                    patch.object(overlap, "work_budget", return_value=(200, 4200)), \
+                    patch.object(overlap.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b'{"id":19}')) as call:
+                overlap.main("gate")
+        self.assertEqual(call.call_args.args[0], ["gh", "api", "repos/o/r/actions/runs/19"])
+        self.assertEqual(call.call_args.kwargs, {"capture_output": True, "timeout": 20, "check": True})
 
 
 class WorkflowTest(unittest.TestCase):
-    def test_off_path_yaml_matches_fixed_baseline_after_only_declared_edits(self):
-        legacy = legacy_workflow()
-        # Fixed original SHA, not HEAD and not a newly blessed snapshot. Only
-        # explicitly enumerated Round 1/2 additions are reversed; the entire
-        # remaining workflow, lane logic, work budgets and dispatches must match.
-        self.assertEqual(hashlib.sha256(legacy.encode()).hexdigest(),
+    def test_off_path_yaml_matches_original_fixed_baseline(self):
+        self.assertEqual(hashlib.sha256(legacy_workflow().encode()).hexdigest(),
                          "f4f9a70cf9bb1d886c9ceee08fb2b4c5db2c7b236b38bd433d6416bda6797807")
 
-    def test_absent_switch_skips_mode_and_every_nonlane_main_run_can_gate(self):
-        expr = re.search(r"^        if: \$\{\{ (.*) \}\}$", MODE, re.M)[1]
-        def eligible(**changes):
-            values = {"github.ref": "refs/heads/main", "inputs.lane": "",
-                      "hashFiles('.github/batch-loop-overlap')": ""}
-            expression = expr
-            for key, value in {**values, **changes}.items():
-                expression = expression.replace(key, repr(value))
-            expression = re.sub(r"!(?!=)", " not ", expression.replace("&&", " and "))
-            return bool(eval(expression.strip(), {"__builtins__": {}}, {}))
-        self.assertFalse(eligible())
-        switch = {"hashFiles('.github/batch-loop-overlap')": "file-hash"}
-        self.assertTrue(eligible(**switch))
-        for key, value in (("inputs.lane", "site-0"), ("inputs.lane", "gate"), ("inputs.lane", "mirror"),
-                           ("github.ref", "refs/heads/other")):
-            self.assertFalse(eligible(**{**switch, key: value}))
-        self.assertIn("if: ${{ steps.loop_overlap.outputs.enabled == '1' }}", GATE)
-        self.assertNotIn("inputs.overlap_slot", MODE + GATE)
-        self.assertNotIn("inputs.pr", MODE + GATE)  # maintainer runs cannot break the chain
+    def test_mode_excludes_requests_and_only_slot_runs_gate(self):
+        switch = {"hashFiles('.github/batch-loop-overlap')": "hash"}
+        self.assertFalse(expression(MODE))
+        self.assertTrue(expression(MODE, **switch))
+        for slot in ("", "invalid", "a", "b"):
+            args = {**switch, "inputs.overlap_slot": slot}
+            self.assertEqual(expression(GATE, **args), slot in ("a", "b"))
+            for key, value in (("inputs.pr", "123"), ("inputs.dry_run", True), ("inputs.credit_only", True),
+                               ("inputs.site_release", "123"), ("inputs.lane", "site-0"), ("github.ref", "other")):
+                self.assertFalse(expression(MODE, **{**args, key: value}))
+                self.assertFalse(expression(GATE, **{**args, key: value}))
+        self.assertTrue(expression(GATE, **{"inputs.overlap_slot": "a"}))  # switch absent
 
-    def test_only_three_nonlane_admission_groups_and_unchanged_existing_triggers(self):
+    def test_admission_groups_maintainers_no_slots_and_unslotted_legacy_timeout(self):
         block = TEXT.split("\nconcurrency:\n", 1)[1].split("\njobs:", 1)[0]
         self.assertIn("cancel-in-progress: false", block)
         expr = block.split("${{ ")[1].split(" }}")[0]
-        def group(lane="", slot=""):
-            expression = expr.replace("inputs.lane", repr(lane)).replace("inputs.overlap_slot", repr(slot))
-            expression = expression.replace("&&", " and ").replace("||", " or ")
-            return eval(expression, {"__builtins__": {}, "format": str.format}, {})
-        for event in ("schedule", "push", "workflow_dispatch", "normal successor", "setup retry"):
-            with self.subTest(event=event):
-                self.assertEqual(group(), "batch-pr")
+        def evaluate(expr, **changes):
+            values = {"inputs.lane": "", "inputs.overlap_slot": "", "inputs.pr": "", "inputs.dry_run": False,
+                      "inputs.credit_only": False, "inputs.site_release": ""}
+            for k, v in {**values, **changes}.items():
+                expr = expr.replace(k, repr(v))
+            expr = re.sub(r"!(?!=)", " not ", expr.replace("&&", " and ").replace("||", " or "))
+            return eval(expr, {"__builtins__": {}, "format": str.format}, {})
+        timeout = re.search(r"^    timeout-minutes: \$\{\{ (.*) \}\}$", TEXT, re.M)[1]
         for slot in ("", "a", "b", "invalid"):
+            args = {"inputs.overlap_slot": slot}
+            self.assertEqual(evaluate(expr, **args), f"batch-pr-slot-{slot}" if slot in ("a", "b") else "batch-pr")
+            self.assertEqual(evaluate(timeout, **args), 360 if slot in ("a", "b") else 300)
+            for key, value in (("inputs.pr", "123"), ("inputs.dry_run", True), ("inputs.credit_only", True), ("inputs.site_release", "123")):
+                self.assertEqual(evaluate(expr, **{**args, key: value}), "batch-pr")
+                self.assertEqual(evaluate(timeout, **{**args, key: value}), 300)
             for lane in ("site-0", "site-6", "gate", "mirror"):
-                self.assertEqual(group(lane, slot), f"batch-pr-{lane}")
-        self.assertEqual({group(slot=s) for s in ("", "a", "b", "invalid")},
-                         {"batch-pr", "batch-pr-slot-a", "batch-pr-slot-b"})
-        self.assertEqual(group(slot="a"), "batch-pr-slot-a")
-        self.assertEqual(group(slot="b"), "batch-pr-slot-b")
-        # Concurrency is one RUNNING plus one pending per group, not three total
-        # run records. The gate tests below cover safety across these groups.
+                self.assertEqual(evaluate(expr, **{**args, "inputs.lane": lane}), f"batch-pr-{lane}")
 
-    def test_gate_after_all_setup_and_failure_blocks_work(self):
+    def test_generated_mirror_setup_keeps_admission_guard(self):
+        result = subprocess.run([sys.executable, "-IB", str(ROOT / "tools/mirror_workflow.py"), "--check"],
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_work_command_off_path_identical_and_slot_clock_excludes_stagger(self):
+        old = next(line.strip() for line in legacy_workflow().splitlines() if "BATCH_LOOP_MINUTES=" in line)
+        new = next(line.strip() for line in TEXT.splitlines() if "BATCH_LOOP_MINUTES=" in line)
+        def invoke(line, **changes):
+            assignments = line.rstrip(" \\").replace("${{ matrix.shard }}", "3")
+            body = assignments + " python3 -Ic 'import os; print(os.environ[\"BATCH_LOOP_MINUTES\"], os.environ[\"SITE_DEADLINE_AFTER_LOOP\"])'"
+            env = {**os.environ, "LOOP_START_DELAY": "3600", "SHARD_SITE_CLAIMS": "1", "SHARD_SITE_MAX": "10", "SHARD_SITE_AFTER": "",
+                   "BATCH_OVERLAP_MINUTES": "", "BATCH_OVERLAP_SITE_AFTER": "", **changes}
+            result = subprocess.run(["bash", "-ec", body], env=env, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+        self.assertEqual(invoke(old), b"140 4200\n")
+        self.assertEqual(invoke(old), invoke(new))
+        self.assertEqual(invoke(new, BATCH_OVERLAP_MINUTES="200", BATCH_OVERLAP_SITE_AFTER="4200"), b"200 4200\n")
+
+    def test_admission_exit_skips_every_setup_cleanup_and_work_step(self):
+        batch = TEXT.split("  batch:\n", 1)[1].split("  setup_retry:\n", 1)[0]
+        steps = re.split(r"^      - (?:name:|uses:)", batch, flags=re.M)[1:]
+        self.assertIn("Skip a redundant scheduled or pushed loop", steps[0])
+        for step in steps[1:]:
+            self.assertIn("if: ${{ steps.loop_admission.outputs.skip != '1'", step)
+        retry = TEXT.split("  setup_retry:\n", 1)[1].split("    runs-on:", 1)[0]
+        self.assertIn("needs.batch.result == 'failure'", retry)
+        admission = step_block(TEXT, "Skip a redundant scheduled or pushed loop")
+        for event in ("schedule", "push"):
+            self.assertTrue(expression(admission, **{"github.event_name": event}))
+        self.assertFalse(expression(admission))
+
+    def test_gate_after_setup_timeout_skips_work_but_dispatch_stays_eligible(self):
         self.assertLess(TEXT.index("name: Heads of the restored open-batch map"), TEXT.index(GATE_START))
-        self.assertIn("GH_TOKEN: ${{ github.token }}", GATE)
         self.assertIn("timeout-minutes: 80", GATE)
-        self.assertNotIn("continue-on-error", GATE)
-        work = TEXT.split(WORK_START, 1)[1].split("        env:", 1)[0]
-        self.assertIn("if: ${{ steps.stagger.outputs.past != '1' }}", work)  # implicit success()
-        self.assertNotRegex(work, r"always\(|cancelled\(|failure\(")
+        work = step_block(TEXT, "Check and land the batch")
+        successor = step_block(TEXT, "Start the next loop")
+        self.assertTrue(expression(work))
+        self.assertFalse(expression(work, **{"steps.loop_handover.outputs.ready": "0"}))
+        self.assertTrue(expression(successor, **{"steps.loop_handover.outputs.ready": "0", "steps.work.outcome": "skipped"}))
+        self.assertFalse(expression(successor, **{"steps.work.outcome": "skipped"}))
 
-    def test_disabled_successor_script_is_identical_and_executes_original_dispatch(self):
-        def script(text):
-            block = text.split("      - name: Start the next loop\n")[1].split("      - name: Start this lane again")[0]
-            body = block.split("        run: |\n")[1]
-            return "\n".join(line[10:] for line in body.splitlines()) + "\n"
-        old = script(legacy_workflow())
-        new = script(TEXT)
-        prefix = "\n".join(line[10:] for line in OVERLAP_DISPATCH.splitlines()) + "\n"
-        self.assertEqual(new.removeprefix(prefix), old)
+    def test_disabled_successor_script_executes_byte_identical_legacy_behavior(self):
+        old, new = [script(t, "Start the next loop") for t in (legacy_workflow(), TEXT)]
+        self.assertTrue(new.endswith(old))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "work-start").write_text("0")
@@ -451,20 +597,20 @@ class WorkflowTest(unittest.TestCase):
                 file.write_text("#!/bin/bash\n" + body + "\n")
                 file.chmod(0o755)
             results = []
-            for body, mode in ((old, ""), (new, ""), (new, "0")):
+            for body, mode, pr in ((old, "", ""), (new, "", ""), (new, "0", ""), (new, "1", "123")):
                 (root / "calls").write_text("")
                 env = {**os.environ, "PATH": f"{root}:" + os.environ["PATH"], "RUNNER_TEMP": str(root),
-                       "PR": "", "SHARD": "0", "LOOP_OVERLAP": mode}
+                       "PR": pr, "SHARD": "5", "LOOP_OVERLAP": mode, "GATE_READY": ""}
                 body = body.replace("${{ github.repository }}", "o/r").replace("${{ github.run_id }}", "20")
                 result = subprocess.run(["bash", "-e", "-c", body], env=env, capture_output=True, timeout=5)
                 results.append((result.returncode, result.stdout, result.stderr, (root / "calls").read_text()))
-            self.assertEqual(results[0], results[1])
-            self.assertEqual(results[0], results[2])
+            for result in results[1:]:
+                self.assertEqual(results[0], result)
             self.assertEqual(results[0][0], 0)
             self.assertTrue(results[0][3].endswith("workflow run batch-pr.yml -R o/r --ref main\n"))
 
     def test_exact_switch_and_disabled_cli_has_no_effect(self):
-        self.assertFalse((ROOT / overlap.SWITCH).exists())  # rollout remains OFF
+        self.assertFalse((ROOT / overlap.SWITCH).exists())
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".github").mkdir()
@@ -473,39 +619,62 @@ class WorkflowTest(unittest.TestCase):
                 if value is not None:
                     switch.write_bytes(value)
                 self.assertFalse(overlap.enabled(switch))
-                # No env, gh, token or metadata available: disabled must be silent
-                # and exit successfully without touching the directory.
-                result = subprocess.run([sys.executable, "-I", str(ROOT / "tools/batch_loop_overlap.py")],
-                                        cwd=root, env={}, capture_output=True, timeout=5)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
-                result = subprocess.run([sys.executable, "-I", str(ROOT / "tools/batch_loop_overlap.py"), "mode"],
-                                        cwd=root, env={}, capture_output=True, timeout=5)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"enabled=0\n", b""))
-                result = subprocess.run([sys.executable, "-I", str(ROOT / "tools/batch_loop_overlap.py"), "successor"],
-                                        cwd=root, env={}, capture_output=True, timeout=5)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+                for command, expected in (("gate", b""), ("successor", b""), ("mode", b"enabled=0\n")):
+                    result = subprocess.run([sys.executable, "-I", str(ROOT / "tools/batch_loop_overlap.py"), command],
+                                            cwd=root, env={}, capture_output=True, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b""))
             for value in (b"on", b"on\n"):
                 switch.write_bytes(value)
                 self.assertTrue(overlap.enabled(switch))
-                result = subprocess.run([sys.executable, "-I", str(ROOT / "tools/batch_loop_overlap.py"), "mode"],
-                                        cwd=root, env={}, capture_output=True, timeout=5)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"enabled=1\n", b""))
-            result = subprocess.run([sys.executable, "-I", str(ROOT / "tools/batch_loop_overlap.py")],
-                                    cwd=root, env={}, capture_output=True, timeout=5)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b"no work authorized", result.stderr)
 
-    def test_api_uses_existing_token_read_only_and_bounded_calls(self):
-        def handover(read, *args):
-            self.assertEqual(read("runs/19", overlap.time.monotonic() + 60), {"id": 19})
 
-        with patch.object(overlap, "enabled", return_value=True), patch.dict(os.environ, {
-                "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "20", "GITHUB_RUN_NUMBER": "20", "GITHUB_RUN_ATTEMPT": "1", "SHARD": "3"}), \
-                patch.object(overlap, "handover", side_effect=handover), \
-                patch.object(overlap.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b'{"id":19}')) as call:
-            overlap.main()
-        self.assertEqual(call.call_args.args[0], ["gh", "api", "repos/o/r/actions/runs/19"])
-        self.assertEqual(call.call_args.kwargs, {"capture_output": True, "timeout": 20, "check": True})
+class AdmissionTest(unittest.TestCase):
+    def exercise(self, flag=b"on", rows=None, error=None):
+        body = script(TEXT, "Skip a redundant scheduled or pushed loop")
+        code = body.split("<<'PY_ADMISSION'\n", 1)[1].split("\nPY_ADMISSION", 1)[0]
+        calls = []
+        def api(argv, **kwargs):
+            calls.append(argv[-1])
+            self.assertLessEqual(kwargs["timeout"], 20)
+            if "contents/" in argv[-1]:
+                if flag is None:
+                    raise subprocess.CalledProcessError(1, argv, stderr=b'gh: Not Found (HTTP 404)')
+                if error:
+                    raise error
+                data = {"content": base64.b64encode(flag).decode()}
+            else:
+                status = argv[-1].split("status=")[1].split("&")[0]
+                selected = [r for r in (rows or [run(20)]) if r['status'] == status]
+                page = int(argv[-1].split("&page=")[1])
+                data = {"total_count": len(selected), "workflow_runs": selected[(page-1)*100:page*100]}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(data).encode())
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, metadata(GITHUB_OUTPUT=f"{directory}/out")), \
+                patch.object(subprocess, "run", side_effect=api), redirect_stdout(io.StringIO()):
+            exec(compile(code, "workflow-admission", "exec"), {})
+            file = Path(directory) / "out"
+            return file.read_text() if file.exists() else "", calls
+
+    def test_absent_or_invalid_switch_only_reads_flag_and_preserves_legacy_setup(self):
+        for flag in (None, b"", b"off", b"on\n\n", b"on\r\n", b" on"):
+            output, calls = self.exercise(flag)
+            self.assertEqual(output, "")
+            self.assertEqual(len(calls), 1)
+
+    def test_other_active_loop_any_age_slot_or_order_exits_successfully_before_setup(self):
+        for status in ("queued", "in_progress", "pending", "waiting", "requested"):
+            for rid in (19, 21):
+                for slot in ("", "a", "b"):
+                    rows = [run(20), run(rid, status=status, overlap_slot=slot, created_at="2020-01-01T00:00:00Z")]
+                    self.assertEqual(self.exercise(rows=rows)[0], "skip=1\n")
+        rows = [run(20), run(19, display_title="batch-pr site lane gate"), run(18, status="completed")]
+        self.assertEqual(self.exercise(rows=rows)[0], "")
+
+    def test_active_loop_on_second_page_and_unknown_admission(self):
+        rows = [run(200-i, display_title="batch-pr site lane site-0") for i in range(100)] + [run(20), run(19)]
+        self.assertEqual(self.exercise(rows=rows)[0], "skip=1\n")
+        self.assertEqual(self.exercise(error=OSError("API unavailable"))[0], "skip=1\n")
+        self.assertEqual(self.exercise(rows=[run(20), run(19, display_title=None)])[0], "skip=1\n")
+
 
 if __name__ == "__main__":
     unittest.main()
