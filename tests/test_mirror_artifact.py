@@ -1,6 +1,7 @@
 """Uses test_mirror.sh's real Git fixtures and credential-checking fake R2."""
 import copy
 import datetime as dt
+import errno
 import hashlib
 import importlib.util
 import io
@@ -10,6 +11,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from unittest import mock
+
+# Standalone invocation bootstraps the same offline transport and Git fixtures.
+if len(sys.argv) == 1:
+    os.execvp("bash", ["bash", str(Path(__file__).with_name("test_mirror.sh")), "--artifact-only"])
 
 root, temporary = map(Path, sys.argv[1:])
 fx = temporary / "artifact-tests"
@@ -53,6 +59,23 @@ poison.chmod(0o600)
 clockbin = fx / "bin"
 clockbin.mkdir()
 real_date = shutil.which("date")
+real_python = sys.executable
+# Inject disk pressure only in the helper subprocess, keeping production free of test switches.
+(clockbin / "python3").write_text(f'''#!{real_python}
+import os, pathlib, runpy, shutil, sys
+args = sys.argv[1:]
+if len(args) >= 4 and args[1].endswith('/mirror_artifact.py') and args[2] in ('space', 'directory', 'stage'):
+    path = args[4] if args[2] == 'stage' else args[3]
+    with (pathlib.Path(os.environ['FX']) / 'calls').open('a') as log:
+        log.write('disk-check ' + args[2] + ' ' + path + '\\n')
+    if os.environ.get('DISK_FAIL_PATH') and path.endswith(os.environ['DISK_FAIL_PATH']):
+        shutil.disk_usage = lambda p: shutil._ntuple_diskusage(100, 100, 0)
+        sys.argv = args[1:]
+        runpy.run_path(args[1], run_name='__main__')
+        sys.exit(0)
+os.execv({real_python!r}, [{real_python!r}, *args])
+''')
+(clockbin / "python3").chmod(0o755)
 clock = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
 (clockbin / "date").write_text(f'#!/usr/bin/env bash\nif [[ $* == "-u +%Y-%m-%dT%H:%M:%SZ" ]]; then echo {clock}; else exec "{real_date}" "$@"; fi\n')
 (clockbin / "date").chmod(0o755)
@@ -61,6 +84,7 @@ env = dict(os.environ, FX=str(fx), CHECK_PRODUCER="1", EXPECT_GITHUB_TOKEN="1",
            OMA_MIRROR_GITHUB_TOKEN=os.environ["FIXTURE_TOKEN"],
            PATH=str(clockbin) + os.pathsep + os.environ["PATH"])
 env.pop("OMA_MIRROR_STORE", None)
+env.pop("OMA_MIRROR_SHORT_FETCH_RETRY", None)
 
 
 def run(args, *, executable=script, ok=True, **extra):
@@ -105,13 +129,48 @@ assert (ephemeral / "manifest.json").read_bytes() == fresh_expected
 assert (ephemeral / fresh_key).read_bytes() == fresh_bytes
 assert (fx / "writer/.git").is_dir()
 assert sum(c.startswith("fetch ") for c in calls) == 1
+for suffix in ("no-space-output", "build.git", "new.bundle", "verify.git", fresh_key,
+               "manifest.json", "no-space-output/manifest.json"):
+    output = fx / "no-space-output"
+    shutil.rmtree(output, ignore_errors=True)
+    proc, calls = run(["--base"], ok=False, OMA_MIRROR_STORE="dir", OMA_MIRROR_OUT=str(output),
+                      OMA_MIRROR_EPHEMERAL_BASE="1", DISK_FAIL_PATH=suffix)
+    assert "insufficient disk space: path=" in proc.stderr and "needed=" in proc.stderr and "free=0 bytes" in proc.stderr
+    assert not (output / "manifest.json").exists()
+    if suffix in ("no-space-output", "build.git"):
+        assert not any(c.startswith("fetch ") for c in calls)
+    if suffix == "new.bundle":
+        assert not any(c.startswith("bundle-create ") for c in calls)
+    if suffix == "verify.git":
+        assert not any(c.startswith("bundle-unbundle ") for c in calls)
+
+# Both base and incremental fetches use the switch; defaults retain their old policy.
+for failures, success in ((1, True), (2, True), (3, False), (99, False)):
+    (fx / "fetch-count").unlink(missing_ok=True)
+    output = fx / f"retry-{failures}"
+    proc, calls = run(["--base"], ok=success, OMA_MIRROR_STORE="dir", OMA_MIRROR_OUT=str(output),
+                      OMA_MIRROR_EPHEMERAL_BASE="1", OMA_MIRROR_SHORT_FETCH_RETRY="1", FETCH_FAILURES=str(failures))
+    assert sum(c.startswith("fetch ") for c in calls) == min(failures + 1, 3)
+    waits = [int(c.split()[1]) for c in calls if c.startswith("sleep ")]
+    assert len(waits) == min(failures, 2) and 5 <= waits[0] <= 6
+    if len(waits) == 2:
+        assert 15 <= waits[1] <= 18
+    if not success:
+        assert "GitHub fetch failed after 3 attempts" in proc.stderr
+        assert not (output / "manifest.json").exists()
+(fx / "fetch-count").unlink(missing_ok=True)
+_, calls = run(["--base"], FETCH_FAILURES="3", OMA_MIRROR_SHORT_FETCH_RETRY="0")
+assert sum(c.startswith("fetch ") for c in calls) == 4, "opt-out long retry policy changed"
+(fx / "fetch-count").unlink(missing_ok=True)
+_, calls = run(["--base"], ok=False, FETCH_FAILURES="3")
+assert sum(c.startswith("fetch ") for c in calls) == 3, "default must stop after 3 fetch tries"
 for injection in ("TRUNCATE_BUNDLE", "FAIL_BUNDLE_CREATE"):
     output = fx / ("ephemeral-" + injection)
     run(["--base"], ok=False, OMA_MIRROR_STORE="dir", OMA_MIRROR_OUT=str(output),
         OMA_MIRROR_EPHEMERAL_BASE="1", **{injection: "1"})
     assert not (output / "manifest.json").exists()
 _, calls = run(["--base"], ok=False, OMA_MIRROR_STORE="dir", OMA_MIRROR_OUT=str(artifact))
-assert not calls, "nonempty output should fail before fetching"
+assert not any(c.startswith(("fetch ", "upload ")) for c in calls), "nonempty output should fail before fetching"
 proc, calls = run(["--dry-run", artifact], executable=root / "tools/mirror_publish_dir.sh", OMA_MIRROR_ENV_FILE=str(poison))
 assert "manifest.json LAST" in proc.stdout and base_key in proc.stdout and not calls
 
@@ -252,13 +311,66 @@ class BoundedStream(io.BytesIO):
         return super().read(count)
 module.verify_stream(BoundedStream(payload), hashlib.sha256(payload).hexdigest(), len(payload))
 disk_paths = [fx / "mnt", fx / "root"]
-for free, chosen in (((13, 20), 0), ((9, 20), 1), ((9, 9), None)):
+for path in disk_paths:
+    path.mkdir()
+for free, chosen in (((24, 30), 0), ((23, 24), 1), ((12, 23), None)):
     usage = lambda p: shutil._ntuple_diskusage(30 * 1024**3, 0, free[disk_paths.index(p)] * 1024**3)
     try:
         actual = module.workspace(disk_paths, disk_usage=usage)
         assert chosen is not None and actual == disk_paths[chosen]
     except ValueError:
         assert chosen is None
+
+# No allocation on the destination filesystem before the gate; exact byte diagnostics.
+missing = fx / "missing-parent/child"
+with mock.patch.object(module.shutil, "disk_usage", return_value=shutil._ntuple_diskusage(100, 100, 0)):
+    try:
+        module.prepare_directory(missing)
+        raise AssertionError("full filesystem accepted")
+    except ValueError as exc:
+        assert str(missing) in str(exc) and f"needed={module.HEADROOM_BYTES}" in str(exc) and "free=0 bytes" in str(exc)
+assert not missing.parent.exists()
+
+stage_source = fx / "stage-source.bundle"
+stage_target = fx / "stage-target/bundle"
+stage_payload = b"verified fixture bundle"
+stage_sha = hashlib.sha256(stage_payload).hexdigest()
+stage_size = len(stage_payload)
+def partial_copy(src, dst, **kwargs):
+    dst.write(b"partial")
+    raise OSError(errno.ENOSPC, "filesystem filled during copy")
+
+
+for method in ("link", "rename", "copy", "copy-error", "no-space", "corrupt", "wrong-size", "io-error"):
+    stage_source.write_bytes(stage_payload)
+    stage_target.unlink(missing_ok=True)
+    link = mock.DEFAULT if method in ("link", "corrupt", "wrong-size") else OSError(errno.EPERM, "no hardlinks")
+    if method == "io-error":
+        link = OSError(errno.EIO, "I/O failure")
+    rename = mock.DEFAULT if method == "rename" else OSError(errno.EXDEV, "other filesystem")
+    free = module.HEADROOM_BYTES if method == "no-space" else 2 * module.HEADROOM_BYTES
+    with mock.patch.object(module.os, "link", wraps=os.link, side_effect=None if link is mock.DEFAULT else link), \
+         mock.patch.object(module.os, "rename", wraps=os.rename, side_effect=None if rename is mock.DEFAULT else rename) as move, \
+         mock.patch.object(module.shutil, "disk_usage", return_value=shutil._ntuple_diskusage(free, 0, free)), \
+         mock.patch.object(module.shutil, "copyfileobj", wraps=shutil.copyfileobj,
+                           side_effect=partial_copy if method == "copy-error" else None) as copy_file:
+        bad = method in ("copy-error", "no-space", "corrupt", "wrong-size", "io-error")
+        try:
+            module.stage_file(stage_source, stage_target, "0" * 64 if method == "corrupt" else stage_sha,
+                              stage_size + (method == "wrong-size"))
+            assert not bad, method
+        except (ValueError, OSError) as exc:
+            assert bad, (method, exc)
+            assert not stage_target.exists(), "failed staging left a publishable file"
+            if method == "no-space":
+                assert f"needed={stage_size + module.HEADROOM_BYTES}" in str(exc) and str(stage_target) in str(exc)
+        assert copy_file.call_count == (method in ("copy", "copy-error"))
+        if method == "link":
+            assert stage_source.samefile(stage_target), "bundle copied on same filesystem"
+        if method == "io-error":
+            move.assert_not_called()
+        if not bad:
+            assert stage_target.read_bytes() == stage_payload
 repository = "lefttosolve2/open-math-agents"
 workflow = dict(id=123, path=".github/workflows/mirror-base.yml")
 valid = dict(id=456, workflow_id=123, path=workflow["path"], head_branch="main", event="workflow_dispatch",
@@ -286,6 +398,8 @@ assert "github.event_name != 'workflow_dispatch' || inputs.store != 'artifact'" 
 artifact_step = base_workflow.split("      - name: Build a base artifact", 1)[1].split("      - name:", 1)[0]
 assert "secrets." not in artifact_step and "OMA_MIRROR_STORE: dir" in artifact_step
 assert "OMA_MIRROR_EPHEMERAL_BASE: '1'" in artifact_step
+assert "OMA_MIRROR_SHORT_FETCH_RETRY: '1'" in artifact_step
+assert "OMA_MIRROR_SHORT_FETCH_RETRY: ${{ vars.OMA_MIRROR_SHORT_FETCH_RETRY || '1' }}" in base_workflow
 assert "retention-days: 3" in base_workflow and "compression-level: 0" in base_workflow
 assert "if-no-files-found: error" in base_workflow
 assert "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" in base_workflow
@@ -293,6 +407,7 @@ assert "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093" in p
 for workflow_text in (base_workflow, publish_workflow):
     assert "group: mirror-base\n  cancel-in-progress: false" in workflow_text
     assert "df -h / /mnt" in workflow_text and "mirror_artifact.py workspace" in workflow_text
+    assert "24 GiB disk headroom" in workflow_text
     assert "${{ steps.artifact_disk.outputs.root }}/artifact" in workflow_text
 assert "actions: read" in publish_workflow and "contents: read" in publish_workflow
 assert publish_workflow.index("verify-run ") < publish_workflow.index("uses: actions/download-artifact")
@@ -301,4 +416,4 @@ assert "github.ref == 'refs/heads/main'" in publish_workflow
 assert "--base" not in publish_workflow
 for key in ("ACCOUNT_ID", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"):
     assert "secrets.OMA_MIRROR_R2_" + key in publish_workflow
-print("artifact: byte parity, default R2 transport, dry-run, closed-set/hash/size/tip checks, multipart, chain ordering, provenance, workflow gates, concurrent advance, stale/watermark guards, CAS retries and ambiguous failures passed")
+print("artifact: disk gates, verified link/rename/copy, bounded fetch retries, byte parity, default R2 transport, dry-run, closed-set/hash/size/tip checks, multipart, chain ordering, provenance, workflow gates, concurrent advance, stale/watermark guards, CAS retries and ambiguous failures passed")

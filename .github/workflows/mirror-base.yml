@@ -23,6 +23,7 @@ jobs:
     env:
       WS: /mnt/oma/ws
       GIT_TERMINAL_PROMPT: '0'
+      OMA_MIRROR_SHORT_FETCH_RETRY: ${{ vars.OMA_MIRROR_SHORT_FETCH_RETRY || '1' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,7 +50,7 @@ jobs:
           OMA_MIRROR_R2_ACCESS_KEY_ID: ${{ secrets.OMA_MIRROR_R2_ACCESS_KEY_ID }}
           OMA_MIRROR_R2_SECRET_ACCESS_KEY: ${{ secrets.OMA_MIRROR_R2_SECRET_ACCESS_KEY }}
         run: bash tools/mirror_snapshot.sh --base
-      - name: Select artifact workspace with disk headroom
+      - name: Select artifact workspace with 24 GiB disk headroom
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.store == 'artifact' }}
         id: artifact_disk
         run: |
@@ -62,6 +63,7 @@ jobs:
           OMA_MIRROR_GITHUB_TOKEN: ${{ github.token }}
           OMA_MIRROR_STORE: dir
           OMA_MIRROR_EPHEMERAL_BASE: '1'
+          OMA_MIRROR_SHORT_FETCH_RETRY: '1'
           OMA_MIRROR_OUT: ${{ steps.artifact_disk.outputs.root }}/artifact
         run: bash tools/mirror_snapshot.sh --base
       - name: Save the verified base and manifest

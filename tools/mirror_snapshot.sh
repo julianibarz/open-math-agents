@@ -28,6 +28,8 @@ if [[ ${OMA_MIRROR_STORE:-r2} != dir && -e $config ]]; then
 fi
 : "${OMA_MIRROR_STATE:=/var/lib/oma-mirror}" "${OMA_MIRROR_STORE:=r2}"
 : "${OMA_MIRROR_EPHEMERAL_BASE:=0}"
+: "${OMA_MIRROR_SHORT_FETCH_RETRY:=1}"  # 1: at most 3 fetch tries (5 s, 15 s backoff); 0: the old long backoff
+[[ $OMA_MIRROR_SHORT_FETCH_RETRY == 0 || $OMA_MIRROR_SHORT_FETCH_RETRY == 1 ]] || exit 1
 [[ $OMA_MIRROR_EPHEMERAL_BASE == 0 || ( $OMA_MIRROR_EPHEMERAL_BASE == 1 && $mode == --base && $OMA_MIRROR_STORE == dir ) ]] || {
   echo 'ephemeral base requires the opt-in dir base build' >&2; exit 1;
 }
@@ -104,13 +106,7 @@ elif [[ $OMA_MIRROR_STORE == path ]]; then
   mkdir -p "$OMA_MIRROR_PATH"
 else
   : "${OMA_MIRROR_OUT:?empty artifact output directory}"
-  python3 -I - "$OMA_MIRROR_OUT" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-if p.is_symlink() or (p.exists() and (not p.is_dir() or any(p.iterdir()))):
-    sys.exit('artifact output must be an empty directory (not a symlink)')
-p.mkdir(parents=True, exist_ok=True)
-PY
+  python3 -I "$here/mirror_artifact.py" directory "$OMA_MIRROR_OUT"
 fi
 validate_manifest() {
   if [[ $OMA_MIRROR_STORE == dir || $mode == --publish-dir ]]; then
@@ -294,11 +290,16 @@ put() {
   local conditional=() retries=()
   budget=$(remaining); (( budget > 5 )) || return 1
   if [[ $OMA_MIRROR_STORE == dir ]]; then
-    mkdir -p "$OMA_MIRROR_OUT/$(dirname "$key")" || return 1
-    # Same-filesystem rename in Actions; no second multi-GB staging copy.
-    mv "$src" "$OMA_MIRROR_OUT/$key" || return 1
-    # Keep the small manifest available for bookkeeping below.
-    [[ $key != manifest.json ]] || cp "$OMA_MIRROR_OUT/$key" "$src"
+    if [[ $key == manifest.json ]]; then
+      python3 -I "$here/mirror_artifact.py" space "$OMA_MIRROR_OUT/manifest.json" manifest || return 1
+      if ! cp "$src" "$OMA_MIRROR_OUT/manifest.json" ||
+          ! python3 -I "$here/mirror_artifact.py" hash-stream "$digest" "$(wc -c < "$src")" < "$OMA_MIRROR_OUT/manifest.json"; then
+        rm -f "$OMA_MIRROR_OUT/manifest.json"
+        return 1
+      fi
+    else
+      python3 -I "$here/mirror_artifact.py" stage "$src" "$OMA_MIRROR_OUT/$key" "$digest" "$(wc -c < "$src")" || return 1
+    fi
   elif [[ $OMA_MIRROR_STORE == path ]]; then
     # Shared store lock + compare-and-swap for independent local producers.
     exec 8> "$OMA_MIRROR_PATH/.manifest.lock"
@@ -455,11 +456,13 @@ if [[ $mode == --publish-dir ]]; then
   # Verify the entire closed set before any remote request or upload. Never execute artifact code.
   python3 -I "$here/mirror_artifact.py" verify "$artifact_dir" > "$work/new-chain"
   artifact_dir=$(cd "$artifact_dir" && pwd)
+  python3 -I "$here/mirror_artifact.py" space "$work/manifest.json" manifest
   cp "$artifact_dir/manifest.json" "$work/manifest.json"
   repo="$work/artifact.git"
   git init -q --bare "$repo"
   while read -r from to sha size key; do
     GIT_NO_LAZY_FETCH=1 git -C "$repo" bundle verify "$artifact_dir/$key"
+    python3 -I "$here/mirror_artifact.py" space "$repo" "$(( size + 16777216 ))"
     GIT_NO_LAZY_FETCH=1 git -C "$repo" -c gc.auto=0 -c maintenance.auto=false \
       fetch -q --no-tags "$artifact_dir/$key" refs/heads/main:refs/heads/main
     [[ $(git -C "$repo" rev-parse main) == "$to" ]]
@@ -560,20 +563,26 @@ fi
 fetch_cap=600; [[ $mode != --base ]] || fetch_cap=3600
 fetch_main() {
   fetch_start=$SECONDS; waited=0; delay=30; ok=0; attempt=0
+  [[ $OMA_MIRROR_SHORT_FETCH_RETRY != 1 ]] || delay=5
   while :; do
     elapsed=$(( SECONDS - fetch_start )); (( elapsed >= waited )) || elapsed=$waited
     budget=$(( fetch_cap - elapsed )); (( budget > 5 )) || break
     attempt=$(( attempt + 1 ))
+    if [[ $OMA_MIRROR_STORE == dir ]]; then
+      python3 -I "$here/mirror_artifact.py" space "$repo" bundle
+    fi
     if timeout -k 2 "$budget" git -C "$repo" -c protocol.version=2 -c gc.auto=0 -c maintenance.auto=false \
         fetch -q --no-tags "${fetch_flags[@]}" origin "+refs/heads/main:$ref"; then ok=1; break; fi
+    [[ $OMA_MIRROR_SHORT_FETCH_RETRY != 1 || $attempt -lt 3 ]] || break
     pause=$(( delay + RANDOM % (delay / 4 + 1) )); (( pause <= 600 )) || pause=600
     elapsed=$(( SECONDS - fetch_start )); (( elapsed >= waited )) || elapsed=$waited
     (( elapsed + pause + 5 < fetch_cap )) || break
     echo "oma-mirror: GitHub fetch attempt=$attempt failed; retry in ${pause}s" >&2
     sleep "$pause"; waited=$(( elapsed + pause ))
-    delay=$(( delay * 2 )); (( delay <= 600 )) || delay=600
+    if [[ $OMA_MIRROR_SHORT_FETCH_RETRY == 1 ]]; then delay=15
+    else delay=$(( delay * 2 )); (( delay <= 600 )) || delay=600; fi
   done
-  (( ok )) || exit 1
+  (( ok )) || { echo "oma-mirror: GitHub fetch failed after $attempt attempts (budget ${fetch_cap}s); stopping" >&2; exit 1; }
   new_tip=$(git -C "$repo" rev-parse "$ref")
   fetched_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 }
@@ -603,6 +612,9 @@ verify_bundle() {
   GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" bundle verify "$bundle"
   # Always unpack: fetch can skip reading the pack when alternates already contain its tip.
   # unbundle checks pack/delta integrity; only bases receive a full object fsck below.
+  if [[ $OMA_MIRROR_STORE == dir ]]; then
+    python3 -I "$here/mirror_artifact.py" space "$work/verify.git" "$(( $(wc -c < "$bundle") + 16777216 ))"
+  fi
   GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" -c pack.threads=1 bundle unbundle "$bundle" > "$work/heads"
   [[ $(cat "$work/heads") == "$new_tip refs/heads/main" ]]
   git -C "$work/verify.git" update-ref refs/heads/main "$new_tip"
@@ -615,6 +627,9 @@ verify_bundle() {
 }
 make_bundle() {
   local rc=0 existing_from existing_to existing_sha existing_size existing_url
+  if [[ $OMA_MIRROR_STORE == dir ]]; then
+    python3 -I "$here/mirror_artifact.py" space "$work/new.bundle" bundle
+  fi
   GIT_NO_LAZY_FETCH=1 git -C "$repo" -c pack.threads=1 -c pack.windowMemory=64m bundle create "$work/new.bundle" "${revisions[@]}"
   if [[ $OMA_MIRROR_EPHEMERAL_BASE == 1 ]]; then
     [[ $repo == "$work/build.git" && $bundle_kind == base ]]
@@ -704,6 +719,9 @@ for publish_attempt in 1 2 3; do
       revisions=("$base_tip..refs/heads/main"); bundle_kind=incremental; bundle_from=$base_tip
       make_bundle
     fi
+  fi
+  if [[ $OMA_MIRROR_STORE == dir ]]; then
+    python3 -I "$here/mirror_artifact.py" space "$work/manifest.json" manifest
   fi
   python3 -I - "$work/old.json" "$mode" "$new_tip" "$sha" "$size" "$fetched_now" "$base_tip" "$base_sha" "$base_size" > "$work/manifest.json" <<'PY'
 import json, pathlib, sys

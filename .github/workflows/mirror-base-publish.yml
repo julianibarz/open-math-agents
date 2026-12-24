@@ -36,7 +36,7 @@ jobs:
           python3 -I tools/mirror_artifact.py verify-run "$RUNNER_TEMP/mirror-run.json" "$RUNNER_TEMP/mirror-workflow.json" "$REPOSITORY" "$RUN_ID"
           sudo mkdir -p /mnt/oma
           sudo chown "$(id -u):$(id -g)" /mnt/oma
-      - name: Select artifact workspace with disk headroom
+      - name: Select artifact workspace with 24 GiB disk headroom
         id: artifact_disk
         run: |
           df -h / /mnt

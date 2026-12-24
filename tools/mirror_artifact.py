@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline artifact validation; deliberately no credentials or network operations."""
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -9,6 +10,10 @@ import re
 import shutil
 import stat
 import sys
+
+WORKSPACE_BYTES = 24 * 1024**3
+BUNDLE_BYTES = 12 * 1024**3
+HEADROOM_BYTES = 16 * 1024**2
 
 
 def require(condition, message):
@@ -28,18 +33,69 @@ def verify_stream(stream, expected_sha, expected_size):
             "uploaded object sha256/size mismatch")
 
 
+def check_space(path, needed, *, disk_usage=None):
+    """Measure the destination filesystem, including before a directory exists."""
+    disk_usage = disk_usage or shutil.disk_usage
+    existing = path
+    while not existing.exists():
+        existing = existing.parent
+    free = disk_usage(existing).free
+    require(free >= needed,
+            f"insufficient disk space: path={path} needed={needed} free={free} bytes")
+
+
+def prepare_directory(path):
+    require(not path.is_symlink() and (not path.exists() or
+            (path.is_dir() and not any(path.iterdir()))),
+            "artifact output must be an empty directory (not a symlink)")
+    check_space(path, HEADROOM_BYTES)
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def stage_file(source, destination, sha, size):
+    """Reuse bundle storage; a cross-device fallback must reserve its own bytes."""
+    require(not destination.exists() and not destination.is_symlink(), "artifact destination exists")
+    check_space(destination.parent, HEADROOM_BYTES)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    unavailable = (errno.EXDEV, errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EMLINK, errno.ENOSYS)
+    try:
+        try:
+            os.link(source, destination)
+        except OSError as exc:
+            if exc.errno not in unavailable:
+                raise
+            try:
+                # Unlike mv, rename never silently copies between filesystems.
+                os.rename(source, destination)
+            except OSError as exc:
+                if exc.errno not in unavailable:
+                    raise
+                check_space(destination, size + HEADROOM_BYTES)
+                with source.open("rb") as src, destination.open("xb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024**2)
+        with destination.open("rb") as staged:
+            verify_stream(staged, sha, size)
+    except (OSError, ValueError):
+        destination.unlink(missing_ok=True)
+        raise
+
+
 def workspace(candidates, *, disk_usage=shutil.disk_usage):
     # Capacity is measured at runtime; /mnt is not necessarily a separate disk.
-    minimum = 12 * 1024**3
     selected = None
+    failures = []
     for candidate in candidates:
-        candidate.mkdir(parents=True, exist_ok=True)
-        free = disk_usage(candidate).free
-        print(f"mirror disk: {candidate}: free={free} required={minimum}", file=sys.stderr)
-        if selected is None and free >= minimum:
-            selected = candidate
-    require(selected is not None, "artifact route needs at least 12 GiB free on one filesystem")
+        try:
+            check_space(candidate, WORKSPACE_BYTES, disk_usage=disk_usage)
+        except ValueError as exc:
+            failures.append(str(exc))
+            print(f"mirror disk: {exc}", file=sys.stderr)
+        else:
+            if selected is None:
+                selected = candidate
+    require(selected is not None, "; ".join(failures))
     require(not any(c in str(selected) for c in "\r\n"), "invalid workspace path")
+    selected.mkdir(parents=True, exist_ok=True)
     return selected
 
 
@@ -159,6 +215,15 @@ def main(args):
     elif command == "workspace":
         require(len(args) == 2, "expected /mnt and root-filesystem workspace candidates")
         print(f"root={workspace([Path(p) for p in args])}")
+    elif command == "directory":
+        prepare_directory(Path(args[0]))
+    elif command == "space":
+        path, needed = args
+        needed = {"bundle": BUNDLE_BYTES, "manifest": HEADROOM_BYTES}.get(needed, needed)
+        check_space(Path(path), int(needed))
+    elif command == "stage":
+        source, destination, sha, size = args
+        stage_file(Path(source), Path(destination), sha, int(size))
     elif command == "verify-run":
         run, workflow, repository, run_id = args
         verify_run(read_json(Path(run)), read_json(Path(workflow)), repository, run_id)

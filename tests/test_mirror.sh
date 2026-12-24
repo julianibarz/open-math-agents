@@ -36,6 +36,8 @@ for secret in "$FIXTURE_WRITE_SECRET" "$FIXTURE_READ_SECRET" "$FIXTURE_TOKEN" "$
   if [[ $* == *"$secret"* ]]; then echo 'git argv leaked credentials' >> "$FX/violations"; exit 99; fi
 done
 [[ $* != *" remote get-url "* ]] || exec "$REAL_GIT" "$@"
+if [[ $* == *' bundle create '* ]]; then echo "bundle-create $*" >> "$FX/calls"; fi
+if [[ $* == *' bundle unbundle '* ]]; then echo "bundle-unbundle $*" >> "$FX/calls"; fi
 if [[ ${CHECK_ARTIFACT_DISK:-0} == 1 && $* == *' bundle unbundle '* ]]; then
   [[ $1 == -C && $2 == */verify.git && ! -e ${2%/*}/build.git ]] || {
     echo 'artifact source clone overlaps verification import' >> "$FX/violations"; exit 99;
@@ -552,7 +554,7 @@ import json,sys
 assert json.load(open(sys.argv[1]))['failures'] == 0
 PYTEST
 : > "$T/calls"; rm -f "$T/fetch-count"
-FETCH_FAILURES=3 snapshot || fail '429 recovery'
+OMA_MIRROR_SHORT_FETCH_RETRY=0 FETCH_FAILURES=3 snapshot || fail '429 recovery'
 [[ $(grep -c '^fetch ' "$T/calls") == 4 && $(grep -c '^sleep ' "$T/calls") == 3 ]] || fail '429 retry count'
 # Across independent runs the jitter must vary, without slowing this offline test.
 waits_seen=
@@ -574,6 +576,20 @@ assert all(int(b[2]) < int(a[2]) for a,b in zip(fetches,fetches[1:])), calls
 assert sum(int(s.split()[1]) for s in (p/'calls').read_text().splitlines() if s.startswith('sleep ')) < 600
 PYTEST
 snapshot || fail 'producer recovery after fetch timeout'
+
+# Opt-in lane policy stops refusals/429s after three tries, with two short pauses.
+for failures in 2 3; do
+  : > "$T/calls"; rm -f "$T/fetch-count"
+  retry_rc=0
+  OMA_MIRROR_SHORT_FETCH_RETRY=1 FETCH_FAILURES=$failures snapshot || retry_rc=$?
+  if (( failures == 2 )); then (( retry_rc == 0 )) || fail 'short retry recovery'
+  else
+    (( retry_rc != 0 )) && grep -q 'GitHub fetch failed after 3 attempts' "$T/producer.log" || fail 'short retry failure diagnostic'
+  fi
+  [[ $(grep -c '^fetch ' "$T/calls") == 3 && $(grep -c '^sleep ' "$T/calls") == 2 ]] || fail 'short retry cap'
+  awk '/^sleep / { n++; if (n == 1 && ($2 < 5 || $2 > 6)) bad=1; if (n == 2 && ($2 < 15 || $2 > 18)) bad=1 } END { exit bad || n != 2 }' "$T/calls" || fail 'short retry pauses'
+done
+snapshot || fail 'producer recovery after short retry refusal'
 
 # A second process cannot fetch, count a failure, or publish while the state lock is held.
 cp "$T/store/manifest.json" "$T/before-lock"
