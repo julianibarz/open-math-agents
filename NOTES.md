@@ -326,3 +326,30 @@ Offline checks used `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=file`, and `OMA_T
 Not run: Linux runtime validation, PostgreSQL-backed tests, excluded HTTPS-server tests, or live service integration. Open questions: none for this narrow fix. Diff stat: **3 files changed, 75 insertions(+), 19 deletions(-)**.
 
 No network access, installation, commit, push, or PR creation. An eventual `[infra]` PR needs maintainer/manual merge.
+
+
+---
+
+OMA_PUBLISHER_FETCH_HEADS, based on `eea63ff` on `claude/tenx-publisher-on-fixes` (the verified worktree/branch; no branch switch).
+
+Files changed:
+
+- `tools/writer_publish.py`: configurable PR-head cap and opt-in selected-first ordering.
+- `tools/merger_loop.sh`: export the knob in the mirror block without assigning a default.
+- `tests/test_writer_prepare_pool.py`: eight new regressions for defaults, selection order, width-200 turn preparation, invalid values, clamping, filtering/deduplication, lane hydration and 429/wait persistence.
+- `tests/test_merger_loop.sh`: verify the unset knob stays unset in children and an explicit value is exported.
+- `NOTES.md`: this entry.
+
+Switch/default: mirror mode only. `OMA_PUBLISHER_FETCH_HEADS` defaults to 64; valid integers clamp to 1..200. Unset/invalid values preserve the exact legacy numeric fetch order. A valid explicit value (including 64) enables selected heads in filing order, followed by remaining heads numerically. Gating ordering preserves eea63ff behavior when the wider frontier differs from the selected rows. Lane-pack hydration remains capped at 64; the 120-second fetch timeout, once-per-turn fetch, 429/backoff and fetch-wait accounting are unchanged. No new network calls.
+
+Offline checks used `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=file`, `OMA_TEST_HANDOFF_DB=0`, and worktree-local temporary directories:
+
+- `python3 -B -I tests/test_writer_prepare_pool.py -v`: **24 passed**, 25.445 s.
+- `python3 -B -I tests/run_publisher_offline.py`: **193 passed, 74 skipped**, 267 total, 240.607 s; five HTTPS-server tests excluded.
+- The offline runner with `test_writer_mirror test_writer_mirror_r2 test_writer_publish_r10 test_writer_publish_r13`: **128 passed**, 52.422 s.
+- `bash tests/test_merger_loop.sh`: **21 startup/export cases + 3 checkpoint cases passed**.
+- In-memory Python compilation of both changed Python files, individual shell syntax checks for both changed shell files, and `git diff --check`: **passed**. No test failures or errors.
+
+Diff stat: **5 files changed, 195 insertions(+), 7 deletions(-)**.
+
+Not run: PostgreSQL integration (74 skips), five HTTPS-server tests, live-service or Linux validation. Open questions: none for implementation; live fetch performance at 200 heads remains unmeasured. No network access, installation, commit, push or PR creation. An eventual `[infra]` PR requires maintainer/manual merge.

@@ -4196,7 +4196,17 @@ class SolePublisher:
                               data=''.join(f'delete {ref}\n' for ref in refs).encode())
         if wanted and time.time() >= self.fetch_not_before:
             live = writer_mirror.advertised_heads(self.repo, wanted)
-            numbers = [n for n in sorted(wanted) if live.get(n) == wanted[n]][:64]
+            try:
+                fetch_heads = max(1, min(int(os.environ['OMA_PUBLISHER_FETCH_HEADS']), MAX_WIDTH))
+            except (KeyError, ValueError):
+                fetch_heads = None
+            numbers = sorted(wanted)
+            # Only an explicit, valid knob opts into filing order. Unset/invalid
+            # keeps the legacy numeric order and 64-head cap exactly.
+            if fetch_heads is not None:
+                selected = [int(row['pr']) for row in eligible if wanted.get(int(row['pr'])) == row['head']]
+                numbers = list(dict.fromkeys(selected + numbers))
+            numbers = [n for n in numbers if live.get(n) == wanted[n]][:64 if fetch_heads is None else fetch_heads]
             if numbers:
                 try:
                     writer_mirror.git(self.repo, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head',

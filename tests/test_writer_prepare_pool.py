@@ -10,7 +10,8 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -421,9 +422,153 @@ class PreparePoolRecoveryTest(unittest.TestCase):
 
 
 class MirrorFetchWaitTest(unittest.TestCase):
-    setUp = mirror_fixture.MirrorR2Test.setUp
     publisher = mirror_fixture.MirrorR2Test.publisher
     document = mirror_fixture.MirrorR2Test.document
+
+    def setUp(self):
+        mirror_fixture.MirrorR2Test.setUp(self)
+        os.environ.pop('OMA_PUBLISHER_FETCH_HEADS', None)  # Restored by the fixture's environment patch.
+
+    @contextmanager
+    def fetching(self, setting=None):
+        with patch.dict(os.environ):
+            if setting is not None:
+                os.environ['OMA_PUBLISHER_FETCH_HEADS'] = setting
+            publisher = self.publisher()
+            # Filing order deliberately differs from PR number order, and the
+            # frontier is wider than even a width-200 selection.
+            rows = [dict(id=n, pr=n, head=f'{n:040x}', checked_base=mirror_fixture.MAIN,
+                         policy_tree=mirror_fixture.JOURNAL, blob=mirror_fixture.OWNER,
+                         path=f'proofs/fixture{n}.lean', mode='new', offered_at='same-offer')
+                    for n in range(240, 0, -1)]
+            publisher.frontier_rows = rows
+            publisher.head_index = Mock(usable=Mock(return_value=True))
+            publisher.hold_lanes = Mock()
+            publisher.return_rows = Mock()
+            publisher.pool.check.side_effect = lambda main, rows: [True] * len(rows)
+            state = SimpleNamespace(publisher=publisher, rows=rows, fetches=[], error=None,
+                                    present=set(publisher.tips.values()), live={r['pr']: r['head'] for r in rows})
+
+            def command(repo, *args, **kwargs):
+                if args[0] == 'fetch':
+                    numbers = [int(ref.split('/')[2]) for ref in args if ref.startswith('+refs/pull/')]
+                    state.fetches.append(numbers)
+                    self.assertEqual(kwargs['timeout'], 120)
+                    if state.error is not None:
+                        raise state.error
+                    state.present.update(state.live[number] for number in numbers)
+                    return ''
+                if args[0] == 'for-each-ref':
+                    return ''
+                if args == ('rev-parse', 'HEAD'):
+                    return mirror_fixture.MAIN
+                raise AssertionError(f'unexpected Git operation: {args}')
+
+            with patch.object(writer, 'local_commits', side_effect=lambda repo, oids: state.present & oids), \
+                    patch.object(writer.writer_mirror, 'git', side_effect=command), \
+                    patch.object(writer.writer_mirror, 'advertised_heads',
+                                 side_effect=lambda repo, wanted: state.live) as advertised, \
+                    patch.object(writer.writer_mirror, 'hydrate_packs') as hydrated, \
+                    patch.object(writer, 'lane_problem', return_value=None), \
+                    patch.object(writer, 'site_blobs_from_store'), \
+                    patch.object(writer, 'frontier', side_effect=lambda **kwargs: rows), \
+                    patch.object(writer, 'writer_blockers', return_value=[]), \
+                    patch.object(writer.writer_paths, 'refresh'), \
+                    patch.object(publisher, 'expire_lane_waits'), \
+                    patch.object(publisher.mirror, 'check_fresh'), \
+                    patch.object(publisher.mirror, 'check_storage'):
+                state.advertised, state.hydrated = advertised, hydrated
+                yield state
+
+    def test_default_fetches_64_in_legacy_numeric_order(self):
+        for numeric in (False, True):
+            with self.subTest(numeric=numeric), self.fetching() as state:
+                selected = sorted(state.rows, key=lambda row: row['pr'])[:64] if numeric else state.rows[:200]
+                state.publisher.mirror_inputs(selected)
+                self.assertEqual(state.fetches, [list(range(1, 65))])
+                state.advertised.assert_called_once()
+
+    def test_explicit_64_prioritizes_selection_then_numeric_frontier(self):
+        for numeric in (False, True):
+            with self.subTest(numeric=numeric), self.fetching('64') as state:
+                selected = sorted(state.rows, key=lambda row: row['pr'])[:64] if numeric else state.rows[:2]
+                state.publisher.mirror_inputs(selected)
+                expected = list(range(1, 65)) if numeric else [240, 239, *range(1, 63)]
+                self.assertEqual(state.fetches, [expected])
+
+    def test_width_200_turn_fetches_and_prepares_200_selected_rows_once(self):
+        with self.fetching('200') as state:
+            publisher, rows = state.publisher, state.rows
+            publisher.owner = publisher.tips[writer.OWNER]
+            publisher.finalize_confirmed = Mock()
+            publisher.drain_unknown_filing = Mock()
+            # Stop at the audit boundary, after the real turn/select/prepare
+            # path. This test does not stage or publish any commits.
+            publisher.land_audit_rows = Mock(return_value=[])
+            with patch.object(publisher.mirror, 'begin_attempt'), \
+                    patch.object(publisher.mirror, 'refresh'), \
+                    patch.object(publisher.mirror, 'tips', return_value=publisher.tips), \
+                    patch.object(publisher.mirror, 'sync', return_value=publisher.tips), \
+                    patch.object(writer.writer_mirror.HeadIndex, 'load', return_value=publisher.head_index):
+                publisher.turn(200, 180, 300)
+            self.assertEqual(state.fetches, [[r['pr'] for r in rows[:200]]])
+            publisher.land_audit_rows.assert_called_once_with(mirror_fixture.MAIN, rows[:200])
+            publisher.pool.check.assert_called_once_with(mirror_fixture.MAIN, rows[:200])
+            self.assertFalse(publisher.mirror_turn)
+            for _ in range(3):
+                self.assertEqual(publisher.prepare(200), rows[:200])
+            self.assertEqual(len(state.fetches), 1)
+            state.advertised.assert_called_once()
+            self.assertEqual(publisher.fetch_waits, {})
+
+    def test_invalid_fetch_heads_falls_back_to_legacy_64_and_order(self):
+        for value in ('', 'invalid', '64.0', '1e2'):
+            with self.subTest(value=value), self.fetching(value) as state:
+                state.publisher.mirror_inputs(state.rows[:200])
+                self.assertEqual(state.fetches, [list(range(1, 65))])
+
+    def test_fetch_heads_clamps_integer_values_to_1_through_200(self):
+        for value, limit in (('-5', 1), ('0', 1), ('1', 1), ('201', 200), ('999999999999', 200)):
+            with self.subTest(value=value), self.fetching(value) as state:
+                state.publisher.mirror_inputs(state.rows[:200])
+                self.assertEqual(state.fetches, [[r['pr'] for r in state.rows[:limit]]])
+
+    def test_local_unindexed_and_moved_heads_do_not_consume_cap_or_duplicate_refs(self):
+        with self.fetching('64') as state:
+            state.present.add(state.rows[0]['head'])
+            state.live[239] = 'f' * 40  # Advertised head moved after the index snapshot.
+            state.publisher.head_index.usable.side_effect = lambda member, main: member.pr != 238
+            selected = state.rows[:5] + [state.rows[3]]
+            state.publisher.mirror_inputs(selected)
+            self.assertEqual(state.fetches, [[237, 236, *range(1, 63)]])
+
+    def test_lane_pack_hydration_keeps_64_cap_and_order(self):
+        for value in (None, '1', '200', 'invalid'):
+            with self.subTest(value=value), self.fetching(value) as state:
+                lanes = [dict(id=n, lane='site', landing=dict(object_pack=f'{n:064x}')) for n in range(80)]
+                state.publisher.lanes = lanes + [lanes[0]]
+                state.publisher.mirror_inputs(state.rows[:200])
+                self.assertEqual([call.args[1][0] for call in state.hydrated.call_args_list], lanes[:64])
+                state.publisher.hold_lanes.assert_called_once_with(lanes + [lanes[0]])
+
+    def test_opt_in_fetch_429_keeps_backoff_and_wait_accounting(self):
+        with self.fetching('200') as state, patch.object(writer.random, 'uniform', return_value=0):
+            state.error = subprocess.CalledProcessError(128, ['git', 'fetch'], stderr='HTTP 429')
+            publisher = state.publisher
+            publisher.mirror_turn = True
+            self.assertEqual(publisher.prepare(200), [])
+            self.assertEqual(len(state.fetches), 1)
+            self.assertEqual(len(state.fetches[0]), 200)
+            self.assertEqual(publisher.fetch_not_before, mirror_fixture.NOW + 300)
+            self.assertEqual(publisher.fetch_backoff_kind, 'rate')
+            self.assertEqual(len(publisher.fetch_waits), 200)
+            self.assertTrue(all(wait['misses'] == 0 for wait in publisher.fetch_waits.values()))
+            publisher.mirror_inputs(state.rows[:200])
+            state.advertised.assert_called_once()  # Active cooldown suppresses even the advertisement read.
+            self.assertEqual(len(state.fetches), 1)
+            restarted = self.publisher()
+            self.assertEqual(restarted.fetch_not_before, publisher.fetch_not_before)
+            self.assertEqual(restarted.fetch_waits, publisher.fetch_waits)
 
     def test_64_head_cap_waits_persist_then_clear_on_next_import(self):
         publisher = self.publisher()
