@@ -31,22 +31,26 @@ batch = (root / 'tools/site_batch.sh').read_text()
 start = batch.index('    # (.github/publisher-lanes on main, read again before every push')
 end = batch.index('    # only what this claim still holds may land', start)
 (out / 'route.sh').write_text('for turn in 1; do\n' + batch[start:end] + '\ndone\n')
-for name in ['lane_stopped', 'land_finish', 'keep_place']:
+for name in ['lane_stopped', 'land_finish', 'keep_place', 'reserve_landed']:
     (out / (name + '.sh')).write_text(re.search(r'^' + name + r'\(\) \{.*?^}', batch, re.M | re.S)[0] + '\n')
 start = batch.index('    rt=0; retip || rt=$?')
 end = batch.index('    if lu_over; then   # (cut at the time kept:', start)
 push = batch[start:end]
 order = [push.index(marker) for marker in (
     'rt=0; retip || rt=$?',
-    'if path_reserve_on_commit "$WS" "$LIVE"; then',
-    'if [[ ${SITE_LANE_GATE:-0} == 1 && ${SITE_GATE_DIRECT:-0} == 1 ]] && ! site_gate_on "$LIVE"; then',
+    'if (( direct_gate )); then rs=0; reserve_landed || rs=$?; (( rs == 0 )) || continue; fi',
+    'if (( direct_gate )) && ! site_gate_on "$LIVE"; then',
     'if ! time_left 0; then stop=deadline;',
     'w=$(lu_cap 150);',
     '! merger_push_ok "$LIVE";',
     '(( w <= merger_push_s )) || w=$merger_push_s',
+    'if (( ! direct_gate )); then rs=0; reserve_landed || rs=$?; (( rs == 0 )) || continue; fi',
     'out=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push',
 )]
-assert order == sorted(order), 'push order: retip -> reservations -> direct gate -> deadline -> push cap -> merger window -> timeout cap -> push'
+assert order == sorted(order), ('push order: retip -> direct: reservations -> direct gate -> deadline -> push cap -> '
+                                'merger window -> timeout cap -> others: reservations -> push')
+assert push.count('reserve_landed') == 2 and 'path_reserve ' not in push, 'reservations only through reserve_landed'
+assert push.index('direct_gate=0; [[ ${SITE_LANE_GATE:-0} == 1 && ${SITE_GATE_DIRECT:-0} == 1 ]] && direct_gate=1') < order[1]
 (out / 'push.sh').write_text('for turn in 1 2; do\n' + push + '\ndone\nland_finish\n')
 queue = (root / 'app/api/queue/route.ts').read_text()
 limits = re.search(r'const MAX_FILES = .*?;', queue)[0]
@@ -203,7 +207,7 @@ landing() (
   worker_control "$ON" "$ON"; SITE_GATE_DIRECT=1 worker
   [[ $(cat "$fx/pre.result") == '0 time' ]] || return 1
   source "$here/tools/batch_lib.sh"
-  for fn in lane_stopped land_finish keep_place; do source "$fx/$fn.sh"; done
+  for fn in lane_stopped land_finish keep_place reserve_landed; do source "$fx/$fn.sh"; done
   WS=$fx/origin; ROOT=$WS; BC=$fx/landing; G=(git -C "$WS"); auth=()
   mkdir -p "$BC"; : > "$fx/push.calls"
   LIVE=$(git -C "$WS" rev-parse HEAD)

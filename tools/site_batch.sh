@@ -3342,6 +3342,23 @@ lu_cap() {  # $1 seconds: cut at land_until (none set: $1); 0 once it has passed
 }
 lu_over() { (( land_until > 0 && $(date +%s) >= land_until )); }
 lu_sleep() { local w; w=$(lu_cap "$1"); (( w > 0 )) && sleep "$w"; return 0; }
+reserve_landed() {  # the landing's final path reservation (see the push loop): 0 reserved or not needed; 1 planned again
+  # (a path reserved for another receipt kept its place); 2 no answer from the site, after a pause
+  path_reserve_on_commit "$WS" "$LIVE" || return 0
+  local rsv=() i by rr=0
+  for i in "${LANDED[@]}"; do rsv+=("${PATHS[$i]}#${SEQ[$i]}"); done
+  path_reserve "site:${CLAIM:-claim}" "$BC/reserve-lost.tsv" "${rsv[@]}" || rr=$?
+  if (( rr == 2 )); then log "the landed paths could not be reserved (no answer from the site): not pushed"; lu_sleep $(( 5 + 5 * (pushes % 4) )); pushes=$(( pushes + 1 )); return 2; fi
+  if (( rr == 1 )); then
+    for i in "${LANDED[@]}"; do
+      by=$(awk -F'\t' -v p="${PATHS[$i]}" '$1 == p { print $2; exit }' "$BC/reserve-lost.tsv")
+      [[ -z $by ]] || keep_place "$i" "reserved by the site for its $by (credited at acceptance): not landed beside it, tried again"
+    done
+    return 1
+  fi
+  return 0
+}
+
 yield_capped() {  # 0 while this landing may still wait for the merger's turn: SITE_LAND_YIELD_CAP (600) s from its first real wait (0: no cap of its own)
   local y=${SITE_LAND_YIELD_CAP:-600}
   [[ $y =~ ^[0-9]{1,5}$ ]] || y=600
@@ -4102,25 +4119,17 @@ if (( has_accepted )); then
     # nothing pushed, no push counted; the loop's iters bound it)
     rt=0; retip || rt=$?
     if (( rt == 2 )); then lu_sleep 1; continue; fi
-    # (the final reservation of every landed path, before the push checks, while .github/path-reserve is on on the main
-    # pushed onto (tools/path_reserve.sh; Julian's P1, 19 Dec 13:36Z): each path as its receipt's own landing (never held
-    # by that receipt's own acceptance); a path the site reserved for ANOTHER receipt credited at acceptance keeps its
-    # place, planned again without it; no answer: not pushed, again after a pause)
-    if path_reserve_on_commit "$WS" "$LIVE"; then
-      rsv=(); for i in "${LANDED[@]}"; do rsv+=("${PATHS[$i]}#${SEQ[$i]}"); done
-      rr=0; path_reserve "site:${CLAIM:-claim}" "$BC/reserve-lost.tsv" "${rsv[@]}" || rr=$?
-      if (( rr == 2 )); then log "the landed paths could not be reserved (no answer from the site): not pushed"; lu_sleep $(( 5 + 5 * (pushes % 4) )); pushes=$(( pushes + 1 )); continue; fi
-      if (( rr == 1 )); then
-        for i in "${LANDED[@]}"; do
-          by=$(awk -F'\t' -v p="${PATHS[$i]}" '$1 == p { print $2; exit }' "$BC/reserve-lost.tsv")
-          [[ -z $by ]] || keep_place "$i" "reserved by the site for its $by (credited at acceptance): not landed beside it, tried again"
-        done
-        continue
-      fi
-    fi
+    # (the final reservation of every landed path, while .github/path-reserve is on on the main pushed onto
+    # (tools/path_reserve.sh; Julian's P1, 19 Dec 13:36Z): each path as its receipt's own landing (never held by that
+    # receipt's own acceptance); a path the site reserved for ANOTHER receipt credited at acceptance keeps its place,
+    # planned again without it; no answer: not pushed, again after a pause. Direct gate workers reserve here, before
+    # their gate re-check and the deadline, push-time and merger-window checks, so no slow request sits between those
+    # checks and the push; every other lane keeps its reservation right before the push, after those checks.)
+    direct_gate=0; [[ ${SITE_LANE_GATE:-0} == 1 && ${SITE_GATE_DIRECT:-0} == 1 ]] && direct_gate=1
+    if (( direct_gate )); then rs=0; reserve_landed || rs=$?; (( rs == 0 )) || continue; fi
     # Direct gate workers re-check their switch on the landing base (after retip and reservations), before the deadline,
     # push-time and merger-window checks below, so a slow read of the switch can never outlast the merger's opening.
-    if [[ ${SITE_LANE_GATE:-0} == 1 && ${SITE_GATE_DIRECT:-0} == 1 ]] && ! site_gate_on "$LIVE"; then
+    if (( direct_gate )) && ! site_gate_on "$LIVE"; then
       lane_stopped "the gate's switch on main is off, expired or unreadable: nothing is pushed to main" || return 0; break
     fi
     if ! time_left 0; then stop=deadline; log "the run's deadline: no more pushes"; break; fi
@@ -4129,6 +4138,7 @@ if (( has_accepted )); then
     merger_push_s=150
     if (( ${yield_waits:-0} < 90 )) && yield_capped && ! merger_push_ok "$LIVE"; then yield_stamp; yield_waits=$(( ${yield_waits:-0} + 1 )); log "the merger's turn: its opening passed while the push was prepared: not pushed"; continue; fi
     (( w <= merger_push_s )) || w=$merger_push_s   # (inside an opening: the push ends before the merger reads main)
+    if (( ! direct_gate )); then rs=0; reserve_landed || rs=$?; (( rs == 0 )) || continue; fi
     pushes=$(( pushes + 1 )); MAIN_READ=0
     # A plain fast-forward could restore discarded commits if main rewound after retip.
     # Require the remote tip to equal the landing commit's sole parent.
