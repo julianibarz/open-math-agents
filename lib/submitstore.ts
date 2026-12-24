@@ -1885,6 +1885,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       `SELECT r.path, r.seq, r.handle, r.received_at FROM sub_accept ac INDEXED BY sub_accept_mirror_pending
          CROSS JOIN sub_queue q ON q.seq = ac.seq CROSS JOIN sub_receipts r ON r.seq = ac.seq
        WHERE ac.mirror_state = 'pending' AND q.state = 'accepted' ORDER BY ac.seq LIMIT ?`, "accepted");
+    // (a parked row is accepted and still unmirrored: it keeps holding its path, read through its own partial index)
+    if (withAccepted) await read(
+      `SELECT r.path, r.seq, r.handle, r.received_at FROM sub_accept ac INDEXED BY sub_accept_mirror_parked
+         CROSS JOIN sub_queue q ON q.seq = ac.seq CROSS JOIN sub_receipts r ON r.seq = ac.seq
+       WHERE ac.mirror_state = 'parked' AND q.state = 'accepted' ORDER BY ac.seq LIMIT ?`, "accepted");
     await read(
       `SELECT r.path, r.seq, r.handle, r.received_at FROM sub_accept ac INDEXED BY sub_accept_open
          CROSS JOIN sub_queue q ON q.seq = ac.seq CROSS JOIN sub_receipts r ON r.seq = ac.seq
@@ -2684,26 +2689,63 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     return updated;
   }
   /**
+   * Records one unreadable-body observation for a matching pending acceptance (mirror_body_unreadable).
+   * Mirror-only: increments sub_accept.mirror_body_tries and, once tries reaches parkAfter (1..20), sets
+   * sub_accept.mirror_state = 'parked' and sub_accept.mirror_park_reason = 'body_unreadable'. Never touches
+   * sub_queue or any credit column; leaves non-matching, already-mirrored, requeued or killed rows untouched.
+   */
+  async mirrorBodyUnreadable(acceptance: MirrorAcceptance, parkAfter: number, now: Date): Promise<{ tries: number; parked: boolean }> {
+    await this.init();
+    const at = now.toISOString();
+    const clamp = Math.min(20, Math.max(1, Math.floor(parkAfter)));
+    const res = (await this.db.batch([
+      this.db.prepare(
+        `UPDATE sub_accept
+         SET mirror_body_tries = COALESCE(mirror_body_tries, 0) + 1,
+             mirror_state = CASE WHEN COALESCE(mirror_body_tries, 0) + 1 >= ?6 THEN 'parked' ELSE mirror_state END,
+             mirror_park_reason = CASE WHEN COALESCE(mirror_body_tries, 0) + 1 >= ?6 THEN 'body_unreadable' ELSE NULL END,
+             updated_at = ?7
+         WHERE seq = ?1 AND mirror_state = 'pending' AND claim IS ?2 AND hz_key_id IS ?3 AND hz_seq IS ?4 AND accepted_at = ?5
+           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted') AND ${ACCEPT_NOT_KILLED}`,
+      ).bind(acceptance.seq, acceptance.claim, acceptance.hzKeyId, acceptance.hzSeq, acceptance.acceptedAt, clamp, at),
+      this.db.prepare(
+        `SELECT a.mirror_body_tries, a.mirror_state FROM sub_accept a
+         WHERE a.seq = ?1 AND a.claim IS ?2 AND a.hz_key_id IS ?3 AND a.hz_seq IS ?4 AND a.accepted_at = ?5
+           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = a.seq AND q.state = 'accepted') AND ${ACCEPT_NOT_KILLED}`,
+      ).bind(acceptance.seq, acceptance.claim, acceptance.hzKeyId, acceptance.hzSeq, acceptance.acceptedAt),
+    ])) as ({ meta?: { changes?: number }; changes?: number | bigint; results?: { mirror_body_tries: number | null; mirror_state: string | null }[] })[];
+    const changed = changes(res[0]);
+    const row = res[1]?.results?.[0];
+    if (!row || (changed === 0 && row.mirror_state !== "parked")) return { tries: 0, parked: false };
+    return { tries: Number(row.mirror_body_tries ?? 0), parked: row.mirror_state === "parked" };
+  }
+  /**
    * The bulk mirror's work list (the queue's 'mirror_pending' action; read only): receipts credited at acceptance whose
    * file is not on main yet, seq > after, ascending, at most `limit`, and no more bodies than maxBytes (at least one row):
    * each with its content (served as a claim's: the files' bucket for a body kept there; a body that cannot be served
-   * now leaves the page there, more: true, so the mirror never skips a row) and its signed receipt. Read through the
-   * partial index sub_accept_mirror_pending (INDEXED BY: r2 review P2, never a walk of sub_accept by seq; the queue's
-   * mirror_pending ensures it first, lib/acceptshadow.ts ensureAcceptSchema), as the OUTER loop: CROSS JOIN pins the
-   * join order (r3 review P2: with a plain JOIN SQLite may start from sub_queue or sub_receipts, and INDEXED BY then only
-   * forces the index for the inner lookups, a scan of every pending row per outer row).
+   * now leaves the page there, more: true, blocked: {seq, acceptance}, so the mirror never skips a row silently) and its
+   * signed receipt. Parked rows (mirror_state = 'parked') are never returned as pending and are counted in `parked`. Read
+   * through the partial index sub_accept_mirror_pending (INDEXED BY: r2 review P2, never a walk of sub_accept by seq; the
+   * queue's mirror_pending ensures it first, lib/acceptshadow.ts ensureAcceptSchema), as the OUTER loop: CROSS JOIN pins
+   * the join order (r3 review P2: with a plain JOIN SQLite may start from sub_queue or sub_receipts, and INDEXED BY then
+   * only forces the index for the inner lookups, a scan of every pending row per outer row).
    */
   async mirrorPending(limit: number, after: number, maxBytes: number): Promise<{ more: boolean; files: { seq: number; path: string; sha256: string; gitBlob: string | null;
-    content: string; acceptedAt: string; envCommit: string | null; acceptance: MirrorAcceptance; receipt: { record: string | null; sig: string | null; key_id: string | null } }[] }> {
+    content: string; acceptedAt: string; envCommit: string | null; acceptance: MirrorAcceptance; receipt: { record: string | null; sig: string | null; key_id: string | null } }[];
+    blocked?: { seq: number; acceptance: MirrorAcceptance }; parked: number }> {
     await this.init();
-    const r = await this.db.prepare(
-      `SELECT a.seq, a.path, a.sha256, COALESCE(a.git_blob, r.git_blob) AS git_blob, a.env_commit, a.accepted_at, a.claim, a.hz_key_id, a.hz_seq, a.record, a.verdict_sig, a.key_id,
-         b.content, b.store AS blob_store, b.size
-       FROM sub_accept a INDEXED BY sub_accept_mirror_pending CROSS JOIN sub_queue q ON q.seq = a.seq CROSS JOIN sub_receipts r ON r.seq = a.seq
-         LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
-       WHERE a.mirror_state = 'pending' AND q.state = 'accepted' AND a.seq > ?2 ORDER BY a.seq LIMIT ?1`,
-    ).bind(limit + 1, after).all<{ seq: number; path: string; sha256: string; git_blob: string | null; env_commit: string | null; accepted_at: string;
-      claim: string | null; hz_key_id: string | null; hz_seq: number | null; record: string | null; verdict_sig: string | null; key_id: string | null; content: string | null; blob_store: string | null; size: number | null }>();
+    const [r, pk] = await Promise.all([
+      this.db.prepare(
+        `SELECT a.seq, a.path, a.sha256, COALESCE(a.git_blob, r.git_blob) AS git_blob, a.env_commit, a.accepted_at, a.claim, a.hz_key_id, a.hz_seq, a.record, a.verdict_sig, a.key_id,
+           b.content, b.store AS blob_store, b.size
+         FROM sub_accept a INDEXED BY sub_accept_mirror_pending CROSS JOIN sub_queue q ON q.seq = a.seq CROSS JOIN sub_receipts r ON r.seq = a.seq
+           LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
+         WHERE a.mirror_state = 'pending' AND q.state = 'accepted' AND a.seq > ?2 ORDER BY a.seq LIMIT ?1`,
+      ).bind(limit + 1, after).all<{ seq: number; path: string; sha256: string; git_blob: string | null; env_commit: string | null; accepted_at: string;
+        claim: string | null; hz_key_id: string | null; hz_seq: number | null; record: string | null; verdict_sig: string | null; key_id: string | null; content: string | null; blob_store: string | null; size: number | null }>(),
+      this.db.prepare("SELECT COUNT(*) AS n FROM sub_accept WHERE mirror_state = 'parked'").first<{ n: number }>(),
+    ]);
+    const parked = Number(pk?.n ?? 0);
     let more = r.results.length > limit;
     const page: typeof r.results = [];
     let bytes = 0;
@@ -2714,13 +2756,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     }
     const { rows, missing } = await this.fillBodies(page.map((x) => ({ ...x, content: x.content ?? "" })));
     const files = [];
+    let blocked: { seq: number; acceptance: MirrorAcceptance } | undefined;
     for (const x of rows) {
-      if (x.content === "" || missing.has(x.sha256)) { more = true; break; }   // (never past a row whose body is not served)
+      const acceptance: MirrorAcceptance = { seq: Number(x.seq), claim: x.claim, hzKeyId: x.hz_key_id, hzSeq: x.hz_seq, acceptedAt: x.accepted_at };
+      if (x.content === "" || missing.has(x.sha256)) { more = true; blocked = { seq: Number(x.seq), acceptance }; break; }   // (never past a row whose body is not served)
       files.push({ seq: Number(x.seq), path: x.path, sha256: x.sha256, gitBlob: x.git_blob, content: x.content, acceptedAt: x.accepted_at, envCommit: x.env_commit,
-        acceptance: { seq: Number(x.seq), claim: x.claim, hzKeyId: x.hz_key_id, hzSeq: x.hz_seq, acceptedAt: x.accepted_at },
-        receipt: { record: x.record, sig: x.verdict_sig, key_id: x.key_id } });
+        acceptance, receipt: { record: x.record, sig: x.verdict_sig, key_id: x.key_id } });
     }
-    return { more, files };
+    return { more, files, parked, ...(blocked ? { blocked } : {}) };
   }
   async credit(results: CreditState[], now: Date) {
     await this.init();

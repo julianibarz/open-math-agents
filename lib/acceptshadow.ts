@@ -150,6 +150,15 @@ export const ACCEPT_HZ_ALTERS = [
 ];
 export const ACCEPT_HZ_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS sub_accept_hz_receipt ON sub_accept (hz_key_id, hz_seq) WHERE hz_seq IS NOT NULL";
 /**
+ * Mirror-only body-unreadable parking columns and partial index (r4-park): added by ensureAcceptSchema via a
+ * missing-column probe (tolerant of duplicate column), never touching credit columns or sub_queue.
+ */
+export const ACCEPT_MIRROR_PARK_ALTERS = [
+  "ALTER TABLE sub_accept ADD COLUMN mirror_body_tries INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE sub_accept ADD COLUMN mirror_park_reason TEXT",
+];
+export const ACCEPT_MIRROR_PARK_INDEX = "CREATE INDEX IF NOT EXISTS sub_accept_mirror_parked ON sub_accept (seq) WHERE mirror_state = 'parked'";
+/**
  * The real outcome of rows not decided yet, run in every accept batch: never changes anything but sub_accept (and its
  * cursor, the one row of sub_accept_fill). Bounded (Julian's review S1: it scanned every open row on each call), open
  * rows only, through the partial index sub_accept_open (r2 review P2: the cursor's window counted decided rows too):
@@ -559,6 +568,12 @@ export async function ensureAcceptSchema(db: D1Like) {
           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.credit IS NOT NULL)))`)]); }
     catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
   }
+  try { await db.prepare("SELECT mirror_body_tries, mirror_park_reason FROM sub_accept LIMIT 0").all(); } catch {
+    for (const a of ACCEPT_MIRROR_PARK_ALTERS) {
+      try { await db.prepare(a).run(); } catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
+    }
+  }
+  await db.prepare(ACCEPT_MIRROR_PARK_INDEX).run();
   schemaDone.add(db as object);
 }
 /** (tests: forget which databases have the table) */
@@ -683,7 +698,8 @@ export async function acceptUnmirroredExist(db: D1Like, now = Date.now()): Promi
   const at = unmirroredNone.get(db as object);
   if (at !== undefined && now - at < ACCEPT_UNMIRRORED_TTL_MS) return false;
   try {
-    const r = await db.prepare("SELECT 1 AS x FROM sub_accept WHERE mirror_state = 'pending' LIMIT 1").first<{ x: number }>();
+    // (a parked row, mirror_state 'parked', is still unmirrored: it keeps the holds on, like a pending one)
+    const r = await db.prepare("SELECT 1 AS x FROM sub_accept WHERE mirror_state IN ('pending', 'parked') LIMIT 1").first<{ x: number }>();
     if (r) return true;
   } catch (e) {
     if (!/no such table/i.test(String(e))) return true;

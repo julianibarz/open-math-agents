@@ -43,22 +43,27 @@ credit-final-at-mirror changes.
 1. Set the Worker variable `OMA_ACCEPT_CREDIT=0` and apply the deployment configuration. This stops new live
    acceptances; `OMA_ACCEPT_SHADOW=1`, if retained, only records shadow decisions. Do not set `OMA_ACCEPT_KILL`
    or the D1 `accept_kill` row for a normal drain: either still blocks mirror actions and acceptance payments.
-2. Keep the repository variable `SITE_ACCEPT_MIRROR=1` until `mirror_pending` is zero. Continue the mirror lane,
+2. Keep the repository variable `SITE_ACCEPT_MIRROR=1` until `mirror_pending` is zero (and check whether any rows
+   are `parked`). Continue the mirror lane,
    or trigger it with `gh workflow run batch-pr.yml --ref main -f lane=mirror`. With acceptance credit off,
-   `mirror_pending`, `mirrored` and `mirror_requeue` still work, even with `OMA_ACCEPT_SHADOW=0`.
+   `mirror_pending`, `mirror_body_unreadable`, `mirrored` and `mirror_requeue` still work, even with `OMA_ACCEPT_SHADOW=0`.
    Existing accepted rows remain payable through `owed` and `/api/verdict`, including after mirroring.
-3. Once the pending count is zero, set `SITE_ACCEPT_MIRROR=0` (for example,
+3. Once the pending count is zero (and any parked rows have been inspected/resolved), set `SITE_ACCEPT_MIRROR=0` (for example,
    `gh variable set SITE_ACCEPT_MIRROR --body 0`).
 
-Watch the count in the `oma-submissions` D1 database:
+Watch the counts in the `oma-submissions` D1 database:
 
 ```sql
-SELECT COUNT(*) AS mirror_pending FROM sub_accept WHERE mirror_state = 'pending';
+SELECT mirror_state, COUNT(*) AS n
+FROM sub_accept
+WHERE mirror_state IN ('pending', 'parked')
+GROUP BY mirror_state;
 ```
 
 The equivalent empty-work check is `POST https://lefttosolve.com/api/queue` with
 `{"action":"mirror_pending","after":0,"limit":1,"oidc":"<batch-pr.yml OIDC token>"}`.
-Drain is complete only when `files` is empty **and** `more` is `false`; `more=true` with an empty page is not drained.
+Drain is complete only when `files` is empty, `more` is `false`, **and** `parked` is `0`; `more=true` with an empty
+page means the next row's body is temporarily unreadable (and will park after `ACCEPT_MIRROR_PARK_TRIES` passes).
 Use a fresh token with audience `lefttosolve.com` from `batch-pr.yml` on `main`; an accept-lane key cannot do this.
 In that workflow's shell (`id-token: write`), this helper obtains a fresh token for each request:
 
@@ -89,28 +94,51 @@ queue '{"action":"mirror_pending","after":0,"limit":1}'
    proceeding. Then resume the drain for remaining rows and confirm the pending count reaches zero. A conflict is
    never resolved by reporting different bytes as mirrored or by deleting its acceptance/credit record.
 
-2. **One unreadable body blocks every later row.** The API returns the readable prefix of a page, then
-   `files:[]` with `more:true` at the blocked row. The job logs
-   `an empty page with more rows behind it: the site cannot serve the next row yet`; it may then say `nothing pending`,
-   even though the SQL pending count is nonzero. `blob_get_failed` in the Worker logs can identify a storage read
-   failure. The cursor stays before the unreadable row, so retries hit it again and later receipts cannot drain.
-   Identify the first pending row after the stalled cursor (replace `0` below with `$BC/mirror.cursor`, or the last
-   returned `seq`; use `0` for a drain check starting at the beginning):
+2. **Unreadable body parked after N passes.** When a row's body cannot be served, `mirror_pending` returns the
+   readable prefix, then `files:[]` with `more:true` and `blocked:{seq, acceptance}` for that row. Once per pass,
+   the mirror calls `mirror_body_unreadable` (with `park_after` from `ACCEPT_MIRROR_PARK_TRIES`, default 3, clamped
+   by the site to 1–20), incrementing `sub_accept.mirror_body_tries`. Once the counter reaches `park_after`, the site
+   sets `sub_accept.mirror_state = 'parked'` and `sub_accept.mirror_park_reason = 'body_unreadable'` without touching
+   `sub_queue` or any credit field, and the mirror immediately continues past it so later rows keep draining instead
+   of head-of-line blocking. Parked rows are never landed, credited, or requeued automatically.
+   A parked row is still accepted and unmirrored: it keeps holding its path (the desk's final holds and the path holds
+   stay on), and its credit fields are unchanged. The try count is not reset by a later readable pass, so tries from
+   separate outages add up; unpark resets it.
+
+   **How to see parked rows:**
+   - Check the `parked` count returned by `mirror_pending` (`queue '{"action":"mirror_pending","after":0,"limit":1}'`)
+     and the mirror's per-run summary log line (`accept-mirror: held_over_24h=<count> oldest_held_h=<hours> parked=<count>`).
+   - Query D1 directly (`blob_get_failed` in the Worker logs can identify the underlying storage read failure):
 
    ```sql
-   SELECT a.seq, a.path, a.sha256, b.store, b.size, length(b.content) AS stored_chars
+   SELECT a.seq, a.path, a.sha256, a.mirror_body_tries, a.mirror_park_reason, a.updated_at,
+          a.claim, a.hz_key_id, a.hz_seq, a.accepted_at,
+          b.store, b.size, length(b.content) AS stored_chars
    FROM sub_accept a JOIN sub_queue q ON q.seq = a.seq
    LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
-   WHERE a.mirror_state = 'pending' AND q.state = 'accepted' AND a.seq > 0
-   ORDER BY a.seq LIMIT 1;
+   WHERE a.mirror_state = 'parked' AND q.state = 'accepted'
+   ORDER BY a.seq;
    ```
 
-   Check that body's storage access: D1 content, the configured body bucket and its R2 fallback. Repair the binding
-   or storage failure, or restore the exact bytes from the original submission or a verified backup, checking they
-   match the accepted `sha256`. Retry `mirror_pending` at the same cursor and resume the mirror when the row is served.
-   If no verified copy is available, keep the drain incomplete and escalate that receipt to a maintainer for recovery;
-   the manual requeue loop below also stops at this body and cannot resolve it. Advancing the cursor, clearing the
-   pending state or declaring `files:[]` drained would hide an unresolved acceptance.
+   **How to unpark once the body is readable again (manual):**
+   Repair the storage binding or failure, or restore the exact bytes from the original submission or a verified backup,
+   checking they match the accepted `sha256`. Then reset the parked row back to pending in D1 so the mirror picks it
+   up again:
+
+   ```sql
+   UPDATE sub_accept SET mirror_state='pending', mirror_body_tries=0, mirror_park_reason=NULL WHERE seq=<seq> AND mirror_state='parked';
+   ```
+
+   (Running `UPDATE sub_accept SET mirror_state='pending', mirror_body_tries=0 WHERE seq=<seq>;` also unparks the row.)
+   Verify `mirror_pending` with `after` set to `<seq> - 1` and `limit:1` now serves the body, and let the mirror land it.
+
+   **If the body cannot be recovered (manual requeue by hand):**
+   Follow **all** prerequisites in [the manual requeue alternative](#manual-requeue-alternative) below (set
+   `SITE_ACCEPT_MIRROR=0`, wait for mirror runs to stop, finish landing recovery, settle promised payments). Then
+   unpark that single row in D1 (`UPDATE sub_accept SET mirror_state='pending', mirror_body_tries=0, mirror_park_reason=NULL WHERE seq=<seq> AND mirror_state='parked';`),
+   since `mirror_requeue` only acts on `mirror_state = 'pending'` and does not read the body, and send `mirror_requeue`
+   by hand with the exact `acceptance` identity from the D1 query above (`{"seq": ..., "claim": ..., "hzKeyId": ..., "hzSeq": ..., "acceptedAt": ...}`)
+   and a reason such as `body_unreadable: unrecoverable`. Check `updated: 1` before re-enabling the mirror.
 
 ### Manual requeue alternative
 
@@ -218,14 +246,14 @@ Before enabling credit or the mirror:
 
 ## Queue actions (app/api/queue; batch-pr.yml's OIDC token on main, like every lane action)
 
-Implemented in `app/api/queue/route.ts` (`lib/submitstore.ts` `mirrorPending`, `mirrored`, `mirrorRequeue`). All three actions
+Implemented in `app/api/queue/route.ts` (`lib/submitstore.ts` `mirrorPending`, `mirrorBodyUnreadable`, `mirrored`, `mirrorRequeue`). All four actions
 remain available with `OMA_ACCEPT_CREDIT=0`, even with `OMA_ACCEPT_SHADOW=0`, while the submissions binding is available
 and the kill switch is off.
 
 `mirror_pending {limit, after?}` (read only) returns:
 
 ```json
-{"ok": true, "more": false,
+{"ok": true, "more": false, "parked": 0,
  "files": [{"seq": 1, "path": "proofs/x.lean", "sha256": "<hex64>", "gitBlob": "<hex40>", "content": "<the file>",
             "acceptedAt": "2026-12-18T20:00:00.000Z", "envCommit": "<hex40 or null>",
             "acceptance": {"seq": 1, "claim": "<claim or null>", "hzKeyId": "<key or null>", "hzSeq": 12,
@@ -234,12 +262,21 @@ and the kill switch is off.
 ```
 
 - Rows are accepted receipts with `mirror_state = 'pending'`, in ascending `seq` order, with `seq > after`.
+  Rows with `mirror_state = 'parked'` are skipped and counted in `parked`.
 - The site returns at most `limit` rows (`limit` is capped at 2000; default 200) and stays within its own byte cap.
-  `more: true` means more rows remain. A row whose body cannot be served yet ends the page there (`more: true`), so a
-  page can be empty while `more` is true; the tool then stops this round and the next run tries again.
+  `more: true` means more rows remain. A row whose body cannot be served yet ends the page there (`more: true`,
+  `blocked: {"seq": ..., "acceptance": {...}}`), so a page can be empty while `more` is true; the tool then calls
+  `mirror_body_unreadable` once per pass for that row, continuing past it once parked or ending the round otherwise.
 - `envCommit` is the receipt's environment commit; the tool takes the one inside the signed record first.
 - `content` is served the same way as a claim's `content`, from the files' bucket.
 - `git_blob` is accepted as a synonym of `gitBlob`.
+
+`mirror_body_unreadable {seqs: [seq], acceptances: [acceptance], park_after?}` returns `{ok, tries, parked}`.
+Echo the single blocked `acceptance` object from `mirror_pending`; `park_after` (default 3, from `ACCEPT_MIRROR_PARK_TRIES`)
+is clamped to 1–20 by the site. Only a matching `accepted`/`pending` row changes: `sub_accept.mirror_body_tries`
+increments by 1, and once it reaches `park_after` the site sets `sub_accept.mirror_state = 'parked'` and
+`sub_accept.mirror_park_reason = 'body_unreadable'`. It never touches `sub_queue` or any credit field. Authentication
+and kill-switch gating are identical to `mirrored` and `mirror_requeue`.
 
 `mirrored {seqs, mirror_sha, already?, lagSeconds}` returns `{ok, updated}`. It records that the bytes of those
 receipts are on main in `mirror_sha` (40 hex) and sets `mirror_state = 'done'` and `mirror_at`. `seqs` holds 1 to 2000
@@ -256,7 +293,7 @@ string of at most 240 characters. Legacy nullable identity fields are compared e
 Only matching `accepted`/`pending` rows change. Authentication is identical to `mirrored`:
 `batch-pr.yml` OIDC is allowed; an accept-lane bearer key alone cannot call either action.
 
-**Kill switch.** The site refuses all three actions with HTTP 409:
+**Kill switch.** The site refuses all four actions with HTTP 409:
 
 - `accept_killed` when `OMA_ACCEPT_KILL` is `1` or the D1 kill row (`sub_meta 'accept_kill'`, set by a re-check
   mismatch) is present;
@@ -293,7 +330,9 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      so the next pass reads those rows again; so does a round that fails or is stopped.
    - The byte cap reached at the first row of a later page takes nothing of that page and keeps the cursor past the
      rows read (it never goes back to 0 there).
-   - An empty page with `more: true` (a row the site cannot serve yet) ends the round and keeps the cursor.
+   - An empty page with `more: true` and `blocked` calls `mirror_body_unreadable` once per pass for that row
+     (`ACCEPT_MIRROR_PARK_TRIES`, default 3); if the site parks it, paging continues past it, otherwise the round ends
+     and keeps the cursor.
 2. **Check.** It checks every row against the bytes served. The receipt record's counter must match
    `acceptance.hzSeq`, with the key and claim binding above; `path`, `verdict == "accepted"`,
    `sha256` and `git_blob` must match. The row's own `sha256` and `gitBlob` must match too. The Ed25519 signature over
@@ -363,7 +402,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      Keep `$BC`/workspace across passes for the cursor, compare results, job-local scheduling/skip state and successfully fetched
      env trees; start a new job with a fresh `$BC` and use only one mirror writer per workspace.
      Each enabled run emits one summary line, including runs with no holds:
-     `accept-mirror: held_over_24h=<count> oldest_held_h=<hours>`. It covers distinct basis-held rows observed
+     `accept-mirror: held_over_24h=<count> oldest_held_h=<hours> parked=<count>`. It covers distinct basis-held rows observed
      in that run, deduplicated across rounds and retries; a later successful basis check removes the hold.
      Ages come from the row's `acceptedAt`, not first observation. The count uses ages strictly over 24 hours;
      oldest age is rounded down to whole hours (0 with no known age). Invalid/missing/future dates contribute

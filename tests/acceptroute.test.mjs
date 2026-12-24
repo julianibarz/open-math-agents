@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { D1SubmitStore } from "../lib/submitstore.ts";
-import { ACCEPT_SCHEMA, resetAcceptSchema, resetAcceptUnmirrored, ACCEPT_CREDIT_ARM_MS } from "../lib/acceptshadow.ts";
+import { ACCEPT_SCHEMA, resetAcceptSchema, resetAcceptUnmirrored, ACCEPT_CREDIT_ARM_MS, acceptUnmirroredExist } from "../lib/acceptshadow.ts";
 
 function d1(db) {
   const mk = (sql, args) => ({
@@ -84,7 +84,7 @@ test("every switch off: the accept actions answer 404 and nothing is written; ow
     assert.equal((await post(b))[0], 404, b.action);
   }
   // (the mirror's actions: the credit is off, the tool's own refusal)
-  for (const b of [{ action: "mirrored", oidc: "good", seqs: [5], mirror_sha: "a".repeat(40) }, { action: "mirror_pending", oidc: "good", limit: 10 }, { action: "mirror_requeue", oidc: "good" }]) {
+  for (const b of [{ action: "mirrored", oidc: "good", seqs: [5], mirror_sha: "a".repeat(40) }, { action: "mirror_pending", oidc: "good", limit: 10 }, { action: "mirror_requeue", oidc: "good" }, { action: "mirror_body_unreadable", oidc: "good" }]) {
     assert.deepEqual(await post(b), [409, { error: "accept_credit_off" }], b.action);
   }
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'sub_accept'").get().n, 0, "no table made");
@@ -114,11 +114,11 @@ test("the kill switch refuses every accept write and the mirror; credit off stil
   const [s1, a1] = await post(accept);
   assert.deepEqual([s1, a1.ok, a1.shadow, a1.results[0].wouldCredit], [200, true, true, false]);
   assert.deepEqual(await post(mirrored), [200, { ok: true, updated: 0 }]);
-  assert.deepEqual(await post(pending), [200, { ok: true, more: false, files: [] }]);
+  assert.deepEqual(await post(pending), [200, { ok: true, more: false, files: [], parked: 0 }]);
   // credit on: the mirror answers (nothing pending; a report of a row not pending changes nothing)
   globalThis.__acc = acc(dbx, { credit: true });
-  assert.deepEqual(await post(pending), [200, { ok: true, more: false, files: [] }]);
-  assert.deepEqual(await post({ ...pending, after: 3 }), [200, { ok: true, more: false, files: [] }]);
+  assert.deepEqual(await post(pending), [200, { ok: true, more: false, files: [], parked: 0 }]);
+  assert.deepEqual(await post({ ...pending, after: 3 }), [200, { ok: true, more: false, files: [], parked: 0 }]);
   assert.equal((await post({ ...pending, after: -1 }))[0], 400);
   assert.deepEqual(await post(mirrored), [200, { ok: true, updated: 0 }]);
   assert.equal((await post({ ...mirrored, mirror_sha: "x" }))[0], 400);
@@ -237,7 +237,7 @@ test("C3: the PR ingester's pr-ingest.yml@main token is taken for pr_ledger_put 
   const before = db.prepare("SELECT (SELECT COUNT(*) FROM sub_queue WHERE state = 'claimed') AS q, (SELECT COUNT(*) FROM sqlite_master) AS t").get();
   const others = [accept, { action: "recheck", results: [{ seq: 5, match: false }] }, { action: "accept_summary" }, { action: "owed" },
     { action: "claim", claim: "cINGEST0001" }, { action: "renew", claim: "cROUTE00001" }, { action: "report", claim: "cROUTE00001", results: [] },
-    { action: "mirror_pending", limit: 10 }, { action: "mirrored", seqs: [5], mirror_sha: "a".repeat(40) }, { action: "mirror_requeue" }, { action: "main_state" }];
+    { action: "mirror_pending", limit: 10 }, { action: "mirrored", seqs: [5], mirror_sha: "a".repeat(40) }, { action: "mirror_requeue" }, { action: "mirror_body_unreadable" }, { action: "main_state" }];
   for (const b of others) {
     globalThis.__allowed = [];
     assert.deepEqual(await post({ ...b, oidc: "ingest" }), [401, { error: "unauthorized" }], `${b.action}: the ingester's token refused`);
@@ -412,7 +412,7 @@ for (const action of ["mirrored", "mirror_requeue"]) test(`both acceptance flags
   db.exec("DELETE FROM sub_meta WHERE k = 'accept_kill'");
   assert.deepEqual(await post(report), [200, { ok: true, updated: 1 }]);
   assert.deepEqual(await post(report), [200, { ok: true, updated: 0 }]);
-  assert.deepEqual(await post({ action: "mirror_pending", after: 0 }), [200, { ok: true, more: false, files: [] }]);
+  assert.deepEqual(await post({ action: "mirror_pending", after: 0 }), [200, { ok: true, more: false, files: [], parked: 0 }]);
   assert.equal(db.prepare("SELECT COUNT(*) AS mirror_pending FROM sub_accept WHERE mirror_state = 'pending'").get().mirror_pending, 0);
   assert.equal(db.prepare("SELECT credit FROM sub_queue WHERE seq = 5").get().credit, "owed");
   if (action === "mirror_requeue") {
@@ -422,4 +422,131 @@ for (const action of ["mirrored", "mirror_requeue"]) test(`both acceptance flags
     assert.deepEqual((await post({ action: "owed" }))[1].files.map(x => x.seq), [5], "mirror completion does not strand owed points");
     assert.deepEqual(await post({ action: "credit", results: [{ seq: 5, credit: "ok" }] }), [200, { ok: true, updated: 1 }]);
   }
+});
+
+test("mirror_body_unreadable parks bad body after 3 tries, unblocks good rows, preserves sub_queue and credit fields, and clamps park_after", async t => {
+  const { db, dbx } = await setup(); t.after(() => db.close());
+  const { POST } = await import("../app/api/queue/route.ts");
+  const post = async (b) => {
+    const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) }));
+    return [r.status, await r.json()];
+  };
+  // Pre-existing sub_accept without the new mirror-only columns gets upgraded on first mirror action.
+  for (const q of ACCEPT_SCHEMA) db.exec(q);
+  globalThis.__acc = null;
+  globalThis.__hold = { db: dbx, credit: false, kill: false };
+  const addRow = (seq, path, body, credit, creditDue, creditedAt) => {
+    const sha = String(seq).padStart(64, "0"), blob = String(seq).padStart(40, "0");
+    const env = "e".repeat(40);
+    db.prepare("INSERT INTO sub_receipts VALUES (?, ?, 'alice', ?, ?, ?, 'sub1', 'd', 'p', 'h')").run(seq, ISO(-86_400_000 + seq), path, blob, sha);
+    db.prepare("INSERT INTO sub_queue (seq, submission, state, claim, claim_until, landed_at, credit, credit_due, updated_at) VALUES (?, 'sub1', 'accepted', ?, NULL, ?, ?, ?, ?)")
+      .run(seq, `cPARK000${seq}`, ISO(0), credit, creditDue, ISO(0));
+    if (body !== null) db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, ?, ?)").run(sha, blob, body.length, body);
+    db.prepare(`INSERT INTO sub_accept (seq, claim, path, sha256, git_blob, env_commit, hz_key_id, hz_seq, key_id, sig_ok, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state, credited_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'prod-key', ?, 'prod-key', 1, ?, ?, 1, 1, 'pending', ?)`).run(seq, `cPARK000${seq}`, path, sha, blob, env, 1000 + seq, ISO(0), ISO(0), creditedAt);
+  };
+  await post({ action: "mirror_pending", oidc: "good", limit: 1 });
+  // Good row (10), bad body row (11), good row (12); seq 11 already paid ('ok') so it is never owed.
+  addRow(10, "proofs/good1.lean", "theorem g1 : True := trivial\n", "ok", null, ISO(0));
+  addRow(11, "proofs/bad.lean", null, "ok", null, ISO(0));
+  addRow(12, "proofs/good2.lean", "theorem g2 : True := trivial\n", "ok", null, ISO(0));
+  const id11 = { seq: 11, claim: "cPARK00011", hzKeyId: "prod-key", hzSeq: 1011, acceptedAt: ISO(0) };
+  const badSubQueue = () => JSON.stringify(db.prepare("SELECT * FROM sub_queue WHERE seq = 11").get());
+  const badCredit = () => JSON.stringify(db.prepare("SELECT q.credit, q.credit_due, a.credited_at, a.would_credit, a.would_credit_sans_ledger FROM sub_queue q JOIN sub_accept a USING (seq) WHERE q.seq = 11").get());
+  const queueBefore = badSubQueue(), creditBefore = badCredit();
+
+  // mirror_pending is read-only: returns prefix [10] and blocked {seq: 11, acceptance}; after=10 returns empty with blocked.
+  const [st0, p0] = await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 });
+  assert.deepEqual([st0, p0.more, p0.parked, p0.files.map(x => x.seq), p0.blocked], [200, true, 0, [10], { seq: 11, acceptance: id11 }]);
+  const [st1, p1] = await post({ action: "mirror_pending", oidc: "good", after: 10, limit: 10 });
+  assert.deepEqual([st1, p1.more, p1.parked, p1.files, p1.blocked], [200, true, 0, [], { seq: 11, acceptance: id11 }]);
+  assert.equal(db.prepare("SELECT mirror_body_tries FROM sub_accept WHERE seq = 11").get().mirror_body_tries, 0, "mirror_pending is read-only");
+
+  // Auth, validation, kill switches, and identity checks match mirror_requeue.
+  const req11 = { action: "mirror_body_unreadable", oidc: "good", seqs: [11], acceptances: [id11], park_after: 3 };
+  for (const oidc of [undefined, "bad", "ingest", "merger"]) assert.deepEqual(await post({ ...req11, oidc }), [401, { error: "unauthorized" }]);
+  for (const bad of [{ seqs: [] }, { seqs: [11, 12], acceptances: [id11, { ...id11, seq: 12 }] }, { acceptances: [] }, { acceptances: [{ ...id11, seq: 12 }] }, { acceptances: undefined }]) {
+    assert.equal((await post({ ...req11, ...bad }))[0], 400);
+  }
+  globalThis.__hold.kill = true;
+  assert.deepEqual(await post(req11), [409, { error: "accept_killed" }]);
+  globalThis.__hold.kill = false;
+  db.exec("INSERT INTO sub_meta (k, v) VALUES ('accept_kill', 'stop')");
+  assert.deepEqual(await post(req11), [409, { error: "accept_killed" }]);
+  db.exec("DELETE FROM sub_meta WHERE k = 'accept_kill'");
+  for (const wrong of [{ claim: "other" }, { hzKeyId: "other" }, { hzSeq: 999 }, { acceptedAt: ISO(1) }]) {
+    assert.deepEqual(await post({ ...req11, acceptances: [{ ...id11, ...wrong }] }), [200, { ok: true, tries: 0, parked: false }]);
+    assert.equal(db.prepare("SELECT mirror_body_tries FROM sub_accept WHERE seq = 11").get().mirror_body_tries, 0);
+  }
+
+  // 3 calls park seq 11; mirror_pending then returns every good row and reports parked=1.
+  assert.deepEqual(await post(req11), [200, { ok: true, tries: 1, parked: false }]);
+  assert.equal(db.prepare("SELECT mirror_state FROM sub_accept WHERE seq = 11").get().mirror_state, "pending");
+  assert.deepEqual(await post(req11), [200, { ok: true, tries: 2, parked: false }]);
+  assert.equal(db.prepare("SELECT mirror_state FROM sub_accept WHERE seq = 11").get().mirror_state, "pending");
+  assert.deepEqual(await post(req11), [200, { ok: true, tries: 3, parked: true }]);
+  assert.deepEqual({ ...db.prepare("SELECT mirror_state, mirror_body_tries, mirror_park_reason FROM sub_accept WHERE seq = 11").get() },
+    { mirror_state: "parked", mirror_body_tries: 3, mirror_park_reason: "body_unreadable" });
+  // Idempotent once parked: does not increment past 3.
+  assert.deepEqual(await post(req11), [200, { ok: true, tries: 3, parked: true }]);
+  assert.equal(db.prepare("SELECT mirror_body_tries FROM sub_accept WHERE seq = 11").get().mirror_body_tries, 3);
+
+  const [st2, p2] = await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 });
+  assert.deepEqual([st2, p2.more, p2.parked, p2.files.map(x => x.seq), p2.blocked], [200, false, 1, [10, 12], undefined]);
+  const [st3, p3] = await post({ action: "mirror_pending", oidc: "good", after: 10, limit: 10 });
+  assert.deepEqual([st3, p3.more, p3.parked, p3.files.map(x => x.seq), p3.blocked], [200, false, 1, [12], undefined]);
+
+  // Parked row's sub_queue row and credit fields are byte-identical; never appears in owed, never landed, never requeued.
+  assert.equal(badSubQueue(), queueBefore, "sub_queue row byte-identical");
+  assert.equal(badCredit(), creditBefore, "credit fields byte-identical");
+  assert.deepEqual(await post({ action: "owed", oidc: "good" }), [200, { ok: true, files: [] }]);
+  assert.deepEqual(await post({ action: "mirrored", oidc: "good", seqs: [11], mirror_sha: "f".repeat(40) }), [200, { ok: true, updated: 0 }]);
+  assert.deepEqual(await post({ action: "mirror_requeue", oidc: "good", seqs: [11], acceptances: [id11], reason: "test" }), [200, { ok: true, updated: 0 }]);
+  assert.deepEqual(await globalThis.__store.claim(10, 10000, "cCLAIM0001", 600, NOW, ISO(1000)), []);
+  assert.equal(db.prepare("SELECT mirror_state FROM sub_accept WHERE seq = 11").get().mirror_state, "parked");
+  // A parked row is still accepted and unmirrored: it keeps holding its path, and keeps the holds on.
+  const fh = await globalThis.__store.deskFinalHolds(true);
+  assert.ok(fh.holds.get("proofs/bad.lean")?.accepted, "parked row still holds its path");
+  db.exec("UPDATE sub_accept SET mirror_state = 'done' WHERE seq IN (10, 12)");
+  resetAcceptUnmirrored();
+  assert.equal(await acceptUnmirroredExist(dbx), true, "a parked row alone keeps the holds on");
+  db.exec("UPDATE sub_accept SET mirror_state = 'pending' WHERE seq IN (10, 12)");
+  resetAcceptUnmirrored();
+
+  // Partial index sub_accept_mirror_parked serves the parked count without scanning sub_accept.
+  const plan = db.prepare("EXPLAIN QUERY PLAN SELECT COUNT(*) AS n FROM sub_accept WHERE mirror_state = 'parked'").all().map(x => x.detail);
+  assert.ok(plan.some(d => /sub_accept_mirror_parked/.test(d)), plan.join(" | "));
+
+  // Manual unpark SQL restores the row once its body is readable again.
+  db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, 29, 'theorem b11 : True := trivial\n')").run("11".padStart(64, "0"), "11".padStart(40, "0"));
+  db.exec("UPDATE sub_accept SET mirror_state='pending', mirror_body_tries=0, mirror_park_reason=NULL WHERE seq=11 AND mirror_state='parked'");
+  const [st4, p4] = await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 });
+  assert.deepEqual([st4, p4.more, p4.parked, p4.files.map(x => x.seq), p4.blocked], [200, false, 0, [10, 11, 12], undefined]);
+
+  // Knob clamp: park_after <= 0 clamps to 1; park_after > 20 clamps to 20; invalid/absent defaults to 3.
+  addRow(20, "proofs/clamp_lo.lean", null, null, null, null);
+  const id20 = { seq: 20, claim: "cPARK00020", hzKeyId: "prod-key", hzSeq: 1020, acceptedAt: ISO(0) };
+  const q20Before = JSON.stringify(db.prepare("SELECT * FROM sub_queue WHERE seq = 20").get());
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [20], acceptances: [id20], park_after: 0 }), [200, { ok: true, tries: 1, parked: true }]);
+  assert.equal(JSON.stringify(db.prepare("SELECT * FROM sub_queue WHERE seq = 20").get()), q20Before);
+  assert.deepEqual(await post({ action: "owed", oidc: "good" }), [200, { ok: true, files: [] }]);
+
+  addRow(21, "proofs/clamp_neg.lean", null, null, null, null);
+  const id21 = { seq: 21, claim: "cPARK00021", hzKeyId: "prod-key", hzSeq: 1021, acceptedAt: ISO(0) };
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [21], acceptances: [id21], park_after: -7 }), [200, { ok: true, tries: 1, parked: true }]);
+
+  addRow(22, "proofs/clamp_hi.lean", null, null, null, null);
+  const id22 = { seq: 22, claim: "cPARK00022", hzKeyId: "prod-key", hzSeq: 1022, acceptedAt: ISO(0) };
+  for (let i = 1; i < 20; i++) {
+    assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [22], acceptances: [id22], park_after: 99 }), [200, { ok: true, tries: i, parked: false }]);
+  }
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [22], acceptances: [id22], park_after: 99 }), [200, { ok: true, tries: 20, parked: true }]);
+
+  addRow(23, "proofs/clamp_def.lean", null, null, null, null);
+  const id23 = { seq: 23, claim: "cPARK00023", hzKeyId: "prod-key", hzSeq: 1023, acceptedAt: ISO(0) };
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [23], acceptances: [id23] }), [200, { ok: true, tries: 1, parked: false }]);
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [23], acceptances: [id23], park_after: "bad" }), [200, { ok: true, tries: 2, parked: false }]);
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [23], acceptances: [id23], park_after: null }), [200, { ok: true, tries: 3, parked: true }]);
+  assert.equal((await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 }))[1].parked, 4);
+  globalThis.__hold = undefined;
 });

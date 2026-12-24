@@ -299,10 +299,77 @@ class H(BaseHTTPRequestHandler):
             if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
             done = {int(x) for x in read("mirrored.done", "").split()}
             requeued = json.loads(read("mirror_identities.done", "[]"))
+            park_state = json.loads(read("mirror_parked.json", '{"tries":{},"parked":[]}'))
+            parked_set = set(park_state.get("parked", []))
+            unreadable = {int(x) for x in read("mirror_unreadable", "").split() if x.isdigit()}
             # (a row that is no object: served as it is, first, to test the tool's parse)
-            rows = sorted((r for r in json.loads(read("mirror_pending.json", "[]")) if not isinstance(r, dict) or (r["seq"] not in done and r.get("acceptance") not in requeued and r["seq"] > int(b.get("after") or 0))), key=lambda r: r["seq"] if isinstance(r, dict) else 0)
+            rows = sorted((r for r in json.loads(read("mirror_pending.json", "[]"))
+                           if not isinstance(r, dict) or (r["seq"] not in done and r["seq"] not in parked_set and r.get("acceptance") not in requeued and r["seq"] > int(b.get("after") or 0))),
+                          key=lambda r: r["seq"] if isinstance(r, dict) else 0)
             lim = max(1, int(b.get("limit") or 100))
-            return self.send(200, {"ok": True, "files": rows[:lim], **({"more": True} if len(rows) > lim else {})})
+            out, more, blocked = [], len(rows) > lim, None
+            for r in rows[:lim]:
+                if isinstance(r, dict) and (r["seq"] in unreadable or r.get("unreadable") is True):
+                    more = True
+                    blocked = {"seq": r["seq"], "acceptance": r.get("acceptance")}
+                    break
+                out.append(r)
+            resp = {"ok": True, "files": out, "parked": len(parked_set)}
+            if more: resp["more"] = True
+            if blocked is not None: resp["blocked"] = blocked
+            return self.send(200, resp)
+        if a == "mirror_body_unreadable":
+            if os.path.exists(os.path.join(D, "mirror_off")): return self.send(404, {"error": "mirror_disabled"})
+            if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
+            identities = b.get("acceptances")
+            seqs = b.get("seqs")
+            safe_int = lambda x: type(x) in (int, float) and abs(x) <= 9007199254740991 and x == int(x)
+            nullable_text = lambda x: x is None or isinstance(x, str) and len(x) <= 128
+            if (not isinstance(seqs, list) or len(seqs) != 1 or not (safe_int(seqs[0]) and seqs[0] > 0)
+                or not isinstance(identities, list) or len(identities) != 1
+                or not isinstance(identities[0], dict) or set(("seq", "claim", "hzKeyId", "hzSeq", "acceptedAt")) - identities[0].keys()
+                or not safe_int(identities[0]["seq"]) or identities[0]["seq"] != seqs[0]
+                or not nullable_text(identities[0]["claim"]) or not nullable_text(identities[0]["hzKeyId"])
+                or not (identities[0]["hzSeq"] is None or safe_int(identities[0]["hzSeq"]))
+                or not isinstance(identities[0]["acceptedAt"], str) or not 1 <= len(identities[0]["acceptedAt"]) <= 40):
+                return self.send(400, {"error": "bad_request"})
+            raw_pa = b.get("park_after", 3)
+            if raw_pa is None: raw_pa = 3
+            if isinstance(raw_pa, bool) or isinstance(raw_pa, (list, dict)) or raw_pa == "":
+                park_after = 3
+            else:
+                try:
+                    fpa = float(raw_pa)
+                    park_after = min(20, max(1, int(fpa))) if fpa == fpa and abs(fpa) != float("inf") else 3
+                except (TypeError, ValueError):
+                    park_after = 3
+            if os.path.exists(os.path.join(D, "mirror_body_unreadable_fail")): return self.send(503, {"error": "unavailable"})
+            identity = {k: identities[0][k] for k in ("seq", "claim", "hzKeyId", "hzSeq", "acceptedAt")}
+            seq = int(seqs[0])
+            current = json.loads(read("mirror_pending.json", "[]"))
+            completed = json.loads(read("mirror_identities.done", "[]"))
+            landed = {int(x) for x in read("mirrored.done", "").split()}
+            park_state = json.loads(read("mirror_parked.json", '{"tries":{},"parked":[],"reasons":{}}'))
+            parked_list = list(park_state.get("parked", []))
+            tries_map = dict(park_state.get("tries", {}))
+            reasons_map = dict(park_state.get("reasons", {}))
+            matches = (identity not in completed and seq not in landed and
+                       any(isinstance(r, dict) and r.get("acceptance") == identity for r in current))
+            if not matches:
+                tries, parked = 0, False
+            elif seq in parked_list:
+                tries, parked = int(tries_map.get(str(seq), 0)), True
+            else:
+                tries = int(tries_map.get(str(seq), 0)) + 1
+                tries_map[str(seq)] = tries
+                parked = tries >= park_after
+                if parked:
+                    parked_list.append(seq)
+                    reasons_map[str(seq)] = "body_unreadable"
+                with open(os.path.join(D, "mirror_parked.json"), "w") as f:
+                    json.dump({"tries": tries_map, "parked": parked_list, "reasons": reasons_map}, f)
+            log("mirror_body_unreadable.log", {"seq": seq, "acceptance": identity, "park_after": park_after, "tries": tries, "parked": parked})
+            return self.send(200, {"ok": True, "tries": tries, "parked": parked})
         if a == "mirror_requeue":
             if os.path.exists(os.path.join(D, "mirror_off")): return self.send(404, {"error": "mirror_disabled"})
             if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
@@ -325,9 +392,10 @@ class H(BaseHTTPRequestHandler):
             current = json.loads(read("mirror_pending.json", "[]"))
             completed = json.loads(read("mirror_identities.done", "[]"))
             landed = {int(x) for x in read("mirrored.done", "").split()}
+            parked_set = set(json.loads(read("mirror_parked.json", '{"parked":[]}')).get("parked", []))
             matching = []
             for x in identities:
-                if x not in matching and x not in completed and x["seq"] not in landed and any(isinstance(r, dict) and r.get("acceptance") == x for r in current): matching.append(x)
+                if x not in matching and x not in completed and x["seq"] not in landed and x["seq"] not in parked_set and any(isinstance(r, dict) and r.get("acceptance") == x for r in current): matching.append(x)
             if os.path.exists(os.path.join(D, "mirror_requeue_fail")): return self.send(503, {"error": "unavailable"})
             seqs = [x["seq"] for x in matching]
             with open(os.path.join(D, "mirror_identities.done"), "w") as f: json.dump(completed + matching, f)
