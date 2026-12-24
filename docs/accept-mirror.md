@@ -224,6 +224,19 @@ landings) to guard against operator mistakes. That guard is not implemented; the
 
 ## Known issues
 
+- (P1, FINAL off while draining; last-round review, not fixed) Turning `OMA_ACCEPT_CREDIT` off (or `OMA_ACCEPT_CREDIT_FINAL` on)
+  while an at-acceptance credited row is swept but not yet mirrored: `lib/accountmail.ts` gates on
+  `acceptCreditAtAcceptance()`, so the mail reads `CREDITED_MIRROR_SQL`, skips the row while `mirror_state` is
+  pending, and the handle's cursor passes its `sub_queue.updated_at`; the later mirror does not touch `updated_at`, so
+  that proof's email is never sent. Fix: gate the mail on `!acceptCreditFinal()` and bump `updated_at` when a row
+  credited at acceptance is mirrored.
+- (P1, FINAL off while draining; last-round review, not fixed) With `OMA_ACCEPT_CREDIT` 1 -> 0 and FINAL off, the
+  displays switch to the final-at-mirror view for rows still draining: `/account/work` (`lib/work.ts` MINE/HOURS
+  mirror SQL) shows credited rows as "checked, waiting to land", `scanCounts` hides their owed/ok counts while `owed()`
+  pays them, and `/r/<seq>` and `/api/desk/taken` show them as waiting. Credit itself is paid; the views are wrong
+  until each row mirrors. Fix: drive these views by the row's persisted provenance (`sub_accept.credited_at`), not
+  the current switches.
+
 - (P1, pre-existing) Deleting a credited path and then landing an ordinary added-file receipt on that path
   can award a second solve: reproduced on main `f52460a` and base `352f62b` with FINAL off, and here with
   FINAL off or on. Ordinary `landed` rows are
