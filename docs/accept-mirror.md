@@ -31,10 +31,10 @@ A newer acceptance must receive its own recheck. A successful report removes the
 policy (`lib/acceptshadow.ts` explicitly forbids one). On this branch a requeued row keeps its points,
 including while it waits to be checked again. Requeue preserves `credit`, `would_credit`, `would_credit_sans_ledger`, `credit_due`,
 `landed_at`, `landed_sha`, the credit audit (`sub_accept_double`) and any points already granted.
-The existing `owed()` and `credit()` state gates select only `accepted`/`landed`, and the verdict gate
-refuses queued rows: after requeue an unpaid credit label remains stored but is no longer swept or
-finalized while queued. Already-granted credit is not clawed back; credit already in flight may have
-been granted before the transition. Any later claim/landing follows main's existing behavior.
+`owed()` selects only `accepted`/`landed`, and the verdict gate refuses uncredited queued rows:
+after requeue an unpaid credit label remains stored but is no longer swept while queued.
+`credit()` still records an in-flight award's late `ok` against a retained credit label. Already-granted
+credit is not clawed back or awarded again on a later acceptance/landing.
 The other team must decide whether a different policy is wanted; this port adds none of the
 credit-final-at-mirror changes.
 
@@ -47,17 +47,14 @@ From the ON-fix r2 reviews (fresh Codex LGTM, Neon LGTM; no content, wrong-skip 
 - (P2, Codex) `credit_owed` in the summary (lib/submitstore.ts ~2978) still counts requeued/rejected rows whose
   preserved `credit='owed'` label `owed()` excludes; separate those labels from the payable backlog.
 
-From the round-2 confirm of 4abc0d6 (Codex LGTM; Neon CHANGES 2; last round, not fixed here):
-- (wrong credit, Neon) `ledger-status`'s last-hour `credited`/`would_credit` (lib/ledgerstatus.ts:251-256) treat any
-  `sub_queue.credit IS NOT NULL` as acceptance credit, so a receipt refused at acceptance (or evaluated in shadow
-  mode) that later lands through a normal lane is counted as credited. Display counters only; no award changes.
-  Fix: count retained acceptance credit only for rows whose sub_accept row was credited (would_credit = 1 at
-  acceptance, or a `mirror:` requeue of such a row), not any queue credit.
-- (wrong credit, Neon) a `--sweep` that awards an accepted receipt via `/api/verdict` and posts `credit: "ok"` later
-  in the batch can race `mirror_requeue`: `store.credit` (lib/submitstore.ts:2719-2721) requires state
-  `landed`/`accepted`, so the `ok` is dropped for the now-`queued` row, and a later re-acceptance or landing can award
-  it again. Fix: in `store.credit`, also record `ok` for a row that still holds a credit label
-  (`state IN ('landed','accepted') OR (? = 'ok' AND credit IS NOT NULL)`, and `credit IS NULL OR credit != 'ok'`).
+## Fixed after round 2
+
+From the round-2 confirm of 4abc0d6 (Codex LGTM; Neon CHANGES 2):
+- Ledger-status counts retained acceptance credit using durable `sub_accept.credited_at`, preserved through requeue
+  and recheck; normal-lane credit cannot inflate it (`lib/ledgerstatus.ts:251`). The timestamp is written at acceptance
+  (`lib/submitstore.ts:2615`) and backfilled for existing mirror rows (`lib/acceptshadow.ts:553`).
+- A sweep's delayed `credit: "ok"` now records an award against a retained credit label after requeue, preventing a
+  second award on either re-acceptance or landing (`lib/submitstore.ts:2722`).
 
 ## Go-live preconditions
 
