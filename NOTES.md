@@ -304,3 +304,25 @@ Offline checks used `GIT_NO_LAZY_FETCH=1`, file-only Git transport, and disabled
 Not run: Linux runtime validation, PostgreSQL-backed tests, excluded HTTPS-server tests, or live service integration. Open questions: none for these fixes; other review items remain outside scope.
 
 No network access, installation, commit, push, or PR creation. An eventual `[infra]` PR needs maintainer/manual merge.
+
+---
+
+Round-3 P1 fix on `claude/tenx-publisher-on-fixes`, based on `d23199a`.
+
+Files changed:
+
+- `tools/writer_publish.py`: removes process-wide `Popen` patching from serial checks. The serial claim stays non-inheritable through Python's default `open()` behavior; bounded synchronous child cleanup, including reset process-group kill/wait, is preserved. The remaining production `_prepare_processes` call is in `_pool_init` inside a separately spawned worker process; worker behavior is unchanged.
+- `tests/test_writer_prepare_pool.py`: adds a real background-thread `sleep` regression. It verifies the claim is held and non-inheritable, then confirms a sync failure releases the slot and the next check reacquires it successfully while the child remains alive, even with `close_fds=False`. This regression failed against the original code and passes with the fix.
+- `NOTES.md`: this report.
+
+Switches/defaults: no new switch. The fix remains behind `OMA_PUBLISHER_MIRROR=1`, OFF when unset or `0`.
+
+Offline checks used `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=file`, and `OMA_TEST_HANDOFF_DB=0`:
+
+- `python3 -B -I tests/test_writer_prepare_pool.py -v`: **16 passed**, zero failures/errors (17.773 seconds).
+- `python3 -B -I tests/run_publisher_offline.py`: **185 passed, 74 skipped**, zero failures/errors (259 tests, 194.054 seconds); five HTTPS-server tests excluded.
+- Python syntax checks for both changed Python files and `git diff --check`: **passed**.
+
+Not run: Linux runtime validation, PostgreSQL-backed tests, excluded HTTPS-server tests, or live service integration. Open questions: none for this narrow fix. Diff stat: **3 files changed, 75 insertions(+), 19 deletions(-)**.
+
+No network access, installation, commit, push, or PR creation. An eventual `[infra]` PR needs maintainer/manual merge.

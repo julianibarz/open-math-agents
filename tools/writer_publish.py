@@ -1865,7 +1865,7 @@ _WORKTREE_PROCESSES = None
 
 @contextmanager
 def _prepare_processes(claim):
-    """Keep slot ownership in children too, and serialize spawning with shutdown."""
+    """In a spawned pool worker only, keep claims in children and fence shutdown."""
     original, gate, children = subprocess.Popen, threading.Lock(), set()
 
     class OwnedProcess(original):
@@ -1967,6 +1967,7 @@ class PreparePool:
         try:
             if self.serial_claim is None:
                 path.parent.mkdir(parents=True, exist_ok=True)
+                # open() keeps this fd non-inheritable, including across heartbeat spawns.
                 claim = (path.parent / 'claim.lock').open('a')
                 try:
                     fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1974,24 +1975,20 @@ class PreparePool:
                     claim.close()
                     raise
                 self.serial_claim = claim
-            with _prepare_processes(self.serial_claim) as (gate, children):
-                if self.serial_slot is None:
-                    # The claim (also inherited by children) fences the old
-                    # owner. Remove the checkout so prepare_worktree must rebuild
-                    # it and prune its old metadata, including any index.lock.
-                    with gate:
-                        if any(child.poll() is None for child in children):
-                            raise OSError('prepare slot still has a live child')
-                        if path.exists():
-                            shutil.rmtree(path)
-                    self.serial_slot = prepare_worktree(self.repo, path, main)
-                results = []
-                for row in rows:
-                    # Let sync failures invalidate the slot instead of being
-                    # swallowed as an unknown per-row result by check_inputs.
-                    sync_worktree(self.serial_slot, main)
-                    results.append(check_inputs(self.serial_slot, main, row, id_cache, sync=False))
-                return results
+            # Serial children are synchronous and reaped before releasing the claim;
+            # never patch Popen here, where the heartbeat also launches children.
+            if self.serial_slot is None:
+                # Rebuild the claimed checkout and prune stale metadata/index.lock.
+                if path.exists():
+                    shutil.rmtree(path)
+                self.serial_slot = prepare_worktree(self.repo, path, main)
+            results = []
+            for row in rows:
+                # Let sync failures invalidate the slot instead of being
+                # swallowed as an unknown per-row result by check_inputs.
+                sync_worktree(self.serial_slot, main)
+                results.append(check_inputs(self.serial_slot, main, row, id_cache, sync=False))
+            return results
         except (OSError, ValueError, subprocess.SubprocessError):
             if self.serial_claim is not None:
                 self.serial_claim.close()

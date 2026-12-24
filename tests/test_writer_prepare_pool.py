@@ -7,6 +7,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -291,6 +292,42 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         self.assertEqual(writer.git(slot, 'rev-parse', 'HEAD'), main)
         self.assertEqual(publisher_lock.read_text(), 'publisher lock: leave alone')
         self.assertEqual(self.git('status', '--porcelain'), '')
+
+    def test_serial_sync_failure_reclaims_while_unrelated_child_is_alive(self):
+        pool = self.pool(0)
+        self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+        claim = pool.serial_claim
+        children = []
+
+        def fail_sync(path, main):
+            self.assertFalse(os.get_inheritable(claim.fileno()))
+            with (path.parent / 'claim.lock').open('a') as probe:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Model a heartbeat reconnect while serial preparation owns the claim.
+            thread = threading.Thread(target=lambda: children.append(
+                subprocess.Popen(['sleep', '60'], close_fds=False)))
+            thread.start()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(children), 1)
+            self.assertIsNone(children[0].poll())
+            raise subprocess.TimeoutExpired('git reset', 1)
+
+        try:
+            with patch.object(writer, 'sync_worktree', side_effect=fail_sync):
+                self.assertEqual(pool.check(self.main, self.rows), [None] * 3)
+            self.assertTrue(claim.closed)
+            self.assertIsNone(pool.serial_claim)
+            self.assertIsNone(pool.serial_slot)
+            self.assertIsNone(children[0].poll())
+            self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+            self.assertIsNot(pool.serial_claim, claim)
+            self.assertIsNone(children[0].poll())
+        finally:
+            for child in children:
+                child.kill()
+                child.wait(timeout=5)
 
     def test_serial_sync_errors_release_slot_but_row_errors_do_not(self):
         pool = self.pool(0)
