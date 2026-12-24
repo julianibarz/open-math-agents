@@ -1,13 +1,14 @@
 # Accept-lane box feeder
 
 Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; batch B starts at `18d65759428`.
-The BLUNT settlement fix starts at `7177a0b` and is left uncommitted in this same worktree.
+The BLUNT settlement fix starts at `7177a0b`; final tightening starts at `ee0a522` and is left uncommitted here.
 Nothing is deployed or enabled upstream. The working branch was verified locally; it is not `claude/tenx-publisher-mirror`.
 
 Files changed: `tools/accept_lane.py` integrates the opt-in settings and runtime;
 `tools/accept_lane_feeder.py` supplies durable scheduling, heartbeat, stop handling and release recovery;
 `tests/test_accept_lane_feeder.py` exercises them without sockets; this file documents the change.
-The BLUNT fix changes only those four files; no `NOTES.md` is written, following the task-specific instruction.
+Final tightening changes only `tools/accept_lane_feeder.py`, `tests/test_accept_lane_feeder.py` and this file;
+no `NOTES.md` is written, following the task-specific instruction.
 `tools/leanfast.py`, receipt verification, site authorization and all workflows are unchanged.
 
 The original script already repeats claims unless `ACCEPT_LANE_ONCE=1`. `--loop` opts into the new persistent
@@ -105,9 +106,11 @@ including attempts whose response is lost. Once the deadline passes it logs that
 release attempts, and lets the lease expire; the renewal cutoff itself is not an abandonment. An unknown-receipt journal cannot
 be deleted just because its original intent deadline passed: a lost renewal may have extended its lease.
 Recovery asks `renew {claim, detail: true}` for held receipts and sends `report/defer` for them. **BLUNT settlement:**
-a journaled claim is settled only when its claim reply was received and every file it holds was acknowledged as
-reported/credited, or the site acknowledged release/defer of its discovered files. Partial acknowledgement leaves
-the remaining files unresolved. A received, confirmed empty claim reply holds no files and settles immediately;
+a journaled claim is settled only when its own claim reply was received and every file it holds was acknowledged as
+reported/credited or released/deferred. **Every lost claim reply counts exactly once as an abandonment at expiry,
+regardless of subsequent discovery or acknowledged releases.** Discovery and release still free known files early;
+they never settle or un-count that claim. Partial acknowledgement leaves the remaining files unresolved.
+A received, confirmed empty claim reply holds no files and settles immediately;
 an `unconfirmed` claim reply does not. **Empty renew-detail replies never settle anything**, regardless of timing.
 Discovery adds release targets without erasing previously known, unacknowledged files. An acknowledged release
 survives later empty replies. The original intent reservation still protects against late assignments. Without settlement,
@@ -189,11 +192,13 @@ Preserve the state directory and monitor pending claims before enabling live cre
 ## Abandonment safeguard and operator reset
 
 Under the existing **off-by-default `--loop` switch**, `feeder.json.abandoned.claims` records each abandoned claim
-id once with its maximum possible lease-expiry timestamp. Any lost claim reply or unacknowledged release counts
-as an abandonment at expiry unless the BLUNT settlement rule above was met. The journal's `settled` flag records
-that evidence; neither empty nor nonempty ownership discovery establishes settlement on its own. The old empty-reply
+id once with its maximum possible lease-expiry timestamp. Every lost claim reply counts at expiry, even after all
+discovered files were successfully released. A received claim reply with outstanding unacknowledged files also counts.
+The journal's `reply_received` flag records the claim reply independently from discovery; `settled` requires that
+flag and acknowledgement of all files. Neither empty nor nonempty discovery establishes settlement. The old empty-reply
 lease window, safety margin and original-claim timestamp are removed. Old `confirmed` flags cannot distinguish an
-empty renewal from acknowledged settlement, so pending legacy journals migrate conservatively as unsettled;
+empty renewal from acknowledged settlement, and older `settled` flags could come from partial discovery releases.
+Pending journals without `reply_received` therefore migrate conservatively as reply unknown and unsettled;
 recovery can still release them. Round-1 premature pending marks are reconsidered at expiry. Counting and journal
 removal share one atomic, fsynced write, so a crash cannot lose or duplicate a count. No receipt contents, responses
 or credentials are stored.
@@ -213,7 +218,7 @@ at observation time `now` is `max(0, a1 + 345600 - now)`. With more outstanding 
 all but the newest have aged out. Actual claiming also waits for the next service retry, remaining crash backoff,
 cooldowns and recovery. Benign 5xx or `unconfirmed` cases with only empty discovery conservatively consume this
 budget even when the site assigned nothing; the block self-expires and never permanently latches. Acknowledged
-deferrals do not consume it.
+deferrals avoid this budget only when the claim's own reply was received and all files were acknowledged.
 
 To clear it before the window expires, stop the service, fix the crash/outage, and reconcile outstanding ownership (or allow its full
 recorded lease to expire). Then, as the service user, atomically reset **only** `abandoned`; preserve `pending`,
@@ -313,16 +318,20 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
 
 ## Offline validation
 
-- `python3 -I tests/test_accept_lane_feeder.py`: **116 tests passed** (112 at HEAD plus 4 BLUNT regressions).
+- `python3 -I tests/test_accept_lane_feeder.py`: **118 tests passed** (116 at `ee0a522` plus 2 regressions).
   Actual `main(["--loop"])` regressions cover r1's repeated lost claim/renewal replies and 60-second crashes,
   the +3601-second delayed restart, and r4's empty reply at +60, late assignment at +70, lost renewal at +120,
-  then repeated crashes. Each reaches **2 claims, 2 lapses per file, zero reports**, then blocks admission
-  across retries. Healthy service resumes after the window expires. Neon's benign 503/unconfirmed cases now
+  then repeated crashes. The final regression substitutes a helper assignment that is discovered and successfully
+  released at +60, before the target assignment at +70 and lost renewal reply at +120. It reproduced **four target
+  lapses** before the fix; now it stops at **2 claims, 2 target lapses, zero target reports, 2 helper releases and
+  2 recorded abandonments**, then blocks across restarts. The helper never lapses. Healthy service resumes after
+  the window expires. Neon's benign 503/unconfirmed cases now
   record two conservative abandonments with **zero site lapses**, block, and resume at the first timestamp's
-  exact 96-hour boundary. Two lost claims cleanly deferred still reach a third claim with **zero lapses and
-  zero abandonments**. Tests also cover late release after the renewal cutoff, partial/empty discovery retaining
+  exact 96-hour boundary. Two lost claims cleanly deferred now record **2 abandonments despite zero lapses** and
+  likewise block until the window expires. Tests also cover late release after the renewal cutoff, partial/empty discovery retaining
   unacknowledged files, release evidence surviving empty replies and restart, conservative legacy confirmation
-  migration, settlement-state validation, interrupted durable writes, single counting, the exact rolling-window
+  migration, conservative migration of old discovery-based settlement even after intent expiry, reply/settlement-state
+  validation, repeated discovery/releases across restarts, interrupted durable writes, single counting, the exact rolling-window
   boundary and operator reset.
   Includes the byte-for-byte legacy comparison, late assignment/empty renewal, deadlines across restarts, uncertain
   batch recovery and cancellation, concurrent requests/cleanup, capacity reservation, probe clearing, strict config,
@@ -340,7 +349,7 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
   held-file deadlines covering every lost renewal retry in key mode without `--loop`.
 - `node --experimental-strip-types --no-warnings --test tests/acceptlane.test.mjs`: **20 passed**.
 - Python syntax, `bash -n tests/test_accept_lane.sh`, and `git diff --check`: passed.
-  Only the four task-authorized files differ from `7177a0b`; no `NOTES.md` is written.
+  Final tightening changes only the three files listed above relative to `ee0a522`; no `NOTES.md` is written.
 - `bash tests/test_accept_lane.sh`: its 23 cases were not run because they start local HTTP servers; this batch
   requires no network. No TypeScript install/typecheck was run (no site edits; dependency installs prohibited).
   No network access, dependency install, commit or push was performed.

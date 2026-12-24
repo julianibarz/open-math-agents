@@ -427,7 +427,7 @@ class FeederTests(unittest.TestCase):
             site.post.reset_mock()
             self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
             site.post.assert_not_called()
-            self.assertFalse(f.data["abandoned"]["claims"])
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
 
     def test_recovery_renewal_deadline_survives_repeated_restarts(self):
         now = [1000.0]
@@ -501,13 +501,24 @@ class FeederTests(unittest.TestCase):
             site = mock.Mock()
             site.post.side_effect = [(200, {"held": [7], "detail": [{"seq": 7}]}),
                                      (200, {"results": [{"seq": 7, "ok": True}]})]
-            self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
             self.assertEqual(site.post.call_args_list[0].args[0],
                              {"action": "renew", "claim": CLAIM, "detail": True})
             released = site.post.call_args_list[1].args[0]
             self.assertEqual((released["action"], released["results"][0]["seq"],
                               released["results"][0]["outcome"]), ("report", 7, "defer"))
             self.assertFalse(f.data["abandoned"]["claims"])
+            self.assertFalse(f.pending()[CLAIM]["reply_received"])
+            self.assertFalse(f.pending()[CLAIM]["settled"])
+            self.assertEqual(f.pending()[CLAIM]["intent_until"], 0)
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            self.assertTrue(f.expired(CLAIM))
+            self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: now[0]})
+            f.released(CLAIM, [7])  # Late/repeated acknowledgements cannot un-count it.
+            f.close()
+            f = self.feeder()
+            self.assertFalse(f.pending())
+            self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: now[0]})
 
     def test_empty_discovery_after_original_intent_retains_abandonment_risk(self):
         now = [1000.0]
@@ -586,6 +597,7 @@ class FeederTests(unittest.TestCase):
                 saved = json.loads(Path(cfg.feeder_state).read_text())
                 row = saved["pending"][CLAIM]
                 del row["settled"]
+                del row["reply_received"]
                 row["confirmed"] = True  # An old early-empty reply is ambiguous.
                 if with_started:
                     row["claim_started"] = 1000
@@ -617,13 +629,17 @@ class FeederTests(unittest.TestCase):
         now = [1000.0]
         with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
             f = self.feeder()
-            f.remember(CLAIM, "live", [], uncertain=True)
-            f.reconciled(CLAIM, [7])
+            f.remember(CLAIM, "live", [7])
+            batch = {"id": "fixture", "commit": "a" * 40, "seqs": [7], "lease": 600,
+                     "try_timeout": 60, "order_last": True, "counted": True}
+            f.batch(CLAIM, batch)  # Keep the settled journal for restart/empty-discovery checks.
             f.released(CLAIM, [7])
             f.reconciled(CLAIM, [])
             self.assertTrue(f.pending()[CLAIM]["settled"])
             f.close()
             f = self.feeder()
+            self.assertTrue(f.pending()[CLAIM]["reply_received"])
+            f.batch(CLAIM, None)
             now[0] = f.pending()[CLAIM]["lease_until"]
             self.assertTrue(f.expired(CLAIM))
             self.assertFalse(f.data["abandoned"]["claims"])
@@ -644,7 +660,7 @@ class FeederTests(unittest.TestCase):
             self.assertTrue(f.expired(CLAIM))
             self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
 
-    def test_release_after_renewal_cutoff_and_restart_does_not_count(self):
+    def test_lost_claim_release_after_renewal_cutoff_and_restart_still_counts(self):
         now = [1000.0]
         with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
             f = self.feeder()
@@ -666,7 +682,7 @@ class FeederTests(unittest.TestCase):
             f = self.feeder()
             now[0] = f.pending()[CLAIM]["lease_until"] + 1
             self.assertTrue(f.expired(CLAIM))
-            self.assertFalse(f.data["abandoned"]["claims"])
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
 
     def test_partial_release_counts_only_when_remaining_receipts_expire(self):
         now = [1000.0]
@@ -732,30 +748,27 @@ class FeederTests(unittest.TestCase):
                  "running": 0, "workers": 1, "room": 1, "queued_all": 0, "free_slots": 1}}), \
              mock.patch.object(F.time, "time", side_effect=lambda: now[0]), \
              mock.patch.object(F.Feeder, "wait", wait):
-            for expected in (3, 3, 0 if assigned else 3):
+            for expected in (3, 3, 3):
                 lane.STOP.clear()
                 lane.STOP_AT["t"] = None
                 lane.EXIT["code"] = 0
                 self.assertEqual(lane.main(["--loop"]), expected)
                 saved = json.loads(Path(cfg.feeder_state).read_text())
-                if assigned:
-                    self.assertEqual(saved["abandoned"], {"claims": {}, "blocked": False})
                 now[0] += 60
-            if not assigned:
-                self.assertEqual((state["claims"], state["lapses"]), (2, 0))
-                self.assertTrue(saved["abandoned"]["blocked"])
-                self.assertEqual(len(saved["abandoned"]["claims"]), 2)
-                # BLUNT conservatively counts benign empty recovery, but never latches.
-                resumes = min(saved["abandoned"]["claims"].values()) + F.ABANDON_WINDOW
-                for instant, expected in ((resumes - 1, 3), (resumes, 0)):
-                    now[0] = instant
-                    lane.STOP.clear()
-                    lane.STOP_AT["t"] = None
-                    lane.EXIT["code"] = 0
-                    self.assertEqual(lane.main(["--loop"]), expected)
-                saved = json.loads(Path(cfg.feeder_state).read_text())
-                self.assertFalse(saved["abandoned"]["blocked"])
-                self.assertEqual(len(saved["abandoned"]["claims"]), 1)
+            self.assertEqual((state["claims"], state["lapses"]), (2, 0))
+            self.assertTrue(saved["abandoned"]["blocked"])
+            self.assertEqual(len(saved["abandoned"]["claims"]), 2)
+            # Lost claim replies count even after acknowledged deferrals, but never latch.
+            resumes = min(saved["abandoned"]["claims"].values()) + F.ABANDON_WINDOW
+            for instant, expected in ((resumes - 1, 3), (resumes, 0)):
+                now[0] = instant
+                lane.STOP.clear()
+                lane.STOP_AT["t"] = None
+                lane.EXIT["code"] = 0
+                self.assertEqual(lane.main(["--loop"]), expected)
+            saved = json.loads(Path(cfg.feeder_state).read_text())
+            self.assertFalse(saved["abandoned"]["blocked"])
+            self.assertEqual(len(saved["abandoned"]["claims"]), 1)
         self.assertFalse(saved["pending"])
         self.assertEqual((state["claims"], state["lapses"], state["reports"]), (3, 0, 2 if assigned else 0))
 
@@ -765,7 +778,7 @@ class FeederTests(unittest.TestCase):
     def test_main_two_unconfirmed_claims_block_only_until_window_expires(self):
         self.assert_benign_claim_recovery((200, {"files": [], "claimState": "unconfirmed", "unserved": 1}))
 
-    def test_main_two_lost_claims_cleanly_deferred_do_not_block(self):
+    def test_main_two_lost_claims_cleanly_deferred_still_block(self):
         self.assert_benign_claim_recovery((0, None), assigned=True)
 
     def test_abandonment_write_failure_retains_journal_for_counted_replay(self):
@@ -859,6 +872,7 @@ class FeederTests(unittest.TestCase):
             saved = json.loads(Path(f.cfg.feeder_state).read_text())
             for row in saved["pending"].values():
                 del row["settled"]  # Round-1 schema counted at the renewal cutoff.
+                del row["reply_received"]
             now[0] += f.cfg.recovery_budget + 1
             saved["abandoned"] = {"claims": {claim: now[0] for claim in claims}, "blocked": True}
             F.atomic_json(f.cfg.feeder_state, saved)
@@ -875,17 +889,55 @@ class FeederTests(unittest.TestCase):
             lane.FEEDER = f
             now[0] = max(row["lease_until"] for row in f.pending().values()) + 1
             self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
-            self.assertEqual(f.data["abandoned"], {"claims": {}, "blocked": False})
+            self.assertEqual(f.data["abandoned"], {"claims": {claim: now[0] - 1 for claim in claims}, "blocked": True})
 
     def test_pending_settlement_state_validation(self):
         f = self.feeder()
         f.remember(CLAIM, "live", [], uncertain=True)
         f.close()
         saved = json.loads(Path(f.cfg.feeder_state).read_text())
-        saved["pending"][CLAIM]["settled"] = 1
-        F.atomic_json(f.cfg.feeder_state, saved)
-        with self.assertRaises(ValueError):
-            self.feeder()
+        for changes in ({"settled": 1}, {"reply_received": 1}, {"settled": True}):
+            with self.subTest(changes=changes):
+                saved["pending"][CLAIM].update(settled=False, reply_received=False)
+                saved["pending"][CLAIM].update(changes)
+                F.atomic_json(f.cfg.feeder_state, saved)
+                with self.assertRaises(ValueError):
+                    self.feeder()
+
+    def test_discovery_settlement_journal_cannot_prove_claim_reply_on_upgrade(self):
+        for intent_cleared in (False, True):
+            with self.subTest(intent_cleared=intent_cleared), tempfile.TemporaryDirectory(dir=self.directory) as directory, \
+                 mock.patch.object(F.time, "time") as clock:
+                now = [1000.0]
+                clock.side_effect = lambda: now[0]
+                cfg = configure(directory, loop=True)
+                f = self.feeder(cfg)
+                f.remember(CLAIM, "live", [], uncertain=True)
+                f.close()
+                saved = json.loads(Path(cfg.feeder_state).read_text())
+                row = saved["pending"][CLAIM]
+                del row["reply_received"]
+                row["settled"] = True  # Old releases could falsely settle a discovery snapshot.
+                if intent_cleared:
+                    row.update(intent_until=0, reserved=0)
+                F.atomic_json(cfg.feeder_state, saved)
+                f = self.feeder(cfg)
+                self.assertFalse(f.pending()[CLAIM]["reply_received"])
+                self.assertFalse(f.pending()[CLAIM]["settled"])
+                for seq in (7, 8):
+                    f.reconciled(CLAIM, [seq])
+                    f.released(CLAIM, [seq])
+                    f.reconciled(CLAIM, [])
+                    self.assertFalse(f.pending()[CLAIM]["settled"])
+                    f.close()
+                    f = self.feeder(cfg)
+                now[0] = f.pending()[CLAIM]["lease_until"]
+                self.assertTrue(f.expired(CLAIM))
+                f.released(CLAIM, [7, 8])
+                f.close()
+                f = self.feeder(cfg)
+                self.assertFalse(f.pending())
+                self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: now[0]})
 
     def test_repeated_crashes_with_lost_claim_and_renew_responses_stop_before_four_lapses(self):
         self.assert_crashes_stop_before_four_lapses(delayed_restart=False)
@@ -896,17 +948,25 @@ class FeederTests(unittest.TestCase):
     def test_early_empty_then_late_assignment_and_lost_renew_stops_at_two_lapses(self):
         self.assert_crashes_stop_before_four_lapses(delayed_restart=False, late_assignment=True)
 
-    def assert_crashes_stop_before_four_lapses(self, delayed_restart, late_assignment=False):
+    def test_helper_release_then_late_target_assignment_and_lost_renew_stops_at_two_lapses(self):
+        self.assert_crashes_stop_before_four_lapses(delayed_restart=False, partial_discovery=True)
+
+    def assert_crashes_stop_before_four_lapses(self, delayed_restart, late_assignment=False, partial_discovery=False):
         cfg = self.cfg(ACCEPT_LANE_STATUS_FILE=str(self.directory / "status.json"))
         lane.FEEDER_LIB = F
         now = [1000.0]
         state = {"claim": None, "until": 0, "claims": 0, "lapses": 0, "reports": 0, "healthy": False,
-                 "assignment": None, "started": 0, "empty_replies": 0, "late_assignments": 0, "lost_renews": 0}
+                 "assignment": None, "started": 0, "empty_replies": 0, "late_assignments": 0, "lost_renews": 0,
+                 "helper": None, "helper_reports": 0, "helper_lapses": 0}
 
         def sweep():
             if state["assignment"] and now[0] >= state["started"] + 70:
                 state["claim"], state["assignment"] = state["assignment"], None
-                state["late_assignments"] += 1  # The original request assigns at +70, after the +60 empty reply.
+                state["until"] = state["started"] + F.SITE_LEASE
+                state["late_assignments"] += 1  # Original request assigns at +70, after the +60 discovery.
+            if state["helper"] and now[0] > state["until"]:
+                state["helper_lapses"] += 1
+                state["helper"] = None
             if state["claim"] and now[0] > state["until"]:
                 state["lapses"] += 1
                 state["claim"] = None
@@ -923,8 +983,11 @@ class FeederTests(unittest.TestCase):
                     state["claims"] += 1
                     lane.STOP.set()
                     return 200, {"files": [], "claimState": "empty"}
-                state.update(claim=None if late_assignment else body["claim"], until=now[0] + F.SITE_LEASE,
-                             assignment=body["claim"] if late_assignment else None, started=now[0],
+                # Reproduce two partial discoveries, then ordinary lost claims if admission incorrectly continues.
+                delayed = late_assignment or (partial_discovery and state["claims"] < 2)
+                state.update(claim=None if delayed else body["claim"], until=now[0] + F.SITE_LEASE,
+                             assignment=body["claim"] if delayed else None, started=now[0],
+                             helper=body["claim"] if partial_discovery and delayed else None,
                              claims=state["claims"] + 1)
                 raise RuntimeError("crash after site assignment; response lost")
             if action == "renew":
@@ -932,16 +995,27 @@ class FeederTests(unittest.TestCase):
                 if delayed_restart:
                     self.assertIsNone(state["claim"])
                     return 200, {"held": [], "detail": []}
-                if late_assignment and state["assignment"]:
+                if state["assignment"]:
                     self.assertEqual(now[0] - state["started"], 60)
+                    if state["helper"]:
+                        state["until"] = now[0] + F.SITE_LEASE
+                        return 200, {"held": [7], "detail": [{"seq": 7}]}
                     state["empty_replies"] += 1
                     return 200, {"held": [], "detail": []}
                 if state["claim"] == body["claim"]:
                     state["until"] = now[0] + F.SITE_LEASE
-                if late_assignment:
+                if late_assignment or (partial_discovery and state["claims"] <= 2):
                     self.assertEqual(now[0] - state["started"], 120)
                     state["lost_renews"] += 1
                 raise RuntimeError("crash after site renewal; response lost")
+            if action == "report" and partial_discovery:
+                self.assertEqual(now[0] - state["started"], 60)
+                self.assertEqual(state["helper"], body["claim"])
+                self.assertIsNone(state["claim"])  # Target has not been assigned yet.
+                self.assertEqual([(r["seq"], r["outcome"]) for r in body["results"]], [(7, "defer")])
+                state["helper"] = None
+                state["helper_reports"] += 1
+                return 200, {"results": [{"seq": 7, "ok": True}]}
             state["reports"] += 1
             raise AssertionError("receipt ids were never received")
 
@@ -969,7 +1043,10 @@ class FeederTests(unittest.TestCase):
                 lane.EXIT["code"] = 0
                 code = lane.main(["--loop"])
                 self.assertEqual(code, 3)
-                self.assertLessEqual(state["lapses"], 2)
+                if partial_discovery:
+                    self.assertLess(state["lapses"], 4, "target reached four-lapse quarantine")
+                else:
+                    self.assertLessEqual(state["lapses"], 2)
                 if json.loads(Path(cfg.feeder_state).read_text())["abandoned"]["blocked"]:
                     break
                 now[0] += 3601 if delayed_restart else 60  # Same on-disk journal across restarts.
@@ -982,6 +1059,9 @@ class FeederTests(unittest.TestCase):
             self.assertEqual(state["reports"], 0)
             if late_assignment:
                 self.assertEqual((state["empty_replies"], state["late_assignments"], state["lost_renews"]), (2, 2, 2))
+            if partial_discovery:
+                self.assertEqual((state["helper_reports"], state["late_assignments"], state["lost_renews"]), (2, 2, 2))
+                self.assertEqual(state["helper_lapses"], 0)
             saved = json.loads(Path(cfg.feeder_state).read_text())
             self.assertTrue(saved["abandoned"]["blocked"])
             self.assertEqual(len(saved["abandoned"]["claims"]), 2)

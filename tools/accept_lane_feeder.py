@@ -288,13 +288,21 @@ class Feeder:
                 del v["confirmed"]
                 v.pop("claim_started", None)
                 v["settled"] = False
+            previous = {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch", "reserved", "settled"}
+            if isinstance(v, dict) and set(v) == previous:
+                if type(v["settled"]) is not bool or (v["settled"] and v["seqs"]):
+                    raise ValueError("invalid pending settlement")
+                # Earlier settlement could come from releasing only a discovery snapshot.
+                # Neither that flag nor a cleared intent proves the claim reply arrived.
+                v["reply_received"] = False
+                v["settled"] = False
             if (not re.fullmatch(r"c[0-9]{14}hzl[0-9a-f]{8,16}", claim) or not isinstance(v, dict)
-                    or set(v) != {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch", "reserved", "settled"}
+                    or set(v) != previous | {"reply_received"}
                     or v["mode"] not in ("live", "shadow")
-                    or type(v["settled"]) is not bool
+                    or type(v["settled"]) is not bool or type(v["reply_received"]) is not bool
                     or type(v["reserved"]) is not int or not 0 <= v["reserved"] <= 200
                     or not isinstance(v["seqs"], list) or any(type(n) is not int for n in v["seqs"])
-                    or (v["settled"] and v["seqs"])):
+                    or (v["settled"] and (v["seqs"] or not v["reply_received"]))):
                 raise ValueError("invalid pending claim")
             for key in ("intent_until", "lease_until", "renew_until"):
                 n = v[key]
@@ -378,8 +386,8 @@ class Feeder:
             if row["batch"] or time.time() < until:
                 return False
             # Count and forget in ONE durable write; a crash cannot lose the count.
-            # Only a received claim reply with all files reported, or an
-            # acknowledged release, settles a claim. Empty renew replies never do.
+            # Only its own received claim reply plus all files reported/released
+            # settles a claim. Discovery releases never settle a lost claim reply.
             if not row["settled"]:
                 self._abandon(claim, until)
             else:
@@ -460,7 +468,8 @@ class Feeder:
             row["seqs"] = list(seqs)
             row["intent_until"] = now + SITE_TIMEOUT + SITE_LEASE if uncertain else 0
             row["reserved"] = reserved if uncertain else 0
-            row["settled"] = not uncertain and not row["seqs"]
+            row["reply_received"] = not uncertain
+            row["settled"] = row["reply_received"] and not row["seqs"]
             if row["settled"]:
                 self._resolved(claim)
             self._save()
@@ -509,7 +518,7 @@ class Feeder:
                 return
             acknowledged = set(row["seqs"]).intersection(seqs)
             row["seqs"] = [s for s in row["seqs"] if s not in acknowledged]
-            if acknowledged and not row["seqs"]:
+            if row["reply_received"] and acknowledged and not row["seqs"]:
                 row["settled"] = True
             if row["settled"]:
                 self._resolved(claim)
