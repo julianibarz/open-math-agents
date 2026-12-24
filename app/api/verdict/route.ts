@@ -112,7 +112,7 @@ async function post(req: Request) {
     const rec = await store.receiptForCredit(seq);
     if (!rec) return json({ error: "no_such_receipt" }, 404);
     // Acceptance already awarded this receipt. Both single and bulk landing replays are acknowledgements only.
-    if (rec.credit === "ok" || rec.pathCredited) return json({ ok: true, already_credited: true });
+    if (rec.credit === "ok") return json({ ok: true, already_credited: true });
     if (rec.state === "accepted") {
       // Existing acceptance credits remain payable during drain, with the kill switch still enforced.
       const ae = await import("@/lib/acceptenv").catch(() => null), sh = ae?.acceptHoldsEnv();

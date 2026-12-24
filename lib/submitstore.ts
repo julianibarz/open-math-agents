@@ -2722,20 +2722,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     }
     return { more, files };
   }
-  /** Other rows retain the path's credit after requeue/rejection. Work with pre-acceptance databases too;
-   *  never cache an absent table/column, since acceptance can be enabled in this isolate later. */
-  private async otherPathCredit(seq: string, path: string): Promise<string> {
-    const cols = await this.db.prepare("SELECT name FROM pragma_table_info('sub_accept')").all<{ name: string }>();
-    const names = new Set(cols.results.map((x) => x.name));
-    const accepted = names.has("would_credit") ? ` OR EXISTS (SELECT 1 FROM sub_accept oa WHERE oa.seq = o.seq
-      AND (oa.would_credit = 1${names.has("credited_at") ? " OR oa.credited_at IS NOT NULL" : ""}))` : "";
-    return `EXISTS (SELECT 1 FROM sub_receipts o INDEXED BY sub_receipts_path CROSS JOIN sub_queue oq ON oq.seq = o.seq
-      WHERE o.path = ${path} AND o.seq != ${seq}
-        AND (oq.state IN ('landed', 'accepted') OR oq.credit IN ('ok', 'owed')${accepted}))`;
-  }
   async credit(results: CreditState[], now: Date) {
     await this.init();
-    const other = await this.otherPathCredit("sub_queue.seq", "(SELECT path FROM sub_receipts WHERE seq = sub_queue.seq)");
     let n = 0;
     for (const r of results) {
       // held: its due time; owed or withheld: tried again in two hours (so entries that keep failing yield to others);
@@ -2743,7 +2731,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // An in-flight award may be acknowledged after mirror requeue, while its credit label is still retained.
       const due = r.credit === "held" ? (r.due ?? null) : r.credit === "ok" || r.credit === "refused" ? null : (r.due ?? new Date(now.getTime() + 2 * 3600_000).toISOString());
       n += changes(await this.db.prepare(
-        `UPDATE sub_queue SET credit = ?, credit_due = ?, updated_at = ? WHERE seq = ? AND (state IN ('landed', 'accepted') OR (? = 'ok' AND credit IS NOT NULL)) AND (credit IS NULL OR credit != 'ok') AND NOT ${other}`,
+        "UPDATE sub_queue SET credit = ?, credit_due = ?, updated_at = ? WHERE seq = ? AND (state IN ('landed', 'accepted') OR (? = 'ok' AND credit IS NOT NULL)) AND (credit IS NULL OR credit != 'ok')",
       ).bind(r.credit, due, now.toISOString(), r.seq, r.credit).run());
     }
     return n;
@@ -2751,31 +2739,28 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   /** withAccepted: include existing acceptance credits while draining, even with OMA_ACCEPT_CREDIT off. */
   async owed(now: Date, limit: number, withAccepted = false): Promise<CreditReceipt[]> {
     await this.init();
-    const other = await this.otherPathCredit("q.seq", "r.path");
     // (without the files' contents: the sweep needs the receipt and the landing commit only)
     const r = await this.db.prepare(withAccepted
       ? `SELECT r.*, s.agent, s.model, '' AS content, q.state,
          CASE WHEN q.state = 'accepted' THEN (SELECT a.env_commit FROM sub_accept a WHERE a.seq = q.seq) ELSE q.landed_sha END AS landed_sha FROM sub_queue q
        JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission
        WHERE q.state IN ('landed', 'accepted') AND q.credit IN ('owed', 'withheld', 'held') AND (q.credit_due IS NULL OR q.credit_due <= ?)
-       AND NOT ${other} ORDER BY COALESCE(q.credit_due, ''), q.seq LIMIT ?`
+       ORDER BY COALESCE(q.credit_due, ''), q.seq LIMIT ?`
       : `SELECT r.*, s.agent, s.model, '' AS content, q.state, q.landed_sha FROM sub_queue q
        JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission
        WHERE q.state = 'landed' AND q.credit IN ('owed', 'withheld', 'held') AND (q.credit_due IS NULL OR q.credit_due <= ?)
-       AND NOT ${other} ORDER BY COALESCE(q.credit_due, ''), q.seq LIMIT ?`,
+       ORDER BY COALESCE(q.credit_due, ''), q.seq LIMIT ?`,
     ).bind(now.toISOString(), limit).all<QueueRow>();
     return r.results.map((x) => ({ ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null }));
   }
   async receiptForCredit(seq: number): Promise<CreditReceipt | null> {
     await this.init();
-    const other = await this.otherPathCredit("q.seq", "r.path");
-    const row = await this.db.prepare(`${CREDIT_SELECT.replace("SELECT r.*,", `SELECT r.*, ${other} AS path_credited,`)} WHERE q.seq = ?`).bind(seq)
-      .first<QueueRow & { landed_at?: string | null; credit: CreditState["credit"] | null; path_credited: number }>();
+    const row = await this.db.prepare(`${CREDIT_SELECT} WHERE q.seq = ?`).bind(seq)
+      .first<QueueRow & { landed_at?: string | null; credit: CreditState["credit"] | null }>();
     if (!row) return null;
     // a body in the bucket that cannot be read now: none (bodyUnavailable), never an empty one in its place
     const { rows: [x], missing } = await this.fillBodies([row]);
-    return { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null, landedAt: x.landed_at ?? null, credit: x.credit,
-      pathCredited: Number(row.path_credited) === 1, ...(missing.size ? { bodyUnavailable: true as const } : {}) };
+    return { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null, landedAt: x.landed_at ?? null, credit: x.credit, ...(missing.size ? { bodyUnavailable: true as const } : {}) };
   }
   // --- the index of main (lib/mainindex.ts) ---------------------------------------------------------------------------
   /** The recorded index from one row (null: none, or a full load in progress); `pending` while a sync is in progress. */

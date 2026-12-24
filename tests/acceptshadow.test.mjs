@@ -1167,7 +1167,6 @@ test("r3 review P2: mirrorPending reads sub_accept_mirror_pending as the OUTER l
 test("Julian 19 Dec P1: ACCEPT_ALERT_TWICE reads only the call's seqs and the receipts of their paths (never every accepted row): plan and result", async () => {
   const db = new DatabaseSync(":memory:");
   await new D1SubmitStore(d1(db)).init(); for (const q of ACCEPT_SCHEMA) db.exec(q);
-  db.exec("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT");
   // 2000 historical accepted receipts on 1000 other paths (two each: credited twice, but not in this call), and the
   // call's three: 901 and 902 credited on the same path, 903 alone on its path
   const rec = db.prepare("INSERT INTO sub_receipts VALUES (?, ?, 'alice', ?, ?, ?, 'sub1', 'd', 'p', 'h')");
@@ -1189,7 +1188,7 @@ test("Julian 19 Dec P1: ACCEPT_ALERT_TWICE reads only the call's seqs and the re
   }
   db.prepare(ACCEPT_ALERT_TWICE).run(ISO(0), JSON.stringify([901, 902, 903]), "op1");
   assert.deepEqual(db.prepare("SELECT seq, kind, path, detail FROM sub_accept_alert ORDER BY seq").all().map((x) => [x.seq, x.kind, x.path, x.detail]),
-    [[901, "credited_twice", "proofs/dup.lean", "also credited: 900"], [902, "credited_twice", "proofs/dup.lean", "also credited: 900"]]);
+    [[901, "credited_twice", "proofs/dup.lean", "also credited: 902"], [902, "credited_twice", "proofs/dup.lean", "also credited: 901"]]);
 });
 
 // --- the double-credit RED ALERT (Julian, 08:29Z: required before go-live) ---------------------------------------------
@@ -1348,15 +1347,15 @@ test("receipt id: one hz1 receipt credits at most one row (receipt_reused across
   assert.deepEqual([a2.wouldCredit, a2.refuse], [true, []]);
   assert.deepEqual(hzRow(t.db, 40), { hz_key_id: k.id, hz_seq: HZSEQ, would_credit: 1, refuse_reason: null });
   assert.equal(t.db.prepare("SELECT seen FROM sub_accept WHERE seq = 40").get().seen, 2);
-  // Another site row presenting the same hz1 receipt: rejected 40 still holds the path's credit too.
+  // another site row presenting the same hz1 receipt (40 out of the way, so nothing else refuses 41): refused, no slot
   t.db.exec("UPDATE sub_queue SET state = 'rejected', claim = NULL, claim_until = NULL WHERE seq = 40");
   const [b] = await run(t, [{ ...f41, receipt: X }]);
-  assert.deepEqual([b.wouldCredit, b.wouldCreditSansLedger, b.refuse, b.sigOk], [false, false, ["receipt_reused", "path_landed"], true]);
-  assert.deepEqual(hzRow(t.db, 41), { hz_key_id: null, hz_seq: null, would_credit: 0, refuse_reason: "receipt_reused,path_landed" });
+  assert.deepEqual([b.wouldCredit, b.wouldCreditSansLedger, b.refuse, b.sigOk], [false, false, ["receipt_reused"], true]);
+  assert.deepEqual(hzRow(t.db, 41), { hz_key_id: null, hz_seq: null, would_credit: 0, refuse_reason: "receipt_reused" });
   assert.deepEqual(hzRow(t.db, 40).hz_seq, HZSEQ, "the first row keeps it");
   // ... and again, still refused (never credited by a retry)
   const [b2] = await run(t, [{ ...f41, receipt: X }]);
-  assert.deepEqual(b2.refuse, ["receipt_reused", "path_landed"]);
+  assert.deepEqual(b2.refuse, ["receipt_reused"]);
   // the same receipt for both rows in ONE call: the first takes it, the second is refused, the batch does not fail
   const u = await setup([[40, "proofs/r.lean", "claimed", CLAIM, sha(40), blob(40)], [41, "proofs/r.lean", "claimed", CLAIM, sha(40), blob(40)]]);
   u.deps = dp;
@@ -1387,9 +1386,9 @@ test("receipt id: an unverified receipt never takes the slot; a different hz1 se
   t.db.exec("UPDATE sub_queue SET state = 'claimed', claim = '" + CLAIM + "', claim_until = '" + ISO(3600_000) + "' WHERE seq = 40");
   t.db.exec("UPDATE sub_queue SET state = 'rejected', claim = NULL, claim_until = NULL WHERE seq = 41");
   const [c] = await run(t, [{ ...f40, receipt: X }]);
-  assert.deepEqual(c.refuse, ["receipt_reused", "path_landed"]);
+  assert.deepEqual(c.refuse, ["receipt_reused"]);
   const [d] = await run(t, [{ ...f40, receipt: await hzReceipt(k, f40, { seq: HZSEQ + 1 }) }]);
-  assert.deepEqual([d.wouldCredit, d.refuse], [false, ["path_landed"]]);
+  assert.deepEqual([d.wouldCredit, d.refuse], [true, []]);
   assert.deepEqual(hzRow(t.db, 40).hz_seq, HZSEQ + 1);
 });
 

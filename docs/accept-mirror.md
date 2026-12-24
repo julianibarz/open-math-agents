@@ -34,7 +34,7 @@ including while it waits to be checked again. Requeue preserves `credit`, `would
 `owed()` selects only `accepted`/`landed`, and the verdict gate refuses uncredited queued rows:
 after requeue an unpaid credit label remains stored but is no longer swept while queued.
 `credit()` still records an in-flight award's late `ok` against a retained credit label. Already-granted
-credit is not clawed back or awarded again on a later acceptance/landing.
+credit is not clawed back or awarded again on a later acceptance/landing of the same receipt.
 The other team must decide whether a different policy is wanted; this port adds none of the
 credit-final-at-mirror changes.
 
@@ -74,10 +74,38 @@ queue() {
 queue '{"action":"mirror_pending","after":0,"limit":1}'
 ```
 
-Alternatively, after step 1, return the leftovers to normal GitHub lanes with `mirror_requeue` instead of mirroring
-them. Accepted rows are not claimable by lanes until requeued; disabling the flag alone never requeues them.
-Run this in the same authenticated shell, using the helper above. It echoes the exact acceptance identities and
-restarts at `after:0` after each batch; reports are idempotent and cannot requeue a completed mirror:
+Use the mirror drain in steps 1–3 unless all of the following prerequisites for the `mirror_requeue` alternative
+are satisfied. Accepted rows are not claimable by lanes until requeued; disabling the flag alone never requeues them.
+
+- After step 1, set the repository variable `SITE_ACCEPT_MIRROR=0` **before** any manual requeue:
+  `gh variable set SITE_ACCEPT_MIRROR --body 0`. Wait for every queued or running `batch-pr site lane mirror` run
+  to finish. The variable is captured at job start, so changing it does not stop an existing mirror job.
+  Check both statuses, and do not proceed while either command lists a mirror run:
+
+  ```bash
+  gh run list --workflow batch-pr.yml --status queued --limit 1000 --json databaseId,displayTitle,status --jq '.[] | select(.displayTitle == "batch-pr site lane mirror")'
+  gh run list --workflow batch-pr.yml --status in_progress --limit 1000 --json databaseId,displayTitle,status --jq '.[] | select(.displayTitle == "batch-pr site lane mirror")'
+  ```
+
+- Once those jobs have stopped, complete one final controlled mirror pass to recover pushed landings, including
+  a push followed by a failed `mirrored` report (exit 5). Keep the repository variable at `0`; in an authenticated
+  mirror shell with the normal pinned keys, GitHub credentials and workspace setup, run
+  `SITE_ACCEPT_MIRROR=1 bash tools/accept_mirror.sh` as the sole mirror writer. The override applies only to that
+  invocation; without it the tool exits immediately. Wait for it to finish and confirm that pushed landings were
+  recovered and acknowledged with `mirrored` (`already: true`). Do not manually requeue rows already on main or
+  previously landed, or proceed with failed reports or inconclusive landing recovery. Check the run lists again
+  before requeueing. If recovery cannot be completed, resume the mirror drain in steps 1–3.
+- Pay promised acceptance credits through the normal `--sweep` before requeueing. Verify the following count is
+  zero; an empty `owed` response alone is insufficient because it excludes credits whose retry/hold is not due:
+
+  ```sql
+  SELECT COUNT(*) AS unpaid_accepted FROM sub_queue
+  WHERE state = 'accepted' AND credit IN ('owed', 'held', 'withheld');
+  ```
+
+Only then run this in the authenticated shell, using the helper above. It echoes the exact acceptance identities
+and restarts at `after:0` after each batch. Reports are idempotent and cannot requeue a mirror already acknowledged
+as complete, but they do not detect an unacknowledged push themselves:
 
 ```bash
 while :; do
@@ -93,12 +121,24 @@ while :; do
 done
 ```
 
-Confirm the SQL count is zero, then perform step 3. Requeued rows become claimable by normal GitHub lanes;
+Confirm the `mirror_pending` SQL count is zero and leave `SITE_ACCEPT_MIRROR=0`. Requeued rows become claimable by normal GitHub lanes;
 their retained unpaid credit is not swept while queued or rejected, but is payable on a later acceptance/landing.
 Already-granted points never drop: disabling, mirroring, requeueing and later rejection do not revoke them.
-The retained credit also prevents a second award to another receipt on the same path.
+As a follow-up, `mirror_requeue` could refuse rows whose bytes are already on main (and recover proven prior
+landings) to guard against operator mistakes. That guard is not implemented; the prerequisites above are required.
 
 ## Known issues
+
+From the round-4 reviews (Codex and Neon):
+- (P1) Path double-pay remains possible: receipt r1 is credited, then requeued, then rejected; receipt r2 on the
+  same path can be paid again. The receipt-level replay checks preserve r1's award but do not reserve that path's
+  award across receipts. Recommended fix: choose one stable owner per path by its first real acceptance or landing,
+  and suppress only non-owners so a later landing cannot block the owner's payment or delayed `ok` acknowledgement.
+  Count only real provenance (`mirror_state`, `credited_at`, or credit held in the queue: `ok`, `owed`, `held`,
+  `withheld`), never a shadow `would_credit` decision. The reverted symmetric path check could block both receipts
+  or let an unpaid shadow row block a legitimate award.
+  With credit final at mirror (`OMA_ACCEPT_CREDIT_FINAL=1`, branch `claude/accept-credit-final-at-mirror-r3`), a
+  requeued row holds no credit (credit is paid only at landing), so the r1/r2 case cannot arise: that is the clean fix.
 
 From the ON-fix r2 reviews (fresh Codex LGTM, Neon LGTM; no content, wrong-skip or OFF P1):
 - (liveness, Codex) the merger-cadence hold's start time is per LIVE, so a main that keeps moving can prolong it.
@@ -114,7 +154,7 @@ From the round-2 confirm of 4abc0d6 (Codex LGTM; Neon CHANGES 2):
   and recheck; normal-lane credit cannot inflate it (`lib/ledgerstatus.ts:251`). The timestamp is written at acceptance
   (`lib/submitstore.ts:2615`) and backfilled for existing mirror rows (`lib/acceptshadow.ts:553`).
 - A sweep's delayed `credit: "ok"` now records an award against a retained credit label after requeue, preventing a
-  second award on either re-acceptance or landing (`lib/submitstore.ts:2722`).
+  second award for that receipt on either re-acceptance or landing (`lib/submitstore.ts:2722`).
 
 ## Go-live preconditions
 
@@ -138,8 +178,9 @@ Before enabling credit or the mirror:
 
 ## Queue actions (app/api/queue; batch-pr.yml's OIDC token on main, like every lane action)
 
-Implemented in `app/api/queue/route.ts` (`lib/submitstore.ts` `mirrorPending`, `mirrored`, `mirrorRequeue`). All three actions answer only
-while `OMA_ACCEPT_CREDIT` is `1` and the kill switch is off.
+Implemented in `app/api/queue/route.ts` (`lib/submitstore.ts` `mirrorPending`, `mirrored`, `mirrorRequeue`). All three actions
+remain available with `OMA_ACCEPT_CREDIT=0`, even with `OMA_ACCEPT_SHADOW=0`, while the submissions binding is available
+and the kill switch is off.
 
 `mirror_pending {limit, after?}` (read only) returns:
 

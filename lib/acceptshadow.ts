@@ -42,7 +42,7 @@
  *                       certainty), which is never taken as "none"; [] (truly none) is fine
  *   checker_unknown     an accepted receipt whose checker_sha256 is null (a receipt rejected before the checker ran
  *                       carries null engine, parity and checker_sha256: fine there, never for an accept)
- *   path_landed         another receipt of the same path is landed, accepted or retains credit in any state
+ *   path_landed         another receipt of the same path is landed or accepted (the live path would not credit this one as new)
  *   path_on_main        main (the site's index, main_files at main_sync.load_gen) has the path at all, whatever its blob:
  *                       a replacement is never credited at acceptance and stays on the normal landing path (path_landed
  *                       counts site receipts only: a shorter proof over a PR-merged file was credited, and the mirror saw
@@ -214,7 +214,7 @@ export const ACCEPT_DOUBLE_FILL = `UPDATE sub_accept_double SET double_at = ?1, 
  *  - 'credited_on_main' (live): a row credited at acceptance whose mirror is not done (mirror_state 'pending') while the
  *    index's main (main_files at load_gen, a published load) holds its path with other bytes (detail: main's blob);
  *  - 'credited_twice' (live): a receipt of this call credited at acceptance (state 'accepted') while another receipt of
- *    the same path is landed, accepted or retains credit in any state (detail: the other seq).
+ *    the same path is credited at acceptance too (detail: the other seq).
  * acceptRedAlertDrill forces one 'drill' alert for a shadow row (never a credited one), through the same row, counter
  * and log line, crediting nothing: the queue's 'accept_red_alert_drill {seq}'.
  */
@@ -242,8 +242,7 @@ export const ACCEPT_ALERT_TWICE = `INSERT INTO sub_accept_alert (seq, kind, path
      CROSS JOIN sub_queue q ON q.seq = r.seq
      CROSS JOIN sub_receipts o INDEXED BY sub_receipts_path ON o.path = r.path
      CROSS JOIN sub_queue oq ON oq.seq = o.seq
-   WHERE q.state = 'accepted' AND o.seq != r.seq AND (oq.state IN ('landed', 'accepted') OR oq.credit IN ('ok', 'owed')
-     OR EXISTS (SELECT 1 FROM sub_accept oa WHERE oa.seq = o.seq AND (oa.would_credit = 1 OR oa.credited_at IS NOT NULL))) GROUP BY r.seq, r.path
+   WHERE q.state = 'accepted' AND o.seq != r.seq AND oq.state = 'accepted' GROUP BY r.seq, r.path
    ON CONFLICT (seq, kind) DO NOTHING`;
 const ALERT_READ = `SELECT seq, kind, path, at, detail, forced FROM sub_accept_alert INDEXED BY sub_accept_alert_at WHERE at = ?1 AND op = ?2 ORDER BY seq, kind`;
 type AlertRow = { seq: number; kind: string; path: string; at: string; detail: string | null; forced: number };
@@ -508,9 +507,7 @@ export const ACCEPT_UPSERT = `INSERT INTO sub_accept (seq, claim, path, sha256, 
      ${reason(`EXISTS (SELECT 1 FROM json_each(?9) p LEFT JOIN main_files f ON f.path = json_extract(p.value, '$.path')
         AND f.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1) WHERE f.blob IS NOT json_extract(p.value, '$.blob'))`, "prereq_changed")} ||
      ${reason("json_array_length(COALESCE(?9, '[]')) > 0 AND NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND commit_sha != '')", "prereq_unverifiable")} ||
-     ${reason(`EXISTS (SELECT 1 FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq WHERE r.path = ?3 AND r.seq != ?1
-        AND (q.state IN ('landed', 'accepted') OR q.credit IN ('ok', 'owed')
-          OR EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = r.seq AND (a.would_credit = 1 OR a.credited_at IS NOT NULL))))`, "path_landed")} ||
+     ${reason("EXISTS (SELECT 1 FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq WHERE r.path = ?3 AND r.seq != ?1 AND q.state IN ('landed', 'accepted'))", "path_landed")} ||
      ${reason(`EXISTS (SELECT 1 FROM main_files f WHERE f.path = ?3 AND f.load_gen = (SELECT load_gen FROM main_sync WHERE k = 1))`, "path_on_main")} ||
      ${reason("EXISTS (SELECT 1 FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq WHERE r.path = ?3 AND r.seq < ?1 AND q.state IN ('queued', 'claimed'))", "earlier_outstanding")} ||
      ${reason(`EXISTS (SELECT 1 FROM sub_path_reserve p WHERE p.path = ?3 AND p.seq IS NOT ?1 AND ${publishLeaseLive("p", "?14")})`, "path_reserved")} ||
