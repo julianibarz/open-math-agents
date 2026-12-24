@@ -3988,7 +3988,12 @@ if (( has_accepted )); then
     # (.github/publisher-lanes on main, read again before every push of this landing (after the look for a push of its
     # own that landed): once the lanes go through the publisher, it lands the queue's head, lane_land_site, and this
     # landing never pushes after the switch; a wave it cut returns as a cut wave does, without land_finish)
-    plo=0; publisher_lanes_on "$LIVE" || plo=$?
+    # Direct gate workers use the ordinary push path below, including the merger's turn and push gap,
+    # even while publisher-lanes is on. Other lanes and gate workers keep their existing routing.
+    plo=1
+    if [[ ${SITE_LANE_GATE:-0} != 1 || ${SITE_GATE_DIRECT:-0} != 1 ]]; then
+      plo=0; publisher_lanes_on "$LIVE" || plo=$?
+    fi
     # (round 10: a switch this job cannot read after it started under use: never pushed on it, the files keep their
     # place; a wave returns cut)
     if (( plo == 2 )); then lane_stopped "the lanes' switch on main could not be read" || return 0; break; fi
