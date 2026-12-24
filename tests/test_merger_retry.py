@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline regression tests for the retry state machine and its real shell hooks."""
+import base64
 import contextlib
 import copy
 import importlib.util
@@ -43,6 +44,7 @@ class Fixture(retry.Retry):
         self.comments = []
         self.batch_runs = []
         self.batch_files = {}
+        self.published = None
 
     def api(self, endpoint, method='GET', body=None, *, raw=False):
         assert not self.lock_depth
@@ -51,6 +53,11 @@ class Fixture(retry.Retry):
             if self.error:
                 raise retry.APIError(self.error)
             return None
+        if endpoint == 'contents/merger-retry.jsonl?ref=merger-state':
+            # In-memory state-machine tests model a successful checkpoint.
+            rows = self.published if self.published is not None else {
+                key: dict(r, checkpointed=True, verdict_waiting=False) for key, r in self.rows.items()}
+            return dict(encoding='base64', content=base64.b64encode(retry.encoded(rows).encode()).decode())
         if endpoint.startswith('pulls/') and '/files' in endpoint:
             return [dict(filename=FILE)]
         if endpoint.startswith('pulls/'):
@@ -59,6 +66,12 @@ class Fixture(retry.Retry):
             return dict(workflow_runs=self.batch_runs)
         if endpoint.startswith('actions/runs/201/artifacts'):
             return dict(artifacts=[dict(id=77, name='bcensus', expired=False)] if self.batch_files else [])
+        if endpoint.startswith('actions/runs/202/artifacts'):
+            return dict(artifacts=[dict(id=78, name='bcensus', expired=False)])
+        if endpoint == 'actions/artifacts/78/zip':
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, 'w') as z: z.writestr('tried.tsv', '')
+            return archive.getvalue()
         if endpoint == 'actions/artifacts/77/zip':
             assert raw
             archive = io.BytesIO()
@@ -462,7 +475,7 @@ if round_next > "$W/next"; then exit 1; fi
         (self.root / 'remote').mkdir()
         binary = self.root / 'gh'
         binary.write_text('''#!/usr/bin/env python3
-import fcntl, json, os, pathlib, sys
+import base64, fcntl, json, os, pathlib, sys
 root = pathlib.Path(os.environ['ROOT'])
 with (root / 'merger-retry.lock').open('a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -472,9 +485,13 @@ if '-X' in a:
     assert os.environ['START'] == '1800000200' and os.environ['FLOOR'] == '1799989400'
     rows = [json.loads(l) for l in (root / 'remote/merger-retry.jsonl').read_text().splitlines()]
     assert rows[0]['intent'] == 'rerun'
+    assert rows[0]['checkpointed'] and not rows[0].get('verdict_waiting')
     with (root / 'posts').open('a') as f: f.write(ep + '\\n')
+elif '/contents/merger-retry.jsonl?' in ep:
+    print(json.dumps(dict(encoding='base64', content=base64.b64encode((root / 'remote/merger-retry.jsonl').read_bytes()).decode())))
 elif '/files?' in ep: print(json.dumps([{'filename': 'proofs/example.lean'}]))
 elif '/pulls/' in ep: print(json.dumps({'state': 'open', 'head': {'sha': 'a'*40}, 'base': {'ref': 'main'}}))
+elif '/workflows/batch-check.yml/' in ep: print(json.dumps({'workflow_runs': []}))
 elif '/workflows/' in ep: print(json.dumps({'workflow_runs': [{'id': 91}]}))
 else: print(json.dumps({'id': 91, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'failure', 'path': '.github/workflows/check-proof.yml'}))
 ''')
@@ -1724,7 +1741,7 @@ merger_retry_tick
                 self.assertEqual(r['verdict_wait_since'], start)
                 self.assertFalse(r.get('verdict_waiting'))
 
-    def test_local_verdict_hold_logs_expiry_and_never_reserves_batch_rounds(self):
+    def test_local_verdict_hold_releases_until_post_checkpoint_and_logs_expiry(self):
         r = self.add(); self.due(); self.local_verdict('artifact')
         self.q.submit(self.q.prepare())
         for checkpointed in (False, True):
@@ -1733,7 +1750,7 @@ merger_retry_tick
                 self.q.prepare()
                 r['checkpointed'] = True
             self.q.path.write_text(retry.encoded(self.q.rows))
-            self.assertNotIn(('12', HEAD), retry.batch_candidates(self.root, self.q.base, self.q.now)[1])
+            self.assertEqual(('12', HEAD) in retry.batch_candidates(self.root, self.q.base, self.q.now)[1], checkpointed)
         self.q.now = r['verdict_wait_since'] + 1800
         log = io.StringIO()
         with contextlib.redirect_stderr(log): self.q.submit(r['key'])
@@ -1753,6 +1770,161 @@ merger_retry_tick
         self.assertTrue(r['verdict_waiting'])
         return r
 
+    def test_fix3_published_checkpoint_excludes_head_before_submit(self):
+        selector = self.q.base / '.github/batch_round.py'
+        shutil.copy(REPO / '.github/batch_round.py', selector)
+        spec = importlib.util.spec_from_file_location('fix3_batch_round', selector)
+        census = importlib.util.module_from_spec(spec); spec.loader.exec_module(census)
+        for mode in ('rerun', 'released rerun', 'comment'):
+            with self.subTest(mode=mode):
+                self.q = Fixture(self.root)
+                (self.q.base / '.github/merger-retry-comment').touch()
+                r = self.add(3 if mode == 'comment' else 1)
+                r.update(intent='comment' if mode == 'comment' else 'rerun', pending_at=self.q.now,
+                         status='exhausted' if mode == 'comment' else 'pending', poll_after=0)
+                if mode == 'released rerun':
+                    r.update(verdict_waiting=True, verdict_wait_since=self.q.now - 60)
+                self.q.path.write_text(retry.encoded(self.q.rows))
+                (self.root / 'remote').mkdir(exist_ok=True)
+                (self.root / 'merger-retry-tick').unlink(missing_ok=True)
+                script = '''set -euo pipefail
+source "$ROOT/base/tools/merger_retry.sh"
+merger_retry_cmd() {
+  if [[ $1 == submit ]]; then return 0; fi
+  python3 -I "$ROOT/base/tools/merger_retry.py" "$@"
+}
+state_save() { merger_retry_cmd snapshot "$ROOT/remote"; }
+merger_retry_tick
+'''
+                p = subprocess.run([BASH, '-c', script], env=dict(os.environ, ROOT=str(self.root)),
+                                   text=True, capture_output=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                published = retry.read_rows(self.root / 'remote/merger-retry.jsonl')[r['key']]
+                chosen = census.choose(self.root / 'remote', {('12', HEAD): 'm'}, {}, {}, '', self.q.now, 1)
+                self.assertNotIn(('12', HEAD), chosen)
+                self.assertIn(('12', HEAD), retry.batch_candidates(self.root / 'remote', self.q.base, self.q.now)[1])
+                self.assertTrue(published.get('checkpointed'))
+                self.assertFalse(published.get('verdict_waiting'))
+                if mode == 'released rerun':
+                    self.assertEqual(published['batch_released_since'], r['verdict_wait_since'])
+                    self.assertEqual(published['verdict_wait_since'], r['verdict_wait_since'])
+                else:
+                    self.assertEqual(published['batch_released_since'], r.get('queued_at', published['pending_at']))
+
+    def test_fix3_unguarded_rerun_checks_published_state_and_batch_owner(self):
+        for source in ('reservation', 'pending census', 'older pending census', 'stale checkpoint'):
+            with self.subTest(source=source):
+                self.q = Fixture(self.root)
+                self.gate.unlink(missing_ok=True)
+                r = self.add(); self.due(); key = self.q.prepare()
+                r.update(checkpointed=True, validated_at=self.q.now)
+                self.assertNotIn('verdict_wait_since', r)
+                self.guarded_batch(r, at=r['queued_at'] + 1, selected=False, reserved=True)
+                if source == 'pending census': self.q.batch_files = {}
+                if source == 'older pending census':
+                    self.q.batch_runs.insert(0, dict(id=202, path='.github/workflows/batch-check.yml',
+                        head_branch='main', event='schedule', status='completed'))
+                    self.q.batch_files = {}
+                if source == 'stale checkpoint':
+                    self.q.batch_runs = []
+                    self.q.published = {key: dict(r, checkpointed=False)}
+                self.q.submit(key)
+                self.assertFalse(self.q.posts())
+                self.assertFalse(self.gate.exists())
+                self.assertIn(('contents/merger-retry.jsonl?ref=merger-state', 'GET', None), self.q.calls)
+                self.assertEqual(r['attempts'], 1)
+                if source != 'stale checkpoint':
+                    self.assertEqual(r['status'], 'batch_wait')
+                    self.assertNotIn('intent', r)
+
+    def test_fix3_interrupted_publication_remains_recoverable(self):
+        r = self.add(); self.due(); self.q.prepare()
+        self.q.path.write_text(retry.encoded(self.q.rows))
+        cli = [sys.executable, '-I', str(REPO / 'tools/merger_retry.py')]
+        subprocess.run(cli + ['checkpointed', r['key']], check=True, capture_output=True)
+        # Crash before state_save: the next tick must still publish, and may
+        # not spend the validation-resume budget on repeated failed saves.
+        self.assertEqual(subprocess.run(cli + ['checkpoint-needed', r['key']], capture_output=True).returncode, 0)
+        self.q.load(); r = self.q.rows[r['key']]
+        for _ in range(retry.MAX_RESUMES + 1):
+            self.assertEqual(self.q.prepare_row(r), r['key'])
+        self.assertFalse(r.get('resumes'))
+        subprocess.run(cli + ['save-failed', r['key']], check=True, capture_output=True)
+        self.q.load(); r = self.q.rows[r['key']]
+        self.assertFalse(r.get('checkpointed'))
+        self.assertEqual((r['intent'], r['attempts']), ('rerun', 1))
+        subprocess.run(cli + ['checkpointed', r['key']], check=True, capture_output=True)
+        subprocess.run(cli + ['saved'], check=True, capture_output=True)
+        self.assertEqual(subprocess.run(cli + ['checkpoint-needed', r['key']], capture_output=True).returncode, 1)
+        self.q.load(); r = self.q.rows[r['key']]
+        self.assertNotIn('save_failed_at', r)
+        self.assertNotIn('checkpoint_pending', r)
+
+    def test_fix3_full_run_page_with_census_still_allows_unowned_head(self):
+        r = self.add(); self.due(); key = self.q.prepare()
+        r['checkpointed'] = True
+        self.guarded_batch(r, at=r['queued_at'], selected=False, status='completed')
+        self.q.batch_runs += [dict(self.q.batch_runs[0], id=run) for run in range(200, 101, -1)]
+        self.q.submit(key)
+        self.assertEqual(len(self.q.posts()), 1)
+
+    def test_fix3_clear_wait_retains_reservation_and_cold_receipt(self):
+        for clearing in ('unposted', 'restore'):
+            with self.subTest(clearing=clearing):
+                self.q = Fixture(self.root)
+                r = self.guard_wait()
+                self.q.now += retry.POLL
+                self.q.prepare(); r['checkpointed'] = True
+                self.q.path.write_text(retry.encoded(self.q.rows))
+                previous, out = self.root / 'prior', self.root / 'next'
+                previous.mkdir(exist_ok=True); out.mkdir(exist_ok=True)
+                reservation = dict(key=r['key'], run='201', shard=0, at=self.q.now, attempt=2)
+                (previous / 'retry-batches.jsonl').write_text(retry.encoded({r['key']: reservation}))
+                if clearing == 'unposted':
+                    self.q.unposted(r)
+                    self.q.path.write_text(retry.encoded(self.q.rows))
+                else:
+                    checkpoint = previous / self.q.path.name
+                    shutil.copy(self.q.path, checkpoint)
+                    subprocess.run([sys.executable, '-I', str(REPO / 'tools/merger_retry.py'),
+                                    'restore', str(checkpoint)], check=True, capture_output=True)
+                    self.q.load(); r = self.q.rows[r['key']]
+                self.assertFalse(r.get('verdict_waiting'))
+                self.assertIn('batch_released_since', r)
+                shutil.copy(self.q.path, out / self.q.path.name)
+                (out / 'verdicts.jsonl').write_text('')
+                with patch.object(self.q, 'api', return_value=dict(status='in_progress', jobs=[])):
+                    retry.reconcile_batches(self.q, out, previous)
+                self.assertIn(r['key'], retry.reservation_rows(out))
+                self.assertIn(('12', HEAD), retry.batch_candidates(out, self.q.base, self.q.now)[1])
+                # The watermark retains existing work but cannot admit a new batch.
+                (out / 'retry-batches.jsonl').write_text('')
+                retry.reserve_batch(out, self.q.base, [('12', HEAD, HEAD, FILE)], [0], self.q.now, '202')
+                self.assertEqual(retry.reservation_rows(out), {})
+                receipt = dict(pr=12, head=HEAD, file=FILE, t=self.q.now, verdict='fault', rechecked=True,
+                               retry=dict(parent=r['key'], run='201', attempt=2))
+                reservation.update(result=True, receipt=receipt)
+                (previous / 'retry-batches.jsonl').write_text(retry.encoded({r['key']: reservation}))
+                self.q.now += 4 * 3600
+                retry.reconcile_batches(self.q, out, previous)
+                self.assertEqual(retry.reservation_rows(out)[r['key']]['receipt'], receipt)
+                self.assertEqual(json.loads((out / 'verdicts.jsonl').read_text()), receipt)
+                d = self.root / 'batchv'; (d / 'art').mkdir(parents=True, exist_ok=True)
+                (d / 'cur.bcensus').write_text('1\thttps://github.com/o/r/actions/runs/201\n')
+                shutil.copy(out / 'verdicts.jsonl', d / 'art/1.jsonl')
+                (d / 'refs.txt').write_text(f'{HEAD}\trefs/pull/12/head\n{HEAD}\trefs/pull/12/merge\n')
+                vid = f'b12-{HEAD[:12]}-r{receipt["t"]}'
+                (self.root / 'review-rows' / (vid + '.3')).unlink(missing_ok=True)
+                (self.root / 'done' / (vid + '.3')).touch()
+                row = self.deliver_cold_batch()
+                self.assertTrue(row)
+                shutil.rmtree(self.root / 'batch', ignore_errors=True)
+                self.dispatch_missing_batch(row)
+                self.assertTrue((self.root / 'review-rows' / (row.split('\t')[0] + '.3')).exists())
+                self.q.add(12, HEAD, FILE, 'b12-head', 3, 'fault', REASON, receipt['retry'])
+                self.assertEqual((r['status'], r['attempts']), ('batch_wait', 2))
+                self.assertFalse(retry.matching_batch_result(r, receipt))
+
     def guarded_batch(self, r, *, status='in_progress', selected=True, reserved=False, at=None, head=HEAD):
         at = r['verdict_wait_since'] + 1 if at is None else at
         self.q.batch_runs = [dict(id=201, path='.github/workflows/batch-check.yml', head_branch='main',
@@ -1769,15 +1941,19 @@ merger_retry_tick
         for checkpointed in (False, True):
             with self.subTest(checkpointed=checkpointed):
                 (self.root / 'retry-batches.jsonl').unlink(missing_ok=True)
-                if checkpointed:
-                    self.q.now += retry.POLL
-                    self.q.prepare(); r['checkpointed'] = True
+                self.q.clear_intent(r)
+                r.update(status='waiting', verdict_waiting=True, verdict_wait_since=self.q.now)
                 self.q.path.write_text(retry.encoded(self.q.rows))
                 self.assertNotIn(('12', HEAD), retry.batch_candidates(self.root, self.q.base, self.q.now)[1])
                 retry.reserve_batch(self.root, self.q.base, [('12', HEAD, HEAD, FILE)], [0], self.q.now, '201')
                 owner = retry.reservation_rows(self.root).get(r['key'])
                 self.assertIsNotNone(owner)
                 self.assertEqual((owner['run'], owner['attempt']), ('201', 2))
+                if checkpointed:
+                    self.q.now += retry.POLL
+                    self.q.prepare(); r['checkpointed'] = True
+                    self.q.clear_verdict_wait(r)
+                    self.q.path.write_text(retry.encoded(self.q.rows))
                 # The next census retains the owner until its shard answers.
                 out = self.root / 'next'; out.mkdir(exist_ok=True)
                 shutil.copy(self.q.path, out / self.q.path.name)
@@ -2005,6 +2181,10 @@ merger_retry_tick
                 if change == 'expired':
                     self.assertEqual(self.q.rows[key]['status'], 'stale')
                     self.assertTrue(self.q.calls)
+                elif change == 'concurrent result':
+                    self.assertEqual([c[:2] for c in self.q.calls], [('actions/runs/91', 'GET'),
+                        ('contents/merger-retry.jsonl?ref=merger-state', 'GET'),
+                        ('actions/workflows/batch-check.yml/runs?branch=main&per_page=100', 'GET')])
                 else:
                     self.assertEqual([c[:2] for c in self.q.calls], [('actions/runs/91', 'GET')])
                 if change == 'concurrent result':
@@ -2089,13 +2269,13 @@ merger_retry_cmd() {
                 self.assertLess(elapsed, 2)
                 self.assertNotEqual(process.returncode, 0, (stdout, stderr))
                 self.assertEqual((self.root / 'commands').read_text().splitlines(),
-                     ['prepare', 'checkpoint-needed', 'save-failed'])
+                     ['prepare', 'checkpoint-needed', 'checkpointed', 'save-failed'])
                 saved = retry.read_rows(self.q.path)[r['key']]
                 self.assertEqual(saved['intent'], 'rerun')
                 self.assertFalse(saved.get('checkpointed'))
                 self.assertFalse(self.gate.exists())
 
-    def test_cached_validation_rechecks_run_only_before_rerun_posts(self):
+    def test_cached_validation_rechecks_run_and_ownership_before_posts(self):
         for comment in (False, True):
             for change in ('unchanged', 'new queued', 'new completed', 'running', 'success',
                            'unreadable', 'malformed', 'HTTP 429', 'HTTP 403', 'timeout'):
@@ -2134,15 +2314,15 @@ merger_retry_cmd() {
                     with patch.object(self.q, 'api', side_effect=api):
                         self.q.submit(key)
                     if comment:
-                        self.assertEqual(len(self.q.calls), 1)
-                        self.assertEqual(self.q.calls[0][:2], ('issues/12/comments', 'POST'))
+                        self.assertEqual(len(self.q.calls), 3)
+                        self.assertEqual(self.q.calls[-1][:2], ('issues/12/comments', 'POST'))
                         self.assertEqual(r['comment'], 'sent')
                         self.assertNotIn('intent', r)
                         continue
                     self.assertEqual(self.q.calls[0][:2], ('actions/runs/91', 'GET'))
                     self.assertEqual(len(self.q.posts()), int(change == 'unchanged'))
                     if change == 'unchanged':
-                        self.assertEqual(len(self.q.calls), 2)  # fresh run read, then POST
+                        self.assertEqual(len(self.q.calls), 4)  # run, published exclusion, batch owners, POST
                     elif change == 'timeout':
                         self.assertEqual(r['intent'], 'comment' if comment else 'rerun')
                         self.assertEqual(r['poll_after'], self.q.now + 60)
@@ -2236,8 +2416,8 @@ merger_retry_cmd() {
         saved = retry.read_rows(self.q.path)[key]
         self.assertEqual([x for x in requests if x[0] == 'POST'],
                          [('POST', 'issues/12/comments')], saved)
-        self.assertEqual(elapsed, [6.6, 1.65])
-        self.assertEqual(sum(method == 'GET' for method, _ in requests), 4)
+        self.assertEqual(elapsed, [6.6, 4.95])
+        self.assertEqual(sum(method == 'GET' for method, _ in requests), 6)
         self.assertNotIn(('GET', 'actions/runs/91'), requests)
         self.assertEqual((saved['status'], saved['comment'], saved['attempts']), ('exhausted', 'sent', 3))
         self.assertNotIn('intent', saved)
@@ -2262,7 +2442,7 @@ merger_retry_cmd() {
         # Only gh processes and the checkpoint service are simulated.
         driver = self.root / 'python3'
         driver.write_text("#!" + sys.executable + "\n" + r'''
-import json, os, pathlib, subprocess, sys
+import base64, json, os, pathlib, subprocess, sys
 root = pathlib.Path(os.environ['ROOT'])
 sys.path.insert(0, str(root / 'base/tools'))
 import merger_retry as retry
@@ -2287,6 +2467,8 @@ class Request:
         clock.write_text(str(monotonic() + duration))
         if duration < latency: raise subprocess.TimeoutExpired(self.endpoint, timeout)
         if self.method == 'POST': data = None
+        elif '/contents/merger-retry.jsonl?' in self.endpoint:
+            data = dict(encoding='base64', content=base64.b64encode((root / 'remote/merger-retry.jsonl').read_bytes()).decode())
         elif '/files?' in self.endpoint: data = [{'filename': 'proofs/example.lean'}]
         elif '/pulls/' in self.endpoint: data = {'state': 'open', 'head': {'sha': 'a'*40}, 'base': {'ref': 'main'}}
         elif '/workflows/' in self.endpoint: data = {'workflow_runs': []}
@@ -2432,10 +2614,13 @@ merger_retry_tick
             for tick in range(3):
                 start = clock[0] = 1000.0 + 100 * tick
                 with patch.dict(os.environ, OMA_RETRY_DEADLINE=str(start + 8)):
-                    now = self.q.now + (retry.POLL + 1) * tick
+                    now = self.q.now + 60 * tick
                     prepare = retry.Retry(self.root, now=now); prepare.load()
                     key = prepare.prepare(); prepare.commit()
                     if key:
+                        # Model the shell's successful publication before submit.
+                        fixture.published = copy.deepcopy(prepare.rows)
+                        for row in fixture.published.values(): row['checkpointed'] = True
                         submit = retry.Retry(self.root, now=now); submit.load()
                         submit.submit(key); submit.commit()
                     elapsed.append(round(clock[0] - start, 3))
@@ -2445,7 +2630,7 @@ merger_retry_tick
         posts = sum(method == 'POST' for method, _ in requests)
         print(f'budget simulation: ticks={elapsed}, GETs={len(requests) - posts}, POSTs={posts}')
         self.assertEqual(posts, 1)
-        self.assertEqual(elapsed, [8.0, 7.0])
+        self.assertEqual(elapsed, [8.0, 8.0, 5.6])
         saved = retry.read_rows(self.q.path)[r['key']]
         self.assertEqual((saved['status'], saved['attempts']), ('pending', 1))
         self.assertNotIn('intent', saved)  # the claimed POST cannot be replayed

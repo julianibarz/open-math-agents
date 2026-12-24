@@ -8,6 +8,7 @@ Optional .github/merger-retry-seed rows are PR HEAD RUN (whitespace separated,
 with # comments); absent means no seeds. Holds use failure evidence and the
 existing merger_hold.txt configuration, never built-in PR numbers.
 """
+import base64
 import contextlib
 import copy
 import datetime
@@ -77,8 +78,9 @@ def valid_row(r):
                  "save_failures", "save_failed_at", "verdict_wait_since", "batch_released_since"):
         if name in r:
             assert type(r[name]) is int and r[name] >= 0
-    if "checkpointed" in r:
-        assert type(r["checkpointed"]) is bool
+    for name in ("checkpointed", "checkpoint_pending"):
+        if name in r:
+            assert type(r[name]) is bool
     if "verdict_waiting" in r:
         assert type(r["verdict_waiting"]) is bool
     if "comment_body" in r:
@@ -663,7 +665,7 @@ class Retry:
             # Until a checkpoint succeeds, no submission is authorized. Even
             # if recording a save failure itself lost a ledger-lock race, a
             # failed save must never consume the validation-resume budget.
-            if r.get("checkpointed"):
+            if r.get("checkpointed") and not r.get("checkpoint_pending"):
                 if r.get("resumes", 0) >= MAX_RESUMES:
                     self.clear_intent(r)
                     r.update(status="human", needs_reconciliation=True,
@@ -744,19 +746,22 @@ class Retry:
     def saved(r):
         # Save failures are local infrastructure trouble, never an ambiguous
         # POST. They must not spend the validation-resume/reconciliation budget.
+        r.pop("checkpoint_pending", None)
         if r.pop("save_failed_at", None) is not None:
             r.pop("save_failures", None)
             r.pop("resumes", None)
 
     def save_failed(self, r):
-        if r.get("intent") and not r.get("checkpointed"):
+        if r.get("intent"):
+            r.pop("checkpointed", None)
+            r.pop("checkpoint_pending", None)
             r.update(save_failures=r.get("save_failures", 0) + 1, save_failed_at=self.now)
             r.pop("resumes", None)
 
     @staticmethod
     def clear_intent(r):
         intent = r.pop("intent", None)
-        for name in ("checkpointed", "validated_at", "comment_body", "resumes", "save_failed_at", "save_failures"):
+        for name in ("checkpointed", "checkpoint_pending", "validated_at", "comment_body", "resumes", "save_failed_at", "save_failures"):
             r.pop(name, None)
         return intent
 
@@ -766,7 +771,7 @@ class Retry:
         since = r.pop("verdict_wait_since", None)
         if since is not None:
             # Clearing a wait must not forget an earlier release to batch. This
-            # watermark never grants batch admission; it only fences a later POST.
+            # watermark retains prior ownership/receipts, never new admission.
             r.setdefault("batch_released_since", since)
 
     def unposted(self, r, *, verdict_wait=False):
@@ -791,22 +796,25 @@ class Retry:
             self.unposted(r, verdict_wait=True)
             r["poll_after"] = min(r["poll_after"], r["verdict_wait_since"] + VERDICT_WAIT_TTL)
             return False
-        if r.get("intent") == "rerun" and ("verdict_wait_since" in r or "batch_released_since" in r):
+        if self.deadline - time.monotonic() < POST_MIN_BUDGET:
+            r["poll_after"] = self.now + 60
+            return False
+        if r.get("intent"):
             try:
+                self.published_intent(r)
                 owner = self.batch_owner(r)
             except APIError as error:
                 # Ownership is still unknown. Retain cached validation without
-                # spending the resume budget or reserving away a batch round.
+                # spending the resume budget. The published exclusion remains
+                # in force until ownership is known or the intent is cancelled.
                 r.pop("resumes", None)
-                r.setdefault("verdict_wait_since", r.get("batch_released_since", self.now))
-                r.update(verdict_waiting=True, poll_after=self.now + 60, note=str(error))
+                r.update(poll_after=self.now + 60, note=str(error))
                 return False
             if owner is not None:
                 run, at = owner
                 self.unposted(r)
-                r.pop("batch_released_since", None)
                 r.update(status="batch_wait", kind="batch", queued_at=min(r.get("queued_at", at), at),
-                         note=f"batch run {run} owns the head released by the verdict guard")
+                         note=f"batch run {run} owns the head before retry submission")
                 return False
         if self.deadline - time.monotonic() < POST_MIN_BUDGET:
             r["poll_after"] = self.now + 60
@@ -814,24 +822,48 @@ class Retry:
         self.clear_intent(r)
         return r["key"] in self.commit()
 
+    def published_intent(self, r):
+        """Require the same exclusion that a new batch census will read."""
+        data = self.api("contents/merger-retry.jsonl?ref=merger-state")
+        try:
+            if data["encoding"] != "base64":
+                raise ValueError("missing checkpoint content")
+            rows = [json.loads(line) for line in base64.b64decode(data["content"]).splitlines()]
+            for row in rows:
+                valid_row(row)
+            matches = [row for row in rows if row["key"] == r["key"]]
+            published = matches[0] if len(matches) == 1 else {}
+            if (not published.get("checkpointed") or published.get("needs_reconciliation")
+                    or verdict_released(published) or any(published.get(name) != r.get(name)
+                    for name in ("intent", "pending_at", "status", "run", "observed", "attempts"))):
+                raise ValueError("retry exclusion is not published")
+        except (ValueError, KeyError, TypeError, AssertionError) as error:
+            # A lost/overwritten save must be published again, even when this
+            # local runner remembers a previous successful checkpoint.
+            r["checkpoint_pending"] = True
+            raise APIError("retry exclusion is not published; checkpoint again") from error
+
     def batch_owner(self, r):
-        """Reconcile a released head against the latest cumulative census.
+        """Reconcile the head against the latest census and pending batch runs.
 
         The dispatcher has no local census. Read the owning workflow and its
         artifact afresh, including when pre-POST validation was cached. A live
         census without an artifact can still select this released head, so hand
         it to batch reconciliation rather than race that selection with a POST.
         """
-        since = r.get("batch_released_since", r.get("verdict_wait_since"))
+        since = r.get("batch_released_since", r.get("verdict_wait_since", r.get("queued_at", self.now)))
         # The newest census is cumulative. Do not paginate the entire workflow
         # history before inspecting it; that would exhaust the dispatch budget.
         runs = self.api("actions/workflows/batch-check.yml/runs?branch=main&per_page=100")["workflow_runs"]
+        census_seen = False
         for run in runs:
             if (run.get("path") != ".github/workflows/batch-check.yml" or run.get("head_branch") != "main"
                     or run.get("event") not in {"schedule", "workflow_dispatch", "push"}):
                 continue
             rid = str(run["id"])
             pending = run.get("status") != "completed"
+            if census_seen and not pending:
+                continue
             artifacts = self.paged(f"actions/runs/{rid}/artifacts", "artifacts")
             censuses = [a for a in artifacts if a.get("name") == "bcensus" and not a.get("expired")]
             if not censuses:
@@ -865,8 +897,10 @@ class Retry:
                             return rid, at or since
             except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
                 raise APIError("unreadable batch ownership census") from error
-            return None  # newest census carries prior selections and reservations
-        if len(runs) == 100:
+            # The newest census carries prior reservations, but an older live
+            # run may still be selecting from a pre-exclusion checkpoint.
+            census_seen = True
+        if not census_seen and len(runs) == 100:
             raise APIError("no recent batch census; ownership reconciliation deferred")
         return None
 
@@ -1116,12 +1150,20 @@ def reservation_rows(out):
 
 
 def verdict_released(r):
-    return r.get("verdict_waiting") and (r["status"] == "waiting" or (
-        r["status"] == "pending" and r.get("intent") == "rerun"))
+    return (not (r.get("intent") and r.get("checkpointed"))
+            and r.get("verdict_waiting") and (r["status"] == "waiting" or (
+        r["status"] == "pending" and r.get("intent") == "rerun")))
 
 
 def batch_eligible(r):
     return r.get("status") == "batch_wait" or verdict_released(r)
+
+
+def batch_outstanding(r):
+    # A cleared guard revokes new admission, not ownership of a batch already
+    # selected. Keep its reservation/receipt through unposted and cold restore.
+    return batch_eligible(r) or ("batch_released_since" in r
+                                and r.get("status") in {"waiting", "pending", "result_wait"})
 
 
 def matching_batch_result(r, verdict):
@@ -1129,7 +1171,7 @@ def matching_batch_result(r, verdict):
         return False
     payload = verdict.get("retry") or {}
     return (r is not None and not r.get("needs_reconciliation")
-            and batch_eligible(r) and isinstance(payload, dict)
+            and batch_outstanding(r) and isinstance(payload, dict)
             and payload.get("parent") == r["key"] and verdict.get("pr") == r["pr"]
             and verdict.get("head") == r["head"] and payload.get("attempt") == r["attempts"] + 1
             and re.fullmatch(r"[1-9][0-9]*", str(payload.get("run", ""))) is not None)
@@ -1189,14 +1231,14 @@ def reconcile_batches(q, out, previous):
             key = target(int(pr), head, file)
             r = ledger.get(key)
             at = tried.get((pr, head), 0)
-            if r and batch_eligible(r) and at >= r.get("queued_at", q.now + 1):
+            if r and batch_outstanding(r) and at >= r.get("queued_at", q.now + 1):
                 reservations.setdefault(key, dict(key=key, run=owner, shard=int(shard), at=at,
                                                  attempt=r["attempts"] + 1))
     elif not (previous / "retry-batches.jsonl").exists():
         # Migration from a legacy census with only tried.tsv: bounded grace.
         for key, r in ledger.items():
             at = tried.get((str(r.get("pr")), r.get("head")), 0)
-            if batch_eligible(r) and at >= r.get("queued_at", q.now + 1):
+            if batch_outstanding(r) and at >= r.get("queued_at", q.now + 1):
                 reservations[key] = dict(key=key, run=owner, shard=None, at=at, attempt=r["attempts"] + 1)
     receipts = {}
     verdicts = out / "verdicts.jsonl"
@@ -1235,7 +1277,7 @@ def reconcile_batches(q, out, previous):
     kept, runs, jobs, errors = {}, {}, {}, {}
     for key, reservation in reservations.items():
         r = ledger.get(key)
-        if (not r or not batch_eligible(r) or reservation["attempt"] != r["attempts"] + 1
+        if (not r or not batch_outstanding(r) or reservation["attempt"] != r["attempts"] + 1
                 or reservation["at"] < r.get("queued_at", q.now + 1)):
             continue
         if key in receipts:
@@ -1310,8 +1352,8 @@ def batch_candidates(out, base, now, candidates=()):
                     and reservation["at"] >= r.get("queued_at", now + 1))
         if (verdict_released(r)
                 and not r.get("needs_reconciliation") and not r.get("held") and not held and r["attempts"] < 3):
-            # This guard cancelled the POST. Its wait (including a subsequent
-            # preparation/checkpoint) must not reserve an ordinary batch round.
+            # This guard cancelled the POST. A new checkpointed intent must
+            # fence selection before the dispatcher checks existing ownership.
             if reserved:
                 blocked.add(key)  # the selected batch owns this execution budget
             continue
@@ -1417,8 +1459,15 @@ def main():
             elif args[0] in q.rows:
                 if cmd == "checkpointed":
                     if q.rows[args[0]].get("intent"):
-                        q.rows[args[0]]["checkpointed"] = True
-                        q.saved(q.rows[args[0]])
+                        r = q.rows[args[0]]
+                        r.pop("verdict_waiting", None)
+                        # Even an unguarded, uncheckpointed rerun was open to
+                        # ordinary batch selection before this publication.
+                        # Preserve the guard's deadline if the next scan still
+                        # finds a verdict: publication must not renew its wait.
+                        r.setdefault("batch_released_since", r.get("verdict_wait_since",
+                                     r.get("queued_at", r.get("pending_at", q.now))))
+                        r.update(checkpointed=True, checkpoint_pending=True)
                 elif cmd == "save-failed":
                     q.save_failed(q.rows[args[0]])
                 else:
@@ -1430,7 +1479,7 @@ def main():
             atomic(Path(args[0]) / q.path.name, encoded(q.rows))
         elif cmd == "checkpoint-needed":
             r = q.rows.get(args[0], {})
-            return 0 if r.get("intent") and not r.get("checkpointed") else 1
+            return 0 if r.get("intent") and (not r.get("checkpointed") or r.get("checkpoint_pending")) else 1
         elif cmd == "run-managed":
             if quarantine_matches(quarantine_lines(q.path), run=args[0], head=args[1]):
                 raise APIError("quarantined retry requires reconciliation")
@@ -1440,7 +1489,7 @@ def main():
             # time must still belong to a pending batch execution. Consuming a
             # fault advances queued_at, so older rows need not wait for that retry.
             pr, head, checked_at = int(args[0]), args[1], int(args[2])
-            return 0 if any(r.get("status") == "batch_wait" and r.get("pr") == pr
+            return 0 if any(batch_outstanding(r) and r.get("pr") == pr
                             and r["head"] == head and r.get("queued_at", checked_at + 1) <= checked_at
                             for r in q.rows.values()) else 1
         elif cmd == "artifact":

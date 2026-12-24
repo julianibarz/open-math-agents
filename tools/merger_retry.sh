@@ -31,13 +31,17 @@ merger_retry_tick() (
   key=$(merger_retry_cmd prepare) || exit 1
   if [[ -n $key ]]; then
     if merger_retry_cmd checkpoint-needed "$key"; then
+      # Publish the batch exclusion with the intent, before checking ownership
+      # or submitting it. A crash here leaves a save pending, never permission
+      # to skip publication on the next tick.
+      merger_retry_cmd checkpointed "$key" || exit 1
       # A failed/expired save made no POST. Keep the intent so next tick can
       # checkpoint with its full budget instead of repeating preparation.
       if ! state_save; then
         merger_retry_cmd save-failed "$key" || :
         exit 1
       fi
-      merger_retry_cmd checkpointed "$key" || exit 1
+      merger_retry_cmd saved || exit 1
     else
       [[ $? == 1 ]] || exit 1
     fi
