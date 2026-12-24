@@ -128,7 +128,7 @@ if args and args[-1] == 'https://mirror.site.test/api/queue':
     elif action == 'mirror_requeue':
         if (site / 'mirror_requeue_kill').exists():
             status, response = '409', dict(error='accept_killed')
-        elif not isinstance(body.get('reason'), str) or not body['reason'].strip() or len(body['reason']) > 240:
+        elif not isinstance(body.get('reason'), str) or not body['reason'].strip() or len(body['reason'].encode('utf-16-le')) // 2 > 240:
             status, response = '400', dict(error='bad_request')
         elif (site / 'mirror_requeue_fail').exists():
             status, response = '503', dict(error='unavailable')
@@ -952,6 +952,14 @@ safety_flow_tests() {
       .seqs == [1] and .reason == $why[:240] and (.reason | length) == 240 and
       .reason == $saved[-1].reason and .acceptances == [$saved[-1].acceptance]' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
     fail "long basis reason: rejected, unbounded or saved evidence differs ($RC): $(tail -5 "$fx/err")"
+  # The cap counts UTF-16 units like the route: an astral character at the limit is dropped whole.
+  capf=$(sed -n 's/^  reason=\$(jq -rn --arg reason "\$2" '"'"'\(.*\)'"'"') || return 1$/\1/p' "$ROOT/tools/accept_mirror.sh")
+  [[ -n $capf ]] || fail "reason cap: helper not found"
+  for inp in "basis changed: $(printf 'a%.0s' {1..224})𝔽bb" "$(printf '𝔽%.0s' {1..130})" "short 𝔽"; do
+    out=$(jq -rn --arg reason "$inp" "$capf")
+    python3 -I -c 'import sys; a,b=sys.argv[1],sys.argv[2]; u=len(a.encode("utf-16-le"))//2; sys.exit(0 if u<=240 and b.startswith(a) and (u>=239 or a==b) else 1)' "$out" "$inp" ||
+      fail "reason cap: not within 240 UTF-16 units or not a whole-character prefix: ${#out}"
+  done
   # Incomplete landing history cannot justify requeue, even with a proven basis change.
   setup; row 1 proofs/new.lean candidate; publish
   printf '\n# changed\n' >> "$fx/seed/tools/lint.py"
