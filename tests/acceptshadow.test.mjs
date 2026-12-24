@@ -1405,6 +1405,30 @@ async function requeueFixture(credit = 'owed', attempts = 1) {
 const requeueSnapshot = db => JSON.stringify(['sub_queue', 'sub_accept', 'sub_path_reserve', 'sub_lane_skip2', 'sub_accept_double']
   .map(name => db.prepare(`SELECT * FROM ${name}`).all()));
 
+test('reacceptance and landing preserve the original credit, due date and score time', async () => {
+  for (const finish of ['accepted', 'landed']) for (const credit of ['ok', 'owed', 'held', 'withheld', 'refused']) {
+    const t = await requeueFixture(credit);
+    try {
+      const snapshot = () => ({ ...t.db.prepare('SELECT credit, credit_due, landed_at FROM sub_queue').get() });
+      const before = snapshot(), later = new Date(ISO(60_000));
+      assert.equal(await t.store.mirrorRequeue(t.ids, 'basis changed', NOW), 1);
+      t.db.prepare("UPDATE sub_queue SET state = 'claimed', claim = ?, claim_until = ?").run(CLAIM, ISO(3600_000));
+      if (finish === 'accepted') {
+        const [result] = await run(t, [{ ...t.f, receipt: await receiptFor(t.k, t.f) }], later);
+        assert.equal(result.credited, true);
+      } else {
+        await t.store.report(CLAIM, [{ seq: 800, outcome: 'landed', sha: 'a'.repeat(40) }], later);
+      }
+      assert.equal(t.db.prepare('SELECT state FROM sub_queue').get().state, finish);
+      assert.deepEqual(snapshot(), before, `${credit}: ${finish} must not reschedule or rescore existing credit`);
+      const rec = await t.store.receiptForCredit(800);
+      assert.equal(rec.credit, credit, 'verdict receives the durable credit state');
+      assert.equal(rec.landedAt, ISO(0));
+      if (credit === 'ok') assert.deepEqual(await t.store.owed(later, 10, true), []);
+    } finally { t.db.close(); }
+  }
+});
+
 test('mirror requeue restores one attempt, records the reason and preserves acceptance credit and audit', async () => {
   for (const credit of ['owed', 'held', 'withheld', 'ok', 'refused']) {
     const t = await requeueFixture(credit, 2);

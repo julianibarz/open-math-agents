@@ -519,6 +519,55 @@ compare_tests() {
     jq -e '.complete and (.commits | length) == 2' "$HISTORY_FILE" >/dev/null
   }
   basis_probe history_resume_probe || fail "history continuation: restart/error/cache per LIVE"
+  # Start with an older cached tip, then a >25-page gap. Main advances on EVERY
+  # pass. Also test a DAG ancestor reachable only as the merge's second parent:
+  # it must never be spliced, but must not pin the walk above the root forever.
+  local anchor pass count prior_count prior_size tail
+  for mode in first-parent second-parent; do
+    setup; anchor=$main0; live=$anchor
+    history_anchor_probe() {
+      LIVE=$live
+      eval "$(sed -n '/^mirror_history() {/,/^# .github\/publisher-lanes/{ /^# .github\/publisher-lanes/!p; }' "$here/tools/accept_mirror.sh")"
+      mirror_history "$anchor" && jq -e '.complete' "$HISTORY_FILE" >/dev/null
+    }
+    basis_probe history_anchor_probe || fail "moving history ($mode): anchor cache missing"
+    if [[ $mode == second-parent ]]; then
+      git --git-dir="$fx/origin.git" update-ref refs/heads/main "$anchor^"
+    fi
+    advance_main 2600
+    if [[ $mode == second-parent ]]; then
+      parent=$(omain); tree=$(git --git-dir="$fx/origin.git" rev-parse 'main^{tree}')
+      merge=$(git --git-dir="$fx/origin.git" commit-tree "$tree" -p "$parent" -p "$anchor" -m 'Merge old main (#78)')
+      git --git-dir="$fx/origin.git" update-ref refs/heads/main "$merge"
+    fi
+    for pass in 1 2 3 4; do
+      prior_count=$(wc -l < "$fx/history-calls")
+      oldlive=$(cat "$fx/bc/mirror.history/live")
+      prior_size=$(jq '.commits | length' "$fx/bc/mirror.history/$oldlive.json")
+      tail=$(jq -r '.commits[-1].parents[0] // empty' "$fx/bc/mirror.history/$oldlive.json")
+      advance_main 1; live=$(omain)
+      moving_history_probe() {
+        LIVE=$live
+        eval "$(sed -n '/^mirror_history() {/,/^# .github\/publisher-lanes/{ /^# .github\/publisher-lanes/!p; }' "$here/tools/accept_mirror.sh")"
+        mirror_history "$anchor" || return 1
+        count=$(wc -l < "$fx/history-calls")
+        (( count > prior_count && count <= prior_count + 10 )) || return 1
+        [[ $(cat "$BC/mirror.history/live") == "$LIVE" ]] || return 1
+        jq -e --argjson size "$prior_size" '(.commits | length) > $size' "$HISTORY_FILE" >/dev/null || return 1
+        if (( pass > 1 )); then
+          [[ $(sed -n "$((prior_count + 2))p" "$fx/history-calls" | jq -r .head) == "$tail" ]] || return 1
+        fi
+        if [[ $mode == second-parent ]]; then
+          jq -e --arg old "$anchor" 'all(.commits[]; .sha != $old)' "$HISTORY_FILE" >/dev/null || return 1
+        fi
+        jq -e --arg old "$anchor" 'if .complete then has("pending") | not else .pending == $old end' "$HISTORY_FILE" >/dev/null
+      }
+      basis_probe moving_history_probe || fail "moving history ($mode, pass $pass): lost prefix, anchor or cursor"
+      jq -e '.complete' "$fx/bc/mirror.history/$live.json" >/dev/null && break
+    done
+    [[ $pass == 3 ]] && jq -e '.complete and (has("pending") | not)' "$fx/bc/mirror.history/$live.json" >/dev/null ||
+      fail "moving history ($mode): old tip still pins a >25-page walk"
+  done
   python3 -I - "$here/.github/workflows/batch-pr.yml" <<'PYWF' || fail "mirror-only clone depth/syntax"
 import re, subprocess, sys, yaml
 jobs = yaml.safe_load(open(sys.argv[1]))['jobs']
@@ -915,6 +964,26 @@ safety_flow_tests() {
      $(wc -l < "$fx/history-calls") == 13 && $(sed -n '12p' "$fx/history-calls" | jq -r .head) == "$oldtail" ]] &&
     jq -e '.seqs == [1] and .reason == "receipt expired"' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
     fail "moving history: old env restarted from page one or was not requeued"
+  # A second ten-page prefix cannot reach the previous tip. Save BOTH its
+  # pagination progress and its old-chain anchor, then resume after main moves.
+  setup; row 1 proofs/expired.lean expired '.expires = 1'; publish; advance_main 1100
+  before=$(omain); run
+  local anchor=$before prefix tail
+  oldtail=$(jq -r '.commits[-1].parents[0]' "$fx/bc/mirror.history/$anchor.json")
+  advance_main 1100; prefix=$(omain); run
+  tail=$(jq -r '.commits[-1].parents[0]' "$fx/bc/mirror.history/$prefix.json")
+  [[ $RC == 0 && ! -s $MOCK_SITE/mirror_requeued.log && $(wc -l < "$fx/history-calls") == 20 &&
+     $(cat "$fx/bc/mirror.history/live") == "$prefix" &&
+     $(jq -r .pending "$fx/bc/mirror.history/$prefix.json") == "$anchor" ]] ||
+    fail "moving prefix: newest partial prefix or pending old anchor lost"
+  advance_main 1; before=$(omain); run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log &&
+     $(wc -l < "$fx/history-calls") -le 30 &&
+     $(sed -n '22p' "$fx/history-calls" | jq -r .head) == "$tail" &&
+     $(sed -n '23p' "$fx/history-calls" | jq -r .head) == "$oldtail" ]] &&
+    jq -e '.seqs == [1] and .reason == "receipt expired"' "$MOCK_SITE/mirror_requeued.log" >/dev/null &&
+    jq -e 'has("pending") | not' "$fx/bc/mirror.history/$before.json" >/dev/null ||
+    fail "moving prefix: pagination restarted or older landing evidence stayed undiscovered"
   setup; row 1 proofs/expired.lean expired '.expires = 1'; publish; advance_main 110; before=$(omain); run
   [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log ]] &&
     jq -e '.seqs == [1] and .reason == "receipt expired"' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||

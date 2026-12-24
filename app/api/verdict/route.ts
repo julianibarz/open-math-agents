@@ -111,6 +111,8 @@ async function post(req: Request) {
     if (!Number.isSafeInteger(seq) || seq <= 0 || typeof b.mergeSha !== "string" || !/^[0-9a-f]{40}$/.test(b.mergeSha)) return json({ error: "bad_request" }, 400);
     const rec = await store.receiptForCredit(seq);
     if (!rec) return json({ error: "no_such_receipt" }, 404);
+    // Acceptance already awarded this receipt. Both single and bulk landing replays are acknowledgements only.
+    if (rec.credit === "ok") return json({ ok: true, already_credited: true });
     if (rec.state === "accepted") {
       // (OMA_ACCEPT_CREDIT only: its receipt verified and creditable, mergeSha its env_commit, as owed() gave it; else as
       // any receipt not landed)
