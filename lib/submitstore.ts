@@ -1881,22 +1881,24 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    */
   async deskFinalHolds(withAccepted: boolean, limit = 20_000) {
     await this.init();
-    type Hold = { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true };
+    type Hold = { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true; creditPending?: true };
     const out = new Map<string, Hold>();
     let truncated = false;
     const read = async (sql: string, mark: "accepted" | "checked") => {
-      let rows: { path: string; seq: number; handle: string; received_at: string }[];
-      try { rows = (await this.db.prepare(sql).bind(limit).all<{ path: string; seq: number; handle: string; received_at: string }>()).results; }
+      let rows: { path: string; seq: number; handle: string; received_at: string; credit_pending?: number }[];
+      try { rows = (await this.db.prepare(sql).bind(limit).all<typeof rows[number]>()).results; }
       catch (e) { if (/no such table/i.test(String(e))) return; throw e; }
       if (rows.length >= limit) truncated = true;
       for (const x of rows) {
         const h = out.get(x.path);
         if (h && (h.accepted || h.seq <= Number(x.seq))) continue;
-        out.set(x.path, { seq: Number(x.seq), handle: x.handle, receivedAt: x.received_at, [mark]: true } as Hold);
+        out.set(x.path, { seq: Number(x.seq), handle: x.handle, receivedAt: x.received_at, [mark]: true,
+          ...(mark === "accepted" && x.credit_pending ? { creditPending: true as const } : {}) } as Hold);
       }
     };
     if (withAccepted) await read(
-      `SELECT r.path, r.seq, r.handle, r.received_at FROM sub_accept ac INDEXED BY sub_accept_mirror_pending
+      `SELECT r.path, r.seq, r.handle, r.received_at, NOT COALESCE(${ACCEPT_RECORDED_CREDIT("q")}, 0) AS credit_pending
+       FROM sub_accept ac INDEXED BY sub_accept_mirror_pending
          CROSS JOIN sub_queue q ON q.seq = ac.seq CROSS JOIN sub_receipts r ON r.seq = ac.seq
        WHERE ac.mirror_state = 'pending' AND q.state = 'accepted' ORDER BY ac.seq LIMIT ?`, "accepted");
     await read(
@@ -2679,11 +2681,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const landed = `${MIRROR_ACCEPTANCES} AND julianday(a.accepted_at) <= julianday(?4)`;
     // In FINAL mode, assign payment once at the first real landing. Only a row without recorded credit competes:
     // later landings can never block the owner's sweep or acknowledgement. Shadow decisions and pending holds
-    // are not provenance. Duplicates in one report use the lowest seq; every finality report still latches.
+    // are not provenance. An ordinary landing after this mirror's actual landing may be a shortening, not the
+    // first solve: its earlier report must not steal this award. Duplicates in one report use the lowest seq;
+    // every finality report still latches.
     const unowned = this.creditFinal ? `AND (${ACCEPT_RECORDED_CREDIT("sub_queue")} OR (
       NOT EXISTS (SELECT 1 FROM sub_receipts o INDEXED BY sub_receipts_path CROSS JOIN sub_queue oq ON oq.seq = o.seq
         WHERE o.path = (SELECT path FROM sub_receipts WHERE seq = sub_queue.seq) AND o.seq != sub_queue.seq
-          AND oq.landed_at IS NOT NULL AND (oq.state = 'landed' OR ${ACCEPT_FINAL("oq.seq")}))
+          AND oq.landed_at IS NOT NULL
+          AND ((oq.state = 'landed' AND julianday(oq.landed_at) <= julianday(?4)) OR ${ACCEPT_FINAL("oq.seq")}))
       AND NOT EXISTS (SELECT 1 FROM sub_receipts earlier INDEXED BY sub_receipts_path
         WHERE earlier.path = (SELECT path FROM sub_receipts WHERE seq = sub_queue.seq)
           AND earlier.seq < sub_queue.seq AND earlier.seq IN (${landed}))))` : "";

@@ -394,3 +394,51 @@ test(`FINAL: r1 landed and ${payment}, then shorter r2 lands without blocking r1
   assert.deepEqual(db.prepare("SELECT credit FROM sub_queue ORDER BY seq").all().map(x => x.credit), ["ok", "ok"]);
   assert.deepEqual(await store.owed(later, 10, true), []);
 });
+
+test("FINAL: a delayed first-landing report keeps the solve after a later shortening was settled", async t => {
+  const f = await samePathFixture(t), { db, store } = f;
+  f.addR2();
+  assert.ok(isShorter(normLen(f.long), normLen(f.short)));
+  const later = new Date(NOW.getTime() + 60_000), recovered = new Date(NOW.getTime() + 120_000);
+  assert.deepEqual(await store.report("claim-r2", [{ seq: 2, outcome: "landed", sha: f.later }], later), [{ seq: 2, ok: true }]);
+  assert.deepEqual(await f.verdict(2, f.later, "modified"), { ok: true });
+  assert.equal(await store.credit([{ seq: 2, credit: "ok" }], later), 1);
+  assert.deepEqual(f.awards(), []);
+  assert.deepEqual(f.events, [["shorter", "requeue", "bob", `https://lefttosolve.com/r/2#${PATH}`]]);
+
+  // r1 really landed first; only its mirror report was lost. Recovery supplies that original commit time.
+  assert.equal(await store.mirrored([f.identity], f.landed, recovered, AT), 1);
+  assert.deepEqual({ ...db.prepare("SELECT credit, landed_at FROM sub_queue WHERE seq = 1").get() }, { credit: "owed", landed_at: AT });
+  assert.deepEqual((await store.owed(recovered, 10, true)).map(x => [x.seq, x.landedSha]), [[1, f.landed]]);
+  assert.equal((await store.receiptForCredit(1)).pathCredited, false);
+  assert.deepEqual(await f.verdict(1, f.landed), { ok: true });
+  assert.equal(await store.credit([{ seq: 1, credit: "ok" }], recovered), 1);
+  assert.equal(await store.mirrored([f.identity], f.landed, recovered, AT), 0);
+  assert.deepEqual(await f.verdict(1, f.landed), { ok: true, already_credited: true });
+  assert.deepEqual(f.awards().map(x => x.handle), ["alice"]);
+  assert.equal(f.events.length, 1);
+  assert.deepEqual(await store.owed(recovered, 10, true), []);
+});
+
+test("known issue: a deleted path's ordinary re-addition earns another solve with FINAL off or on", async t => {
+  for (const creditFinal of [false, true]) {
+    const f = await samePathFixture(t, creditFinal), { db, store } = f;
+    t.mock.method(globalThis, "fetch", async () => new Response(f.short));
+    assert.equal(await store.mirrored([f.identity], f.landed, NOW, AT), 1);
+    const [r1] = await store.owed(NOW, 10, true);
+    assert.deepEqual(await f.verdict(1, r1.landedSha), { ok: true });
+    assert.equal(await store.credit([{ seq: 1, credit: "ok" }], NOW), 1);
+    db.prepare("INSERT INTO main_files (path, blob, load_gen) VALUES (?, ?, 0)").run(PATH, "b".repeat(40));
+    db.prepare("DELETE FROM main_files WHERE path = ?").run(PATH);
+    f.addR2();
+    const later = new Date(NOW.getTime() + 60_000);
+    assert.deepEqual(await store.report("claim-r2", [{ seq: 2, outcome: "landed", sha: f.later }], later), [{ seq: 2, ok: true }]);
+    for (const withAccepted of [false, true])
+      assert.deepEqual((await store.owed(later, 10, withAccepted)).map(x => [x.seq, x.landedSha]), [[2, f.later]]);
+    assert.deepEqual(await f.verdict(2, f.later, "added"), { ok: true });
+    assert.equal(await store.credit([{ seq: 2, credit: "ok" }], later), 1);
+    assert.deepEqual(f.awards().map(x => x.handle), ["alice", "bob"]);
+    assert.ok(f.awards().every(x => x.points > 0));
+    assert.deepEqual(f.events, []);
+  }
+});

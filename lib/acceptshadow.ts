@@ -645,14 +645,15 @@ export async function acceptShadow(db: D1Like, claim: string, files: AcceptFile[
   stmts.push(db.prepare(ACCEPT_FILL_ADVANCE), db.prepare(ACCEPT_DOUBLE_FILL).bind(nowIso),
     db.prepare(ACCEPT_ALERT_DOUBLE).bind(nowIso, seqs, op), db.prepare(ACCEPT_ALERT_ON_MAIN).bind(nowIso, seqs, op), db.prepare(ACCEPT_ALERT_TWICE).bind(nowIso, seqs, op),
     db.prepare(ACCEPT_OUTCOME_FILL).bind(nowIso), db.prepare(ALERT_READ).bind(nowIso, op));
-  // FINAL waits for the mirror latch; base mode reports credit at acceptance. Retries report the same state.
-  stmts.push(db.prepare(`SELECT a.seq, a.would_credit, a.would_credit_sans_ledger, a.refuse_reason, a.mirror_state, q.state FROM sub_accept a LEFT JOIN sub_queue q ON q.seq = a.seq
+  // FINAL waits for the mirror latch; base mode reports recorded acceptance credit. Turning FINAL off cannot
+  // make a still-provisional row look credited on retry.
+  stmts.push(db.prepare(`SELECT a.seq, a.would_credit, a.would_credit_sans_ledger, a.refuse_reason, a.mirror_state, a.credited_at, q.state FROM sub_accept a LEFT JOIN sub_queue q ON q.seq = a.seq
       WHERE a.seq IN (SELECT value FROM json_each(?)) ORDER BY a.seq`).bind(seqs));
-  const res = (await db.batch(stmts)) as { results?: { seq: number; would_credit: number; would_credit_sans_ledger: number; refuse_reason: string | null; mirror_state: string | null; state: string | null }[] }[];
+  const res = (await db.batch(stmts)) as { results?: { seq: number; would_credit: number; would_credit_sans_ledger: number; refuse_reason: string | null; mirror_state: string | null; credited_at: string | null; state: string | null }[] }[];
   logRedAlerts((res.at(-2)?.results ?? []) as unknown as AlertRow[]);
   return (res.at(-1)?.results ?? []).map((x) => ({
     seq: Number(x.seq), wouldCredit: Number(x.would_credit) === 1, wouldCreditSansLedger: Number(x.would_credit_sans_ledger) === 1, refuse: x.refuse_reason ? x.refuse_reason.split(",") : [], sigOk: sigOk.get(Number(x.seq)) ?? false,
-    credited: x.state === "accepted" && (!deps.creditFinal || x.mirror_state === "done"),
+    credited: x.state === "accepted" && x.credited_at !== null && (!deps.creditFinal || x.mirror_state === "done"),
     ...(x.state === "accepted" ? { accepted: true as const } : {}),
   }));
 }

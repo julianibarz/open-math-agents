@@ -1007,8 +1007,9 @@ export async function earliestView(store: Pick<QueueStore, "earliestOutstanding"
  * 200 paths would make a long key.
  */
 export const EARLIEST_TTL = 20;
-/** A receipt that keeps a problem from an asker (QueueStore.deskHolds; lib/taken-core.ts siteHolds decides). */
-export type DeskHold = { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true };
+/** A receipt that keeps a problem from an asker (QueueStore.deskHolds; lib/taken-core.ts siteHolds decides).
+ * creditPending marks persisted provisional credit, including after FINAL is disabled. */
+export type DeskHold = { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true; creditPending?: true };
 /** POST /api/queue {action: "blockers"}: cached this many seconds (one read of the deferred receipts for every batch job). */
 export const BLOCKERS_TTL = 300;
 /** At most this many blocking batches in the view (tools/batch_pr.sh reads them all). */

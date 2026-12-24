@@ -167,7 +167,7 @@ export type TakenAnswer =
  * (lib/deskholds.ts readDeskHolds); accepted: checked, waiting for the mirror to land it
  * (it holds its place whoever its author, however old); checked: the checking server accepted
  * it (a verified production-key receipt) and its outcome is still open (it holds its path until landed or rejected). */
-export type Queued = ReadonlyMap<string, { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true }>;
+export type Queued = ReadonlyMap<string, { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true; creditPending?: true }>;
 
 /** How long another author's ordinary site receipt (not yet checked) holds its problem: 24 h (Guillaume, 21 Dec, B(2):
  * 784 of the 2,712 already_on_main/not_shorter rejects of 20 Dec followed another handle's receipt of the same path by
@@ -220,7 +220,7 @@ export function takenView(ids: string[], me: string, taken: ReadonlyMap<string, 
         if (e.accepted) {   // checked and holding its place until the mirror lands or requeues it
           out[id] = {
             taken: true, why: "site", seq: e.seq, by: e.handle, since: e.receivedAt, passed: true, accepted: true, ...(q !== id ? { twin: q } : {}),
-            hint: creditFinal
+            hint: creditFinal || e.creditPending
               ? `${q !== id ? `proofs/${q}.lean${also}` : "This"} is checked, waiting to land (receipt ${e.seq}, ${e.receivedAt}); its place is held until the mirror lands or requeues it: take another problem.`
               : `${q !== id ? `proofs/${q}.lean${also}` : "This"} was accepted and credited (receipt ${e.seq}, ${e.receivedAt}); it reaches main shortly: a copy earns 0 points, take another problem.`,
           };

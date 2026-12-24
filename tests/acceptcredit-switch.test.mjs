@@ -336,6 +336,38 @@ test("switching CREDIT off keeps provisional credit hidden and unpayable, regard
   }
 });
 
+test("disabling FINAL with CREDIT still on cannot display provisional acceptance as credited", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[6], true);
+  assert.equal((await f.accept()).body.results[0].credited, false);
+  const identities = mirrorAcceptances(f.db, [1]);
+  globalThis.__creditEnv.OMA_ACCEPT_CREDIT_FINAL = "0";
+  f.store = (await import(`../lib/submitenv.ts?credit-switch=${++storeModule}`)).submitStore();
+  assert.equal(acceptCreditLive(), true);
+  assert.equal(acceptCreditAtAcceptance(), true);
+  for (let retry = 0; retry < 2; retry++) {
+    const response = await f.accept();
+    assert.equal(response.status, 200);
+    assert.equal(response.body.shadow, false);
+    assert.equal(response.body.results[0].accepted, true);
+    assert.equal(response.body.results[0].credited, false);
+    assert.deepEqual({...f.db.prepare("SELECT q.credit, q.landed_at, a.credited_at FROM sub_queue q JOIN sub_accept a USING (seq)").get()},
+      {credit:null, landed_at:null, credited_at:null});
+    const v = await views(f);
+    assert.match(v.taken.hint, /checked, waiting to land/);
+    assert.doesNotMatch(v.taken.hint, /credited/);
+    assert.equal(v.points, 12);
+    assert.deepEqual(await owed(), []);
+    for (const sha of [ENV, MIRROR]) assert.equal((await verdict(sha)).status, 409);
+  }
+  t.mock.timers.setTime(Date.parse(LANDED));
+  assert.equal((await queue("mirrored", {seqs:[1], acceptances:identities, mirror_sha:MIRROR, mergedAt:LANDED})).body.updated, 1);
+  assert.equal((await f.accept()).body.results[0].credited, true);
+  assert.deepEqual(await owed(), [[1, MIRROR]]);
+  await pay(MIRROR);
+  assert.equal(f.profile().points, 19);
+});
+
 test("base mode mirror before the sweep preserves acceptance score time and env-commit credit", async t => {
   t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
   const f = await setup(t, MODES[3]);

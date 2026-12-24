@@ -156,6 +156,13 @@ landings) to guard against operator mistakes. That guard is not implemented; the
 
 ## Known issues
 
+- (P1, pre-existing) Deleting a credited path and then landing an ordinary added-file receipt on that path
+  can award a second solve: reproduced on main `f52460a` and base `352f62b` with FINAL off, and here with
+  FINAL off or on. Ordinary `landed` rows are
+  swept and paid per receipt, without durable path ownership; shortening landings still record only a `shorter`
+  event. Preserved here to keep base behavior unchanged. Regression: `tests/mirror-points.test.mjs`,
+  "known issue: a deleted path's ordinary re-addition earns another solve with FINAL off or on".
+
 From the round-4 reviews (Codex and Neon):
 - (P1, FINAL off) Path double-pay remains possible: receipt r1 is credited, then requeued, then rejected; receipt r2 on the
   same path can be paid again. The receipt-level replay checks preserve r1's award but do not reserve that path's
