@@ -115,7 +115,7 @@ async function get(req: Request) {
  *   mirror_requeue {seqs, acceptances, reason}: atomically return matching pending acceptances to the queue.
  *   mirrored {seqs, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state
  *          'done'); idempotent, never a credit: {ok, updated}. All three: 409 accept_killed (the kill switch) or
- *          accept_credit_off (OMA_ACCEPT_CREDIT off)
+ *          accept_credit_off (no submissions binding). They keep working with OMA_ACCEPT_CREDIT off, to drain.
  *   pr_ledger_put {gen, part, parts, seed, base_gen, final, through_at, from_at, rows: [{path, filing_at, pr, merged, blob}], epoch,
  *          contract: 12} (or the probe {probe: true}, or {invalidate: true, reason, contract: 12}): the PR ledger bridge
  *          (lib/acceptshadow.ts prLedgerPut; Julian's contract 12, pr-ingest r14 docs/pr-ledger-put.md: a seed replaces
@@ -275,9 +275,9 @@ async function post(req: Request) {
       return json({ ok: true, released, ...(released.length ? {} : { note: "that receipt is not quarantined" }) });
     }
     case "owed": {
-      // (OMA_ACCEPT_CREDIT on and not killed: the receipts credited at acceptance too, landedSha their env_commit)
-      const sh = (await acceptEnv())?.acceptShadowEnv();
-      const withAccepted = !!sh && sh.credit && !sh.kill && (await acceptKillRecord(sh.db)) === null;
+      // Existing acceptance credits remain payable during drain, landedSha their env_commit.
+      const sh = (await acceptEnv())?.acceptHoldsEnv();
+      const withAccepted = !!sh && !sh.kill && (await acceptKillRecord(sh.db)) === null;
       if (withAccepted) await ensureAcceptSchema(sh!.db);
       const limit = Math.min(200, Math.max(1, Math.floor(Number(b.limit) || 100)));
       return json({ ok: true, files: await (withAccepted ? store.owed(now, limit, true) : store.owed(now, limit)) });
@@ -344,13 +344,12 @@ async function post(req: Request) {
     case "mirrored":
     case "mirror_requeue":
     case "mirror_pending": {
-      // the bulk mirror (tools/accept_mirror.sh, docs/accept-mirror.md): only while the credit at acceptance is on and the
-      // kill switch is off (409 accept_killed / accept_credit_off: the tool then stops and pushes nothing)
-      const a = await acceptEnv(), sh = a?.acceptShadowEnv();
+      // Turning off new acceptance credit must still allow existing acceptances to drain or requeue.
+      // The kill switch remains a hard stop (409 accept_killed: the tool stops and pushes nothing).
+      const a = await acceptEnv(), sh = a?.acceptHoldsEnv();
       if (!sh) return json({ error: "accept_credit_off" }, 409);
       await store.init();
       if (sh.kill || (await acceptKillRecord(sh.db)) !== null) return json({ error: "accept_killed" }, 409);
-      if (!sh.credit) return json({ error: "accept_credit_off" }, 409);
       await ensureAcceptSchema(sh.db);
       if (b.action === "mirror_pending") {
         // {limit, after?}: read only, ascending seq > after, within MAX_BYTES of bodies; more: rows remain

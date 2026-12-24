@@ -201,6 +201,20 @@ test('credited receipts never append another award or shorter event through sing
   const other=await token({workflow_ref:'o/r/.github/workflows/backlog.yml@refs/heads/main'});
   assert.equal((await send([item],other)).results[0].status,401);
 });
+test('another row holding path credit blocks both single and bulk verdict awards',async()=>{
+  reset();
+  for (const state of ['accepted','landed']) {
+    fixture.receipts[10]={seq:10,state,credit:'owed',pathCredited:true,landedSha:base.mergeSha,
+      path:'proofs/A.lean',handle:'bob',content:src,gitBlob:base.sourceBlob};
+    const item={receipt:10,mergeSha:base.mergeSha};
+    const response=await single(new Request('https://example.test/api/verdict',
+      {method:'POST',body:JSON.stringify({...item,oidc})}));
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),{ok:true,already_credited:true});
+    assert.deepEqual((await send([item])).results[0],{index:0,status:200,body:{ok:true,already_credited:true}});
+  }
+  assert.deepEqual(fixture.calls,[]);
+});
 test('store failures never expose staged acknowledgements; concurrent requests stay isolated',async()=>{
   reset();fixture.commit=async()=>{throw Error('timeout after commit')};
   const r=await send([base,null]);assert.equal(r.results[0].status,503);assert.equal(r.results[1].status,400);

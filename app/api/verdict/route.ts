@@ -112,13 +112,11 @@ async function post(req: Request) {
     const rec = await store.receiptForCredit(seq);
     if (!rec) return json({ error: "no_such_receipt" }, 404);
     // Acceptance already awarded this receipt. Both single and bulk landing replays are acknowledgements only.
-    if (rec.credit === "ok") return json({ ok: true, already_credited: true });
+    if (rec.credit === "ok" || rec.pathCredited) return json({ ok: true, already_credited: true });
     if (rec.state === "accepted") {
-      // (OMA_ACCEPT_CREDIT only: its receipt verified and creditable, mergeSha its env_commit, as owed() gave it; else as
-      // any receipt not landed)
-      // (OMA_ACCEPT_CREDIT on, the kill switch off: lib/acceptenv.ts, loaded only here; not loadable: off)
-      const ae = await import("@/lib/acceptenv").catch(() => null), sh = ae?.acceptShadowEnv();
-      const live = !!sh && sh.credit && !sh.kill && (await acceptKillRecord(sh.db)) === null;
+      // Existing acceptance credits remain payable during drain, with the kill switch still enforced.
+      const ae = await import("@/lib/acceptenv").catch(() => null), sh = ae?.acceptHoldsEnv();
+      const live = !!sh && !sh.kill && (await acceptKillRecord(sh.db)) === null;
       const gate = acceptedCreditGate(rec.state, live, live ? await store.acceptedReceipt(seq) : null, b.mergeSha);
       if (!gate.ok) return json({ error: gate.error, hint: "report the landing to /api/queue first" }, 409);
       acceptedAt = true;

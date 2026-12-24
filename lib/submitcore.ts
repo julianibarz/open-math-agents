@@ -918,6 +918,8 @@ export type CreditState = { seq: number; credit: "ok" | "held" | "withheld" | "o
 /** A receipt as the ledger credits it; landedAt: its first acceptance or landing (ISO, the original score time). */
 export type CreditReceipt = QueueFile & { state: string; landedSha: string | null; landedAt?: string | null;
   credit?: CreditState["credit"] | null;
+  /** Another receipt holds this path's credit, including after requeue or rejection. */
+  pathCredited?: boolean;
   /** its body is in the files' bucket (lib/hfbucket.ts) and could not be read now: content is empty, not the file */
   bodyUnavailable?: true };
 export interface QueueStore {
