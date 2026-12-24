@@ -593,6 +593,8 @@ r_submit() {
         for k in "${chunk[@]}"; do RSTATE[$k]=sent; RBASE[$k]=$base; RBAT[$k]=$r_bid; BYID[s${SEQ[$k]}]=$k; done
         if (( ${STRAGGLERS:-0} )); then
           local sent_at; sent_at=$(date +%s)
+          # Only an unanswered send age, never a Lean clock. Sync resends start
+          # afresh; time waiting for main to sync is not checker execution.
           for k in "${chunk[@]}"; do STRAGGLER_SENT_AT[$k]=$sent_at; done
         fi
         RB+=("$r_bid"); RAFTER[$r_bid]=0; printf '%s\n' "$r_bid" >> "$BC/remote.batches"; checked=1
@@ -1016,6 +1018,7 @@ r_verdict() {
       VERDICT[$i]=accepted; REASON[$i]=""; ENVC[$i]=$ec; CHECKED["$i"]=1; HZACC[$i]=1 ;;   # (HZACC: tools/site_batch.sh accept_shadow)
     *)
       if (( lean )); then
+        if (( ${STRAGGLERS:-0} )) && stragglers_release timeout "$i"; then return; fi
         # (the second-try rule, as a timeout here: only when Lean itself had (nearly) the whole try)
         if (( SLOW[i] == 0 )); then
           keep_place "$i" "second try: a check ran over its time limit; it is checked once more in a later batch" "$second_retry"; SLOWREP[$i]=1
@@ -1417,7 +1420,7 @@ remote_checks() {
   done
   r_until=0
   # A poll can cross both the release age and a wait limit. Release eligible
-  # files before fault routing can reject them under the week rule.
+  # files uncounted before fault routing can reject them under the week rule.
   if (( ${STRAGGLERS:-0} )); then stragglers_release remote || :; fi
   # The files left undecided, routed before r_settle, so that their dependents follow them (checked here with a
   # prerequisite checked here; back with a prerequisite that went back; rejected with a rejected one):
@@ -1459,9 +1462,6 @@ remote_checks() {
   (( ${#cut[@]} )) && r_infra "the checking server did not answer the POST that sent it within the ${r_wait}s wait: tried again" "${cut[@]}"
   (( ${#unsent[@]} )) && r_infra "$([[ $why == lost ]] && echo "the checking server stopped answering before it was sent" || echo "the checking server had no room for it within ${r_wait}s"): tried again" "${unsent[@]}"
   r_settle   # (the dependents follow: a file whose prerequisite is checked here, went back or was rejected)
-  # Faults routed to LOCAL at the end of the wait must get the same opportunity,
-  # before r_hosted or run_phases routes/starts those checks.
-  if (( ${STRAGGLERS:-0} )); then stragglers_release remote || :; fi
   for (( ri = 0; ri < N; ri++ )); do
     [[ -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} ]] || continue
     if [[ -n ${LOCAL[$ri]:-} ]]; then   # (the landing stopped: no check here either; else run_phases checks it. One to be

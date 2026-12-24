@@ -431,6 +431,9 @@ jobs:
       - name: Opt-in site landing coalescing (local bare origins)
         run: bash tests/test_site_land_coalesce.sh
       - name: Opt-in site straggler release (local bare origins)
+        # read_tree shares only this commit's blobs, so there is no pre-feature
+        # tools baseline here (even when PARENTS supplies parent commit/tree ids).
+        # Local history comparisons use SITE_STRAGGLER_BASELINE; no extra Git read.
         run: bash tests/test_site_stragglers.sh
       - name: This run's one read of the repository (.github/read_tree.sh, a Git that refuses reads)
         run: bash tests/test_read_tree.sh
@@ -477,7 +480,7 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Submissions through the site (signed manifests, door checks, receipt chain, D1 store, the queue)
-        run: node --experimental-strip-types --no-warnings --test tests/submit.test.mjs tests/prereqhold.test.mjs tests/hzreceipt.test.mjs tests/acceptshadow.test.mjs tests/acceptroute.test.mjs tests/acceptaudit.test.mjs tests/acceptledger9.test.mjs tests/acceptledger10.test.mjs tests/acceptledger12.test.mjs
+        run: node --experimental-strip-types --no-warnings --test tests/submit.test.mjs tests/prereqhold.test.mjs tests/hzreceipt.test.mjs tests/acceptshadow.test.mjs tests/acceptroute.test.mjs tests/acceptaudit.test.mjs tests/acceptledger9.test.mjs tests/acceptledger10.test.mjs tests/acceptledger12.test.mjs tests/test_site_stragglers_store.mjs
       - name: The site's index of main (lib/mainindex.ts, tools/main_sync.py, the main_sync queue action, --main-observe)
         run: node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs && bash tests/test_main_sync.sh && bash tests/test_main_observe.sh
       - name: Status and queue pages (rules, collector, alerts)

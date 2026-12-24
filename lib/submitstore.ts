@@ -2006,6 +2006,18 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const out: { seq: number; ok: boolean; rejected?: string }[] = [];
     for (let r of results) {
       const asSent = r;
+      // A release and an accept serialize on the held queue row. Invalidate an
+      // earlier shadow in the release's own transaction; an accept after it is
+      // refused as not_held by ACCEPT_UPSERT (acceptshadow.ts). A live acceptance
+      // that won first is final: it is no longer claimed, so neither update runs.
+      // sub_accept exists only after the accept feature has been used.
+      const clearAccept = r.outcome !== "landed" && r.reason?.startsWith("straggler release:") &&
+        await this.db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'sub_accept'").first()
+        ? [this.db.prepare(`UPDATE sub_accept SET would_credit = 0, would_credit_sans_ledger = 0,
+             refuse_reason = 'straggler_released', updated_at = ?3
+           WHERE seq = ?1 AND claim = ?2 AND mirror_state IS NULL
+             AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND claim = ?2 AND state = 'claimed')`)
+          .bind(r.seq, claim, nowIso)] : [];
       let res: unknown;
       // (ended.backstop: the 96 h backstop, re-checked when the rejection is written, pastBackstop; the other limits not)
       const ended: { reason: string; backstop: boolean } | null = r.outcome !== "defer" ? null : r.keep ? await this.keep(claim, r, now)
@@ -2013,6 +2025,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
           ? await this.overKept(r.seq, now, r.reason).then((x) => (x ? { reason: x, backstop: true } : null)) : null;   // the backstop holds for a deferral with no keep too
       let rejected = ended?.reason;
       if (ended) r = { seq: r.seq, outcome: "rejected", reason: ended.reason };
+      const countedRelease = r.outcome === "fault" && Boolean(r.retryAt) && r.reason?.startsWith("straggler release:");
+      if (countedRelease) {
+        const q = await this.db.prepare("SELECT attempts FROM sub_queue WHERE seq = ? AND claim = ? AND state = 'claimed'").bind(r.seq, claim).first<{ attempts: number }>();
+        if (q && q.attempts >= MAX_ATTEMPTS) r = { seq: r.seq, outcome: "rejected", reason: `the checks failed ${MAX_ATTEMPTS} times: ${r.reason ?? ""}`.slice(0, 300) };
+      }
       if (r.outcome === "landed") {   // only from the claim that holds the file (its lease may have run out, if no other
         // claim took the file since): a lapsed claim's push is recognised on main by the claim that holds it now
         // (tools/site_batch.sh, "landed earlier"), so a landing is never recorded, or credited, from a claim that lost it
@@ -2023,11 +2040,12 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
                claim_until = NULL, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
           ).bind(r.sha, nowIso, nowIso, r.seq, claim),
         ])).at(-1);
-      } else if (r.outcome === "defer") {   // a blocker that may clear (an earlier pull request, a review flag): later;
-        // not a failed attempt (the claim's count is given back). slow: a second try owed, counted (sub_slow) in the same
+      } else if (r.outcome === "defer" || (countedRelease && r.outcome === "fault")) {   // a blocker that may clear (an earlier pull request, a review flag): later;
+        // A straggler fault keeps the current attempt; ordinary deferrals refund it.
+        // slow: a second try owed, counted (sub_slow) in the same
         // batch as the release, only while this claim holds the file: per receipt, both or neither (a report that fails part-way
         // leaves the receipts it did not reach as they were)
-        const d = this.deferStmts(r, claim, nowIso);
+        const d = [...clearAccept, ...this.deferStmts(r, claim, nowIso, Boolean(countedRelease))];
         res = d.length > 1 ? (await this.db.batch(d)).at(-1) : await d[0].run();
       } else if (r.outcome === "rejected") {
         const tally = !ended && isWaste(r.reason) ? this.tallyWaste(r.seq, claim, true, now) : [];
@@ -2037,6 +2055,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         const backstop = Boolean(ended?.backstop);
         const fallback = backstop ? this.deferStmts(asSent, claim, nowIso) : [];
         const out1 = await this.db.batch([
+          ...clearAccept,
           ...tally,
           this.db.prepare(
             `UPDATE sub_queue SET state = 'rejected', reason = ?1, claim_until = NULL, updated_at = ?2 WHERE seq = ?3 AND claim = ?4 AND state = 'claimed'
@@ -2045,21 +2064,22 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
           ...fallback,
           this.release(r.seq),
         ]);
-        res = out1[tally.length];
+        res = out1[clearAccept.length + tally.length];
         if (backstop && changes(res) === 0) {   // not rejected: deferred (the backstop moved), or the same report again
-          if (changes(out1[tally.length + fallback.length]) > 0) { out.push({ seq: r.seq, ok: true }); continue; }
+          if (changes(out1[clearAccept.length + tally.length + fallback.length]) > 0) { out.push({ seq: r.seq, ok: true }); continue; }
           const cur = await this.db.prepare("SELECT state, claim FROM sub_queue WHERE seq = ?").bind(r.seq).first<{ state: string; claim: string | null }>();
           if (!(cur?.state === "rejected" && cur.claim === claim)) { out.push({ seq: r.seq, ok: false }); continue; }
         }
       } else {   // a fault: back in the queue, or rejected after MAX_ATTEMPTS
         res = (await this.db.batch([
+          ...clearAccept,
           this.db.prepare(
             `UPDATE sub_queue SET state = CASE WHEN attempts >= ? THEN 'rejected' ELSE 'queued' END,
                reason = CASE WHEN attempts >= ? THEN ? ELSE reason END, claim = NULL, claim_until = NULL, updated_at = ?
              WHERE seq = ? AND claim = ? AND state = 'claimed'`,
           ).bind(MAX_ATTEMPTS, MAX_ATTEMPTS, `the checks failed ${MAX_ATTEMPTS} times: ${r.reason ?? ""}`.slice(0, 300), nowIso, r.seq, claim),
           this.release(r.seq),
-        ]))[0];
+        ]))[clearAccept.length];
       }
       let ok = changes(res) > 0;
       if (!ok) {   // the same report again (a retried request): a no-op that succeeds
@@ -2140,8 +2160,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * A deferral that keeps a refused push's place, counted (only from the claim that holds the file): null while it may
    * keep it, else the reason it is rejected with.
    */
-  private deferStmts(r: QueueResult, claim: string, nowIso: string): D1Stmt[] {
-    // not a failed attempt (the claim's count is given back). slow: a second try owed, counted (sub_slow) in the same
+  private deferStmts(r: QueueResult, claim: string, nowIso: string, countedRelease = false): D1Stmt[] {
+    // A straggler fault keeps the current attempt; ordinary deferrals refund it.
+    // slow: a second try owed, counted (sub_slow) in the same
     // batch as the release, only while this claim holds the file: per receipt, both or neither (a report that fails part-way
     // leaves the receipts it did not reach as they were). slowPassed clears the counts, slow and runnerFault add to them,
     // then the release (the last statement)
@@ -2163,7 +2184,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       : this.db.prepare(`DELETE FROM sub_needs_local WHERE seq IN (SELECT seq ${held})`).bind(r.seq, claim));
     return [...pre, this.db.prepare(
       `UPDATE sub_queue SET state = 'queued', reason = ?, retry_at = ?, claim = NULL, claim_until = NULL,
-         attempts = MAX(attempts - 1, 0), updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
+         attempts = ${countedRelease ? "attempts" : "MAX(attempts - 1, 0)"}, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
     ).bind(r.reason ?? "", r.retryAt ?? null, nowIso, r.seq, claim)];
   }
   private async keep(claim: string, r: QueueResult, now: Date): Promise<{ reason: string; backstop: boolean } | null> {
@@ -2615,11 +2636,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    */
   acceptCreditStmts(seq: number, claim: string, now: Date): D1Stmt[] {
     const nowIso = now.toISOString();
+    // Never use another claim's shadow, even if this receipt has been reclaimed.
+    const creditable = (heldClaim: string) => `${ACCEPT_CREDITABLE("?1")} AND EXISTS (SELECT 1 FROM sub_accept WHERE seq = ?1 AND claim = ${heldClaim})`;
     return [
-      ...this.tallyWaste(seq, claim, false, now, ` AND ${ACCEPT_CREDITABLE("?1")} AND q.claim_until >= '${nowIso}'`),
+      ...this.tallyWaste(seq, claim, false, now, ` AND ${creditable("q.claim")} AND q.claim_until >= '${nowIso}'`),
       this.db.prepare(
         `UPDATE sub_queue SET state = 'accepted', landed_sha = NULL, landed_at = ?3, credit = 'owed', credit_due = NULL,
-           claim_until = NULL, updated_at = ?3 WHERE seq = ?1 AND claim = ?2 AND state = 'claimed' AND claim_until >= ?3 AND ${ACCEPT_CREDITABLE("?1")}`,
+           claim_until = NULL, updated_at = ?3 WHERE seq = ?1 AND claim = ?2 AND state = 'claimed' AND claim_until >= ?3 AND ${creditable("?2")}`,
       ).bind(seq, claim, nowIso),
       this.db.prepare(
         "UPDATE sub_accept SET mirror_state = 'pending' WHERE seq = ?1 AND mirror_state IS NULL AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'accepted')",

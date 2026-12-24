@@ -1035,6 +1035,13 @@ export function parseResults(x: unknown): QueueResult[] {
         ...(o.slowPassed === true ? { slowPassed: true as const } : {}),
         ...(o.needsLocal === true ? { needsLocal: true as const } : {}),
       });
+    } else if (o.outcome === "fault" && typeof o.retryAt === "string" && !Number.isNaN(Date.parse(o.retryAt))
+      && typeof o.reason === "string" && o.reason.startsWith("straggler release:")) {
+      // Opt-in runner policy: the ordinary fault/claim attempt, with the existing
+      // deferral time and routing marks. No new attempt counter.
+      out.push({ seq: o.seq as number, outcome: "fault", reason: o.reason.replace(/\s+/g, " ").slice(0, MAX_REASON),
+        retryAt: new Date(o.retryAt).toISOString(), ...(o.slow === true ? { slow: true as const } : {}),
+        ...(o.needsLocal === true ? { needsLocal: true as const } : {}) });
     } else if (o.outcome === "rejected" || o.outcome === "fault") {
       out.push({ seq: o.seq as number, outcome: o.outcome, reason: String(o.reason ?? "").replace(/\s+/g, " ").slice(0, MAX_REASON) });
     }
