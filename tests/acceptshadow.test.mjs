@@ -1420,7 +1420,7 @@ test('mirror requeue restores one attempt, records the reason and preserves acce
     assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve WHERE seq = 800').get().n, 0);
     assert.equal(t.db.prepare('SELECT mode FROM sub_lane_skip2 WHERE seq = 800').get().mode, 'live');
     assert.deepEqual({ ...t.db.prepare('SELECT mirror_state, would_credit, refuse_reason FROM sub_accept').get() },
-      { mirror_state: null, would_credit: 0, refuse_reason: 'mirror:already_proved:twin beta is on main' });
+      { mirror_state: null, would_credit: 1, refuse_reason: 'mirror:already_proved:twin beta is on main' });
     assert.equal((await t.store.acceptedUnmirrored([t.f.path])).size, 0);
     assert.deepEqual(await t.store.mirrorPending(10, 0, 1000), { more: false, files: [] });
     assert.deepEqual(await t.store.owed(NOW, 10, true), [], 'existing sweep selects only landed or accepted rows');

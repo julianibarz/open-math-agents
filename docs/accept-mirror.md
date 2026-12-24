@@ -28,7 +28,8 @@ A newer acceptance must receive its own recheck. A successful report removes the
 
 **Credit on this main stays governed by acceptance, not mirroring.** `acceptCreditStmts` sets
 `credit = 'owed'` and `landed_at` at acceptance, before bytes land. There is no automatic revocation
-policy (`lib/acceptshadow.ts` explicitly forbids one). Requeue preserves `credit`, `credit_due`,
+policy (`lib/acceptshadow.ts` explicitly forbids one). On this branch a requeued row keeps its points,
+including while it waits to be checked again. Requeue preserves `credit`, `would_credit`, `would_credit_sans_ledger`, `credit_due`,
 `landed_at`, `landed_sha`, the credit audit (`sub_accept_double`) and any points already granted.
 The existing `owed()` and `credit()` state gates select only `accepted`/`landed`, and the verdict gate
 refuses queued rows: after requeue an unpaid credit label remains stored but is no longer swept or
@@ -304,6 +305,9 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   remain proven; remaining unproven envs hold. A later invocation can retry rate-limited pairs after
   that time; ordinary failures retain their existing pair cache.
   There is no deepening or date-based ancestry inference. Recovery and merger cadence share history cached per LIVE.
+  `mirror.history/live` points to the previous chain. When the existing compare check proves old LIVE is an ancestor,
+  only the new prefix is fetched; explicit first-parent links splice it onto that chain, preserving its tail cursor
+  and root-only `complete` flag. A force push starts fresh. An interrupted prefix keeps the old anchor for retry.
   Recovery starts with `GET /repos/{owner}/{repo}/commits?sha=LIVE&per_page=100`, then requests the missing
   first parent as `sha` until every pending signed env is covered or the chain reaches a root.
   Each call takes at most 10 pages within the existing API budget; a later call resumes from the cached tail,

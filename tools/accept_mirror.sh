@@ -218,14 +218,19 @@ fetch_main() {  # only main's tip/tree into refs/batch/main; LIVE its commit
   LIVE=$("${G[@]}" rev-parse -q --verify refs/batch/main) || return 1
   return 0
 }
-# History cached per LIVE, shared by recovery and merger cadence. Optional args
+# History shared by recovery and merger cadence, carrying the old tail across LIVE changes. Optional args
 # are env commits to reach. Resume at the missing first parent (not API list
 # order, which includes side branches); the cached tail is a durable cursor in BC.
 mirror_history() {
-  local out headers code=000 t0 spent cap head=$LIVE pages=0 wanted
+  local out headers code=000 t0 spent cap head=$LIVE pages=0 wanted old=""
+  local -a previous=()
   HISTORY_FILE="$BC/mirror.history/$LIVE.json"
   wanted=$(printf '%s\n' "$@" | jq -Rsc 'split("\n")[:-1]') || return 2
   mkdir -p "$BC/mirror.history" || return 2
+  [[ ! -f $BC/mirror.history/live ]] || read -r old < "$BC/mirror.history/live"
+  if [[ $old =~ ^[0-9a-f]{40}$ && $old != "$LIVE" && -f $BC/mirror.history/$old.json ]] && basis_compare "$old"; then
+    previous=("$BC/mirror.history/$old.json")
+  fi
   out="$HISTORY_FILE.raw"; headers="$HISTORY_FILE.headers"
   while :; do
     if [[ -f $HISTORY_FILE ]]; then
@@ -251,7 +256,7 @@ mirror_history() {
     BASIS_LEFT=$((BASIS_LEFT - spent)); (( BASIS_LEFT >= 0 )) || BASIS_LEFT=0
     BASIS_COMPARE_LEFT=$((BASIS_COMPARE_LEFT - spent)); (( BASIS_COMPARE_LEFT >= 0 )) || BASIS_COMPARE_LEFT=0
     compare_rate_limit "$code" "$headers" || break
-    [[ $code == 200 ]] && python3 -I "$ROOT/tools/mirror_history.py" "$head" "$out" > "$HISTORY_FILE.page" 2>/dev/null || break
+    [[ $code == 200 ]] && python3 -I "$ROOT/tools/mirror_history.py" "$head" "$out" "${previous[@]}" > "$HISTORY_FILE.page" 2>/dev/null || break
     if [[ -f $HISTORY_FILE ]]; then
       # Both fragments are validated first-parent chains; reject any overlap/cycle.
       jq -es '.[0] as $old | .[1] as $new |
@@ -263,6 +268,13 @@ mirror_history() {
       mv -f "$HISTORY_FILE.page" "$HISTORY_FILE.tmp" || return 2
     fi
     mv -f "$HISTORY_FILE.tmp" "$HISTORY_FILE" || return 2
+    # Until the new prefix reaches the old tip, retain the old anchor across
+    # restarts (and further LIVE changes). Never discard its deeper cursor.
+    if (( ! ${#previous[@]} )) || jq -e --arg old "$old" '.complete or any(.commits[]; .sha == $old)' "$HISTORY_FILE" >/dev/null; then
+      printf '%s\n' "$LIVE" > "$BC/mirror.history/live.tmp" &&
+        mv -f "$BC/mirror.history/live.tmp" "$BC/mirror.history/live" || return 2
+      previous=()
+    fi
     rm -f "$out" "$headers" "$HISTORY_FILE.page"
   done
   rm -f "$out" "$headers" "$HISTORY_FILE.page" "$HISTORY_FILE.tmp"

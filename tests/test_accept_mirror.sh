@@ -498,18 +498,25 @@ compare_tests() {
     mirror_history "$main0" && [[ $(wc -l < "$fx/history-calls") == 10 ]]
   }
   basis_probe history_progress_probe || fail "history continuation: page cap/budget lost progress"
+  # A later pass sees a new LIVE. Keep the 1000-commit tail instead of walking
+  # those ten pages again; its missing parent remains the pagination cursor.
+  local oldlive=$live oldtail
+  oldtail=$(jq -r '.commits[-1].parents[0]' "$fx/bc/mirror.history/$oldlive.json")
+  advance_main 1; live=$(omain)
   history_resume_probe() {
     LIVE=$live
     eval "$(sed -n '/^mirror_history() {/,/^# .github\/publisher-lanes/{ /^# .github\/publisher-lanes/!p; }' "$here/tools/accept_mirror.sh")"
     echo 503 > "$fx/history-mode"
-    mirror_history "$main0" || return 1
-    jq -e '.complete == false and (.commits | length) == 1000' "$HISTORY_FILE" >/dev/null || return 1
+    mirror_history "$main0" && return 1
+    [[ ! -f $HISTORY_FILE && $(cat "$BC/mirror.history/live") == "$oldlive" ]] || return 1
     echo auto > "$fx/history-mode"
     mirror_history "$main0" || return 1
-    jq -e '.complete and (.commits | length) == 1102' "$HISTORY_FILE" >/dev/null || return 1
-    mirror_history "$main0" && [[ $(wc -l < "$fx/history-calls") == 13 ]] || return 1
+    jq -e '.complete and (.commits | length) == 1103' "$HISTORY_FILE" >/dev/null || return 1
+    [[ $(sed -n '13p' "$fx/history-calls" | jq -r .head) == "$oldtail" ]] || return 1
+    mirror_history "$main0" && [[ $(wc -l < "$fx/history-calls") == 14 ]] || return 1
     LIVE=$main0
-    mirror_history "$main0" && [[ $(wc -l < "$fx/history-calls") == 14 ]]
+    mirror_history "$main0" && [[ $(wc -l < "$fx/history-calls") == 15 ]] || return 1
+    jq -e '.complete and (.commits | length) == 2' "$HISTORY_FILE" >/dev/null
   }
   basis_probe history_resume_probe || fail "history continuation: restart/error/cache per LIVE"
   python3 -I - "$here/.github/workflows/batch-pr.yml" <<'PYWF' || fail "mirror-only clone depth/syntax"
@@ -588,17 +595,20 @@ EOF_DATE
     fail "compare fairness: full failures missing or truncated/skipped env demoted"
   [[ $(jq -sc 'map(.cap)' "$fx/compare-calls") == '["30","30","20"]' && $(cat "$fx/bc/mirror.cursor") == 0 ]] ||
     fail "compare fairness: expected truncated third compare, deferred fourth and wrapped cursor"
+  local historybase
+  historybase=$(cat "$fx/bc/mirror.history/live")
   advance_main 1; live=$(omain); : > "$fx/compare-calls"
   PATH="$fx/bin:$PATH" run
   [[ $RC == 0 && $(landed_files "$live" "$(omain)") == 'proofs/compare3.lean proofs/compare4.lean ' &&
      $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[3,4]' && ! -s $fx/bc/mirror.skip ]] ||
     fail "compare fairness: healthy envs starved after LIVE moved ($RC): $(tail -5 "$fx/err")"
-  [[ $(jq -sc '.[0:2] | map([.base, .cap])' "$fx/compare-calls") == \
+  [[ $(jq -sc --arg history "$historybase" 'map(select(.base != $history)) | .[0:2] | map([.base, .cap])' "$fx/compare-calls") == \
      "$(jq -nc --arg c "${envs[2]}" --arg d "${envs[3]}" '[[$c,"30"],[$d,"30"]]')" &&
      $(jq 'length' "$MOCK_SITE/mirror_pending.json") == 4 ]] || fail "compare fairness: order or four-row fixture changed"
+  historybase=$(cat "$fx/bc/mirror.history/live")
   advance_main 1; : > "$fx/compare-calls"
   PATH="$fx/bin:$PATH" run
-  [[ $RC == 0 && $(jq -sc 'map(.base)' "$fx/compare-calls") == \
+  [[ $RC == 0 && $(jq -sc --arg history "$historybase" 'map(select(.base != $history)) | map(.base)' "$fx/compare-calls") == \
      "$(jq -nc --arg a "${envs[0]}" --arg b "${envs[1]}" '[$a,$b]')" && ! -s $fx/bc/mirror.skip ]] ||
     fail "compare fairness: failed envs became ineligible"
 
@@ -892,6 +902,19 @@ safety_flow_tests() {
   [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log ]] &&
     jq -e '.seqs == [1] and .reason == "basis changed: tools/lint.py"' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
     fail "basis requeue: env beyond first history page stayed unknown"
+  # Two passes with a moving main: an old signed env beyond the ten-page cap
+  # must be reached on pass two, using the saved tail, and safely requeued.
+  setup; row 1 proofs/expired.lean expired '.expires = 1'; publish; advance_main 1100
+  before=$(omain); run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirror_requeued.log &&
+     $(wc -l < "$fx/history-calls") == 10 ]] || fail "moving history: first pass did not preserve partial progress"
+  local oldtail
+  oldtail=$(jq -r '.commits[-1].parents[0]' "$fx/bc/mirror.history/$before.json")
+  advance_main 1; before=$(omain); run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log &&
+     $(wc -l < "$fx/history-calls") == 13 && $(sed -n '12p' "$fx/history-calls" | jq -r .head) == "$oldtail" ]] &&
+    jq -e '.seqs == [1] and .reason == "receipt expired"' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+    fail "moving history: old env restarted from page one or was not requeued"
   setup; row 1 proofs/expired.lean expired '.expires = 1'; publish; advance_main 110; before=$(omain); run
   [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log ]] &&
     jq -e '.seqs == [1] and .reason == "receipt expired"' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
