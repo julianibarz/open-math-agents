@@ -21,7 +21,7 @@ receipt numbers and queue positions. Ordinary lanes are unchanged.
 | `SITE_GATE_BATCH_MAX` | Workflow default remains `100`; use `30` for the trial. This is a soft cap: whole submissions, the server clamp and byte budget still apply. Files unchecked at the deadline are deferred. |
 | `SITE_GATE_MIN_QUEUED` | Default `1`. |
 | `SITE_GATE_MINUTES` | Default `320`, at most `325`, measured from job start. The workflow reserves `3,700` seconds for a final claim and reporting. |
-| `SITE_REMOTE_WAVES` | Fixed at `0` in the workflow. Direct workers refuse remote-wave and no-local settings; keep `SITE_NO_LOCAL_LEAN=0` and `OMA_NO_LOCAL_CHECKS` unset/`0`. |
+| `SITE_REMOTE_WAVES` | Fixed at `0` in the workflow. Direct workers refuse remote-wave and no-local settings; check that `SITE_NO_LOCAL_LEAN` and `OMA_NO_LOCAL_CHECKS` are unset or `0`. If either is on, stop and ask Guillaume; don't change it (it's global). |
 | `BATCH_STARVED_GAP` | Claims gets `0` only in direct mode, matching ordinary `[site]` lanes. Otherwise empty, preserving `gap_wait_for`'s `480`-second default. The normal push gap still applies. |
 | `SITE_LAND_YIELD_CAP` | Direct Claims uses the repository variable, default `600` seconds, matching ordinary `[site]` lanes. Otherwise empty, preserving `yield_capped`'s `600`-second default. `0` removes this cap; the existing wait-count bound still applies. |
 
@@ -34,7 +34,9 @@ Claims step supplies the direct-mode gap and yield settings explicitly;
 1. After the patch reaches **main**, record the current variables and control-file
    state, and ensure no previous gate worker is active. Set `SITE_GATE_DIRECT=1`,
    `SITE_GATE_WORKERS=1`, `SITE_GATE_MAX=1`, `SITE_GATE_LANES=2`,
-   `SITE_GATE_MIN_QUEUED=1`, `SITE_GATE_BATCH_MAX=30` and `SITE_NO_LOCAL_LEAN=0`.
+   `SITE_GATE_MIN_QUEUED=1` and `SITE_GATE_BATCH_MAX=30`. Precondition: check that
+   `SITE_NO_LOCAL_LEAN` is unset or `0`. If it's on, stop and ask Guillaume; don't
+   change it (it's global).
    Keep `SITE_GATE_MINUTES` unset/default `320`. Verify `SITE_GATE_RUNNER_LIMIT`
    against the actual account limit; retain the existing reserve and lane-count/
    split settings. Do not inflate the runner limit to bypass the reserve.
