@@ -1595,7 +1595,7 @@ merger_retry_cmd() {
                 self.assertFalse(saved.get('checkpointed'))
                 self.assertFalse(self.gate.exists())
 
-    def test_fix2_cached_validation_rechecks_run_before_every_post(self):
+    def test_cached_validation_rechecks_run_only_before_rerun_posts(self):
         for comment in (False, True):
             for change in ('unchanged', 'new queued', 'new completed', 'running', 'success',
                            'unreadable', 'malformed', 'HTTP 429', 'HTTP 403', 'timeout'):
@@ -1633,6 +1633,12 @@ merger_retry_cmd() {
                         return original(endpoint, method, body)
                     with patch.object(self.q, 'api', side_effect=api):
                         self.q.submit(key)
+                    if comment:
+                        self.assertEqual(len(self.q.calls), 1)
+                        self.assertEqual(self.q.calls[0][:2], ('issues/12/comments', 'POST'))
+                        self.assertEqual(r['comment'], 'sent')
+                        self.assertNotIn('intent', r)
+                        continue
                     self.assertEqual(self.q.calls[0][:2], ('actions/runs/91', 'GET'))
                     self.assertEqual(len(self.q.posts()), int(change == 'unchanged'))
                     if change == 'unchanged':
@@ -1650,6 +1656,92 @@ merger_retry_cmd() {
                         self.assertEqual((r['status'], r['attempts'], r['watch_ready']),
                                          ('result_wait', attempt + 1, attempt + 1))
                         self.assertFalse(self.q.posts())
+
+    def test_fix3_exhausted_batch_posts_comment_with_original_startup_failure(self):
+        (self.q.base / '.github/merger-retry-comment').touch()
+        self.q.run['conclusion'] = 'startup_failure'
+        r = self.add(kind='startup')
+        for attempt in range(1, 4):
+            self.q.add(12, HEAD, FILE, 'batch', 3, 'fault', REASON,
+                       batch=dict(parent=r['key'], attempt=attempt, run=str(200 + attempt)))
+        self.assertEqual((r['status'], r['kind'], r['run'], r['observed'], r['attempts']),
+                         ('exhausted', 'batch', '91', 1, 3))
+        key = self.q.prepare()
+        self.assertEqual(key, r['key'])
+        r['checkpointed'] = True
+        self.q.calls.clear()
+        self.q.submit(key)
+        self.assertEqual(len(self.q.posts()), 1)
+        self.assertEqual(self.q.posts()[0][:2], ('issues/12/comments', 'POST'))
+        self.assertNotIn(('actions/runs/91', 'GET', None), self.q.calls)
+        self.assertEqual(r['comment'], 'sent')
+        self.assertNotIn('intent', r)
+        for run in ('91', '201', '202', '203'):
+            self.assertIn(f'/actions/runs/{run}', self.q.posts()[0][2])
+        self.q.path.write_text(retry.encoded(self.q.rows))
+        self.q.load()
+        for _ in range(3):
+            self.q.now += retry.POLL
+            self.assertEqual(self.q.prepare(), '')
+        self.assertEqual(len(self.q.posts()), 1)
+        self.assertEqual(self.q.rows[key]['status'], 'exhausted')
+
+    def test_fix3_slow_comment_validation_resumes_after_four_reads(self):
+        (self.q.base / '.github/merger-retry-comment').touch()
+        r = self.add(3)
+        self.q.run['run_attempt'] = 3
+        key = self.q.prepare()
+        self.assertEqual(key, r['key'])
+        r['checkpointed'] = True
+        self.q.path.write_text(retry.encoded(self.q.rows))
+        clock, requests, elapsed = [1000.0], [], []
+        fixture = self.q
+
+        class Request:
+            returncode, pid = 0, 999999
+
+            def __init__(self, cmd, **kwargs):
+                self.endpoint = cmd[cmd.index('api') + 1].removeprefix('repos/o/r/')
+                self.method = 'POST' if '-X' in cmd else 'GET'
+                self.finished = False
+                requests.append((self.method, self.endpoint))
+
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+
+            def communicate(self, timeout=None):
+                if self.finished: return '', ''
+                self.finished = True
+                duration = min(1.65, timeout)
+                clock[0] += duration
+                if duration < 1.65:
+                    raise subprocess.TimeoutExpired(self.endpoint, timeout)
+                return json.dumps(fixture.api(self.endpoint, self.method)), ''
+
+        with patch.object(retry.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(retry.subprocess, 'Popen', Request), patch.object(retry.os, 'killpg'):
+            for tick in range(retry.MAX_RESUMES + 1):
+                start = clock[0] = 1000.0 + 100 * tick
+                now = fixture.now + retry.POLL + 60 * tick
+                with patch.dict(os.environ, OMA_RETRY_DEADLINE=str(start + retry.COMMAND_BUDGET)):
+                    q = retry.Retry(self.root, now=now); q.load()
+                    prepared = q.prepare(); q.commit()
+                    if prepared:
+                        q = retry.Retry(self.root, now=now); q.load()
+                        q.submit(prepared); q.commit()
+                    elapsed.append(round(clock[0] - start, 3))
+                    self.assertLessEqual(clock[0] - start, retry.COMMAND_BUDGET + 0.000001)
+                if any(method == 'POST' for method, _ in requests):
+                    break
+        saved = retry.read_rows(self.q.path)[key]
+        self.assertEqual([x for x in requests if x[0] == 'POST'],
+                         [('POST', 'issues/12/comments')], saved)
+        self.assertEqual(elapsed, [6.6, 1.65])
+        self.assertEqual(sum(method == 'GET' for method, _ in requests), 4)
+        self.assertNotIn(('GET', 'actions/runs/91'), requests)
+        self.assertEqual((saved['status'], saved['comment'], saved['attempts']), ('exhausted', 'sent', 3))
+        self.assertNotIn('intent', saved)
+        self.assertFalse(saved.get('needs_reconciliation'))
 
     def test_fix2_ready_intents_lead_rotation_without_reordering_the_rest(self):
         r = self.add(); self.due(); self.q.prepare()

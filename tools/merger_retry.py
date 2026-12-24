@@ -739,8 +739,8 @@ class Retry:
             if r["intent"] == "comment" and not (self.base / ".github/merger-retry-comment").is_file():
                 self.unposted(r)
                 return
-            # Cache the expensive PR/file/listing guards, but never execution
-            # state: another actor may have rerun this run since validation.
+            # Cache the expensive PR/file/listing guards, but recheck execution
+            # state for reruns: another actor may have rerun since validation.
             validated = "validated_at" in r and 0 <= self.now - r["validated_at"] <= PREPARED_TTL
             if not validated:
                 if not self.guard(r):
@@ -755,19 +755,20 @@ class Retry:
                     links = " ".join(f"[Run {rid}](https://github.com/{os.environ['REPO']}/actions/runs/{rid})" for rid in r["links"])
                     r["comment_body"] = (f"{marker}\nChecking infrastructure failed after {r['attempts']} runs for `{r['head']}` / `{r['file']}`. "
                                          f"This is not a rejection; the PR remains unjudged. A maintainer must inspect the runs and repair the checker before retrying. {links}")
-            run = self.read_for(r, f"actions/runs/{r['run']}")
-            if run is None:
-                self.unposted(r)
-                return
-            try:
-                attempt = int(run["run_attempt"])
-            except (KeyError, TypeError, ValueError) as error:
-                raise APIError("unreadable retry run state") from error
-            if (attempt != r["observed"] or run.get("status") != "completed"
-                    or run.get("conclusion") not in {"failure", "timed_out"}
-                    or run.get("path") != ".github/workflows/check-proof.yml"):
-                self.unposted(r)
-                return
+            if r["intent"] == "rerun":
+                run = self.read_for(r, f"actions/runs/{r['run']}")
+                if run is None:
+                    self.unposted(r)
+                    return
+                try:
+                    attempt = int(run["run_attempt"])
+                except (KeyError, TypeError, ValueError) as error:
+                    raise APIError("unreadable retry run state") from error
+                if (attempt != r["observed"] or run.get("status") != "completed"
+                        or run.get("conclusion") not in {"failure", "timed_out"}
+                        or run.get("path") != ".github/workflows/check-proof.yml"):
+                    self.unposted(r)
+                    return
             if not validated:
                 r["validated_at"] = self.now
             if r["intent"] == "comment":
