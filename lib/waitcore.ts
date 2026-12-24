@@ -322,6 +322,7 @@ const FROM_ORDER = /^an (?:earlier )?open (?:batch|pull request) from another au
 const NEEDS = /\b((?:statements|reductions|proofs)\/[A-Za-z0-9_.'-]+?)(?:\.lean)?(?=[\s,;)]|$)/;
 /** The line of a file sent through the site and not decided. */
 export function saysFile(f: SiteFile, c: WaitCtx): Say {
+  if (f.mirrorPending) return { why: ["Checked, waiting to land."], time: "Waiting for the mirror", range: null };
   const r = (f.reason ?? "").trim(), lane = r.replace(/^accept lane: /, "");
   if (f.busy) return { why: ["A checking server has it now."], time: "Up to about 1 hour, or it goes back in line", range: { lo: 1, hi: HOUR } };
   if (/flagged in review/.test(r)) return { why: ["The statement of ", page(f.path, idOf(f.path)), " is flagged: it may not say what the problem means. Its proofs are held until the statement is corrected or cleared."], time: "When that review ends: no date is set", range: null };

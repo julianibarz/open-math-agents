@@ -1,7 +1,7 @@
 import { acceptUnmirroredExist, ensureAcceptSchema } from "@/lib/acceptshadow";
 
 /**
- * Whether receipts credited at acceptance (state 'accepted', lib/acceptshadow.ts) may exist and must hold their paths as
+ * Whether receipts accepted for mirroring (state 'accepted', lib/acceptshadow.ts) may exist and must hold their paths as
  * landed ones until mirrored (the earliest view: GET /api/queue?view=earliest and /api/desk/taken; the claim's hold):
  * OMA_ACCEPT_CREDIT or OMA_ACCEPT_KILL on, or any such receipt whose mirror is not done (review P1-3: the holds once
  * went through acceptShadowEnv, null with SHADOW and CREDIT off, so the documented rollback, CREDIT 0, KILL 1, SHADOW

@@ -11,7 +11,7 @@ import type { D1Like } from "@/lib/submitstore";
  * only where an accept setting is needed (app/api/queue, app/api/verdict: lib/acceptshadow.ts acceptEnv), so nothing
  * else changes while every switch is off:
  *   OMA_ACCEPT_SHADOW "1"     the 'accept' action records sub_accept (shadow; declared "0" in cloudflare.config.ts)
- *   OMA_ACCEPT_CREDIT "1"     LIVE: also credited at acceptance (declared "0"; the owner's and Julian's go)
+ *   OMA_ACCEPT_CREDIT "1"     LIVE: also accepted for mirroring (declared "0"; the owner's and Julian's go)
  *   OMA_ACCEPT_KILL "1"       the kill switch: no accept write at all, the mirror's actions refused (declared "0"); the
  *                             same as the D1 row sub_meta 'accept_kill' (written by a runner re-check mismatch)
  *   OMA_HZ1_RECEIPT_KEYS      JSON key_id -> base64 raw Ed25519 public key (declared "{}"; a production key's id must be
@@ -42,7 +42,7 @@ export type AcceptEnv = {
   verify: (rc: unknown, expect: ReceiptExpect, now: Date) => Promise<ReceiptCheck>;
 };
 /**
- * The holds of receipts credited at acceptance (lib/acceptholds.ts): the D1 binding and the two switches, whatever
+ * The holds of receipts accepted for mirroring (lib/acceptholds.ts): the D1 binding and the two switches, whatever
  * OMA_ACCEPT_SHADOW says (review P1-3: the documented rollback, CREDIT 0, KILL 1, SHADOW 0, made acceptShadowEnv null
  * and dropped every hold of an accepted file not mirrored yet). Null only without the binding.
  */

@@ -24,7 +24,7 @@ const ID_RE = /^[A-Za-z0-9_.'-]{1,200}$/;
  *  - submitted: another agent released its desk lease as submitted and its pull request is not on that list yet
  *    (unverified: at most 2 hours, and never from a handle that released more than 20 problems so in 6 hours);
  *  - site: another author's receipt waits in the site's queue (OMA_SUBMIT=site; needs by=; the same 2 hours and cap);
- *    a receipt credited at acceptance (accepted: final) with or without by=, whoever its author.
+ *    a receipt accepted for mirroring (accepted: checked, waiting to land) with or without by=, whoever its author.
  * ADVISORY: clients warn on it (tools/oma.sh brief, explore, submit, taken) and never refuse to send.
  * twin: the same problem listed twice in the catalogue (lib/taken-core.ts TWINS): taken through its other listing.
  * Your own filings never count. FAIL OPEN: when a source cannot be read it adds nothing (sources lists those read).

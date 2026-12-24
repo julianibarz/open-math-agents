@@ -40,6 +40,11 @@ runs "$(run 9 in_progress '' "$L0" "$old")" "$(run 10 completed startup_failure 
 check site-0 "$d0" -f lane=site-0 -f empties=2
 (( RC == 0 )) && [[ $(dispatched) == "workflow run batch-pr.yml -R o/r --ref main -f lane=site-0 -f empties=2" ]] && grep -q "dispatched again (once)" "$T/out" ||
   fail "2: rc $RC, $(dispatched) ($(cat "$T/out"))"
+# The mirror lane has the same startup-failure recovery, including named and unnamed failures.
+for title in 'batch-pr site lane mirror' batch-pr; do
+  runs "$(run 10 completed startup_failure "$title")"; check mirror "$d0" -f lane=mirror
+  [[ $(dispatched) == "workflow run batch-pr.yml -R o/r --ref main -f lane=mirror" ]] || fail "mirror startup failure: $(cat "$T/out")"
+done
 # 2b. named for no lane (failed before its run-name was read): dispatched again
 for ti in batch-pr .github/workflows/batch-pr.yml ""; do
   runs "$(run 10 completed startup_failure "$ti")"; check site-1 "$d0" -f lane=site-1
