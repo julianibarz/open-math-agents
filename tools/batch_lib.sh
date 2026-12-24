@@ -1,4 +1,113 @@
 #!/usr/bin/env bash
+
+# Claim-start REST is independent of the open-batch map's switches. Exact blobs
+# only (on, with zero or one trailing newline), read from main without lazy Git.
+# Prefer the job's checkout of main, as the other .github controls do; a cached
+# WS may predate rollout. The reader rechecks the REMOTE tip's verified switch.
+
+# ON readers must not turn an existence check into an implicit remote fetch.
+# Leave the command itself unchanged when the switch is absent.
+site_claim_seconds() {
+  local w=$1 d now; now=$(date +%s)
+  for d in "${SITE_DEADLINE:-0}" "${BATCH_PR_DEADLINE:-0}" "${deadline:-0}" "${land_until:-0}" "${r_until:-0}"; do
+    if [[ $d =~ ^[0-9]{1,12}$ ]] && (( 10#$d > 0 && 10#$d - now - 1 < w )); then w=$(( 10#$d - now - 1 )); fi
+  done
+  (( w >= 1 )) || return 1
+  printf '%s\n' "$w"
+}
+site_claim_probe() {
+  [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]] || { "$@"; return; }
+  local w; w=$(site_claim_seconds 30) || return 1
+  GIT_NO_LAZY_FETCH=1 timeout -k 1 "$w" "$@"
+}
+site_claim_fetch_bounded() {
+  local w; w=$(site_claim_seconds "$1") || return 1; shift
+  GIT_NO_LAZY_FETCH=1 timeout -k 1 "$w" "$@"
+}
+site_claim_read_blob() {
+  # Sparse clones deliberately omit proofs. Read one needed blob locally, then
+  # fetch it explicitly under one deadline; never start an implicit lazy fetch.
+  local w=$1 dir=$2 id=$3 r_until
+  w=$(site_claim_seconds "$w") || return 1
+  r_until=$(( $(date +%s) + w ))
+  if site_claim_probe git -C "$dir" cat-file -e "$id" 2>/dev/null; then
+    site_claim_probe git -C "$dir" cat-file blob "$id"; return
+  fi
+  site_claim_fetch_bounded "$w" git -C "$dir" fetch -q --no-tags --no-write-fetch-head --recurse-submodules=no origin "$id" < /dev/null &&
+    site_claim_probe git -C "$dir" cat-file blob "$id"
+}
+site_claim_rest_on() {
+  # Bound switch discovery separately: an expired deadline must not turn ON
+  # into the legacy OFF fetch path. These reads never access the network.
+  local at row dir=$WS ref=${BATCH_MAIN_REF:-refs/batch/main}
+  if [[ -n ${ROOT:-} ]] && at=$(GIT_NO_LAZY_FETCH=1 timeout -k 1 5 git -C "$ROOT" rev-parse -q --verify refs/remotes/origin/main 2>/dev/null) &&
+      [[ $(GIT_NO_LAZY_FETCH=1 timeout -k 1 5 git -C "$ROOT" rev-parse -q --verify HEAD 2>/dev/null) == "$at" ]]; then
+    dir=$ROOT; ref=$at
+  elif ! GIT_NO_LAZY_FETCH=1 timeout -k 1 5 git -C "$dir" rev-parse -q --verify "$ref^{commit}" > /dev/null 2>&1; then
+    ref=refs/remotes/origin/main
+  fi
+  row=$(GIT_NO_LAZY_FETCH=1 timeout -k 1 5 git -C "$dir" ls-tree "$ref" -- .github/site-claim-rest-main 2>/dev/null) || return 1
+  [[ $row != 100755\ * ]] || row="100644${row:6}"
+  [[ $row == $'100644 blob b3d86404ab540b6e27a80c1e6db0d9c0113e2ddd\t.github/site-claim-rest-main' ||
+     $row == $'100644 blob e8fd903040e47074997a7e14b6fcb3e41f6606d6\t.github/site-claim-rest-main' ]]
+}
+
+# Only called when ON. OFF retains the original Git retry block byte for byte.
+# All ON retries, waits, REST locks/calls/object import share the run's deadline.
+site_claim_main_fetch() {
+  local start now t=0 w wait_s end=0 d git_s token gd job head rc first=0 reason=unavailable
+  SITE_CLAIM_REST_ACTIVE=1
+  start=$(date +%s)
+  for d in "${SITE_DEADLINE:-0}" "${BATCH_PR_DEADLINE:-0}" "${deadline:-0}"; do
+    if [[ $d =~ ^[0-9]{1,12}$ ]] && (( 10#$d > 0 && (end == 0 || 10#$d < end) )); then end=$(( 10#$d )); fi
+  done
+  # Consume the opportunity before Git, using the shared runner budget directory.
+  first=$(site_claim_probe python3 -I "$ROOT/.github/site_claim_rest_main.py" --claim-first 2>/dev/null) || first=0
+  log "starting main fetch"
+  for (( t = 1; t <= 3; t++ )); do
+    w=${SITE_MAIN_FETCH_SECONDS:-300}; [[ $w =~ ^[1-9][0-9]{0,3}$ ]] || w=300
+    now=$(date +%s)
+    (( end == 0 || w < end - now - 5 )) || w=$(( end - now - 5 ))
+    if (( w < 1 )); then t=$(( t - 1 )); reason=deadline; break; fi
+    # Git checks connectivity of what it fetches. Do not walk all existing
+    # commits/trees after every healthy fetch (large clones have ~90k commits).
+    if GIT_NO_LAZY_FETCH=1 git_told "$BC.main.err" timeout -k 5 "$w" "${G[@]}" fetch -q --no-tags --refmap= --recurse-submodules=no origin "+refs/heads/main:$MAIN_REF"; then
+      log "main fetched by Git in $(( $(date +%s) - start ))s (try $t)"; return 0
+    fi
+    (( t < 3 )) || break
+    wait_s=${SITE_MAIN_RETRY_SECONDS:-10}; [[ $wait_s =~ ^[0-9]{1,3}$ ]] || wait_s=10
+    wait_s=$(git_wait "$t" "$BC.main.err" "$(( 10#$wait_s ))" "$end") || { reason=deadline; break; }
+    if (( end > 0 && $(date +%s) + wait_s + 6 >= end )); then reason=deadline; break; fi
+    sleep "$wait_s"
+  done
+  git_s=$(( $(date +%s) - start ))
+  w=${SITE_CLAIM_REST_MAIN_SECONDS:-120}; [[ $w =~ ^[1-9][0-9]{0,2}$ ]] || w=120
+  (( w <= 600 )) || w=600
+  now=$(date +%s)
+  (( end == 0 || w < end - now - 5 )) || w=$(( end - now - 5 ))
+  token=$(_bop_main_rest_token) || token=""
+  if (( w < 1 )) || [[ $reason == deadline ]]; then reason=deadline
+  elif [[ ! $token =~ ^ghs_[A-Za-z0-9_.=-]+$ ]]; then reason='lane token unavailable'
+  elif ! command -v python3 > /dev/null || ! command -v curl > /dev/null; then reason='reader dependencies unavailable'
+  elif [[ ! -r $ROOT/.github/site_claim_rest_main.py || ! -r $ROOT/.github/batch_map_rest_main.py || ! -r $ROOT/.github/site_claim_rest_objects.py ]]; then reason='reader unavailable'
+  elif ! gd=$(GIT_NO_LAZY_FETCH=1 site_claim_probe "${G[@]}" rev-parse --absolute-git-dir); then reason='git directory unavailable'
+  else
+    job="$gd/oma-site-claim-rest-main/${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${GITHUB_JOB:-job}"
+    rc=0
+    head=$(SITE_CLAIM_REST_FIRST=$first SITE_CLAIM_REST_MAIN_UNTIL=$end BATCH_MAIN_REF=$MAIN_REF GITHUB_TOKEN=$token \
+      timeout -k 5 "$w" python3 -I "$ROOT/.github/site_claim_rest_main.py" --claim "$gd" "$w" "$job" 2> "$BC/main-rest.log") || rc=$?
+    cat "$BC/main-rest.log" >&2
+    if (( rc == 0 )) && [[ $head =~ ^[0-9a-f]{40}$ ]] &&
+        [[ $(GIT_NO_LAZY_FETCH=1 site_claim_probe "${G[@]}" rev-parse --verify "$MAIN_REF") == "$head" ]]; then
+      # Lazy-fetch protection belongs to the importer, not subsequent readers.
+      log "main read over REST in $(( $(date +%s) - now ))s after $t refused Git tries"; return 0
+    fi
+    reason=$(sed -n 's/^site claim REST main: failed: //p' "$BC/main-rest.log" | tail -1)
+    [[ -n $reason ]] || reason="reader exited $rc (timeout or incomplete objects)"
+  fi
+  log "main fetch: Git $t tries (${git_s}s), REST refused: $reason"
+  return 1
+}
 # Shared by the batch job's two inputs: [batch] pull requests (tools/batch_pr.sh) and submissions received by the site
 # (tools/site_batch.sh). Sourced, never run. The functions read the caller's globals at call time: WS (the checkout of
 # main), REPO, BC (work dir), G (git -C "$WS"), BATCH_PUSH_GAP/BATCH_PUSH_STAMP (landing gap).
@@ -230,15 +339,15 @@ build_open_paths() {
   local mtries msleep msl main_had="" main_old="" main_setup="" main_tip="" newer=0 ntips=()
   local map_ws=$WS map_main=${BATCH_MAIN_REF:-refs/batch/main} map_rest="" map_pin=0 map_guard=0 main_known=""
   mtries=$(_sob_n "${BATCH_MAP_MAIN_TRIES:-}" 3 1 10); msleep=$(_sob_n "${BATCH_MAP_RETRY_SLEEP:-}" 10 0 600)
-  main_had=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) || main_had=""
+  main_had=$(GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) || main_had=""
   # --refmap= leaves origin/main alone. Retain verified pre-fetch knowledge
   # before the named ref can move backwards.
   local main_before=${main_had:-refs/remotes/origin/main}
-  if main_before=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "$main_before^{commit}" 2>/dev/null); then
+  if main_before=$(GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "$main_before^{commit}" 2>/dev/null); then
     main_before=$(_bop_main_known "$main_before") || main_before=""
   else main_before=""; fi
   for t in ${BATCH_MAIN_REF:-refs/batch/main} HEAD; do
-    GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "$t^{commit}" > /dev/null 2>&1 && ntips+=("--negotiation-tip=$t")
+    GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "$t^{commit}" > /dev/null 2>&1 && ntips+=("--negotiation-tip=$t")
   done
   local mt mdl=0
   (( hdl > 0 )) && [[ -n $main_had ]] && mdl=$hdl   # (a site claim with a main here: no try past its heads deadline)
@@ -256,8 +365,8 @@ build_open_paths() {
       [[ -z $main_before ]] || _bop_main_remember "$main_before" || return 1
       # REST gets the first chance at current main, before either historical fallback.
       if _bop_main_rest_on && map_rest=$(_bop_main_rest "$hdl"); then break; fi
-      if [[ -z $main_had ]] && ! GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" > /dev/null 2>&1; then
-        main_setup=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null) || main_setup=""
+      if [[ -z $main_had ]] && ! GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" > /dev/null 2>&1; then
+        main_setup=$(GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null) || main_setup=""
       fi
       if [[ -n $main_setup ]]; then
         local BATCH_MAIN_REF=refs/remotes/origin/main
@@ -265,7 +374,7 @@ build_open_paths() {
         main_old=$main_setup
         break
       fi
-      [[ -n $main_had ]] && [[ $(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) == "$main_had" ]] ||
+      [[ -n $main_had ]] && [[ $(GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) == "$main_had" ]] ||
         { echo "open batches map: main could not be fetched ($mtries tries)" >&2; return 1; }
       (( t >= mtries )) || echo "open batches map: main not fetched again: the claim's heads deadline (SITE_HEADS_READ_SECONDS) reached" >&2
       echo "open batches map: main could not be fetched ($mtries tries): read on main as already fetched here (${main_had:0:12}, committed $(git -C "$WS" log -1 --format=%cI "$main_had" 2>/dev/null))" >&2
@@ -299,7 +408,7 @@ build_open_paths() {
   fi
   mkdir -p "$kept" || { echo "open batches map: cannot create $kept" >&2; return 1; }
   # (main as GitHub just gave it: the entries that are exact on it are listed in <kept>/.exact, _open_map_valid)
-  (( map_guard )) || [[ -n $main_old ]] || main_tip=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) || main_tip=""
+  (( map_guard )) || [[ -n $main_old ]] || main_tip=$(GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "${BATCH_MAIN_REF:-refs/batch/main}^{commit}" 2>/dev/null) || main_tip=""
   # the commit graph makes the checks and each merge-base below quick on this long history (written once, then kept up
   # to date)
   git -C "$WS" config fetch.writeCommitGraph true
@@ -440,7 +549,7 @@ build_open_paths() {
       ($1 in h) && !s[$1]++ { print $1, h[$1] }' "$out.heads" "$queue" |
       while read -r n sha; do if [[ -z ${good[$sha]:-} && -z ${here[$sha]:-} && -z ${discarded[$sha]:-} ]] && { (( refused )) || [[ -n ${bad[$n]:-} ]]; }; then echo "$n $sha"; fi; done > "$out.rest.want"
     if [[ -s $out.rest.want ]] && mkdir -p "$out.rest/objects/pack" "$out.rest/objects/info" "$out.rest/files"; then
-      _bop_rest files "$map_ws" "$(GIT_NO_LAZY_FETCH=1 git -C "$map_ws" rev-parse -q --verify "$map_main^{commit}")" \
+      _bop_rest files "$map_ws" "$(GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$map_ws" rev-parse -q --verify "$map_main^{commit}")" \
         "$(cd "$out.rest" && pwd -P)/objects" "$out.rest/files" < "$out.rest.want"
       echo "open batches map: $( (( refused )) && echo "GitHub refuses fetches of heads" || echo "heads that no fetch gives"): the files of $rn of $(wc -l < "$out.rest.want") read over REST, oldest first ($rcalls calls this map)" >&2
     fi
@@ -483,7 +592,7 @@ build_open_paths() {
     # (read over REST: its commits in the map's own store, seen by the git commands of this one batch only)
     local -x GIT_ALTERNATE_OBJECT_DIRECTORIES=$alt0
     if [[ -f $out.rest/files/$sha ]]; then GIT_ALTERNATE_OBJECT_DIRECTORIES=$(cd "$out.rest" && pwd -P)/objects${alt0:+:$alt0}; fi
-    if ! GIT_NO_LAZY_FETCH=1 git -C "$map_ws" cat-file -e "$sha^{commit}" 2>/dev/null; then
+    if ! GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$map_ws" cat-file -e "$sha^{commit}" 2>/dev/null; then
       _bop_unread "$n"; continue
     fi
     # (merge-base exits 1 when the head shares no history with main: such a batch can never land, so it holds nothing;
@@ -491,7 +600,7 @@ build_open_paths() {
     mb=$(GIT_NO_LAZY_FETCH=1 timeout "$gt" git -C "$map_ws" merge-base "$map_main" "$sha"); rc=$?
     # (exit 1 means unrelated histories only in a full clone: in a shallow one the shared history may simply be cut
     # off, so it is "not read", never "cannot land")
-    if (( rc == 1 )) && [[ $(git -C "$WS" rev-parse --is-shallow-repository 2>/dev/null) == false ]]; then echo "$n" >> "$out.nohead"; continue; fi
+    if (( rc == 1 )) && [[ $(site_claim_probe git -C "$WS" rev-parse --is-shallow-repository 2>/dev/null) == false ]]; then echo "$n" >> "$out.nohead"; continue; fi
     if (( rc != 0 )); then _bop_unread "$n"; continue; fi
     if [[ -n $main_old && $mb == "$main_old" ]]; then
       if (( map_guard )) && [[ -f $out.rest/files/$sha ]]; then discarded[$sha]=1; fi
@@ -723,7 +832,7 @@ _bop_main_rest_token() {
   # The workflow explicitly identifies GH_TOKEN as this job's installation token.
   # GITHUB_TOKEN is set only on the Python reader process, never the work step.
   local token=${GITHUB_TOKEN:-}
-  [[ ${BATCH_MAP_REST_MAIN_JOB:-0} != 1 ]] || token=${GH_TOKEN:-}
+  [[ ${BATCH_MAP_REST_MAIN_JOB:-${SITE_CLAIM_REST_MAIN_JOB:-0}} != 1 ]] || token=${GH_TOKEN:-}
   [[ $token =~ ^ghs_[A-Za-z0-9_.=-]+$ ]] || return 1
   printf '%s' "$token"
 }
@@ -1444,7 +1553,7 @@ _open_heads_named() {
     echo "open batches map: ${#want[@]} batches may hold these files while unread (over $max): none read by name" >&2; return 1
   fi
   for t in ${BATCH_MAIN_REF:-refs/batch/main} HEAD; do
-    GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "$t^{commit}" > /dev/null 2>&1 && ntips+=("--negotiation-tip=$t")
+    GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "$t^{commit}" > /dev/null 2>&1 && ntips+=("--negotiation-tip=$t")
   done
   _ohn_fetch() {  # the refs of these batches; 0 fetched, 1 not (err: git's message)
     local specs=() x
@@ -1467,7 +1576,7 @@ _open_heads_named() {
   rm -f "$err"
   for n in "${want[@]}"; do
     if [[ -n ${got[$n]:-} ]]; then
-      k=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "refs/batch/open/$n^{commit}" 2>/dev/null) && [[ $k =~ ^[0-9a-f]{40}$ ]] || continue
+      k=$(GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "refs/batch/open/$n^{commit}" 2>/dev/null) && [[ $k =~ ^[0-9a-f]{40}$ ]] || continue
       printf '%s\trefs/pull/%s/head\n' "$k" "$n" >> "$heads" && printf '%s\tok\n' "$n" >> "$heads.named" || return 1
     elif [[ -n ${none[$n]:-} ]]; then printf '%s\tnohead\n' "$n" >> "$heads.named" || return 1; fi
   done
@@ -1604,7 +1713,7 @@ _open_heads_take() {  # $1 the queue, $2 out: the heads ("<sha>\t<ref>" lines), 
   local -A gone=()
   local fetched=() errf="$out.fetch.err" ntips=() t1 pdl pdl0
   for t1 in ${BATCH_MAIN_REF:-refs/batch/main} HEAD; do
-    GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "$t1^{commit}" > /dev/null 2>&1 && ntips+=("--negotiation-tip=$t1")
+    GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "$t1^{commit}" > /dev/null 2>&1 && ntips+=("--negotiation-tip=$t1")
   done
   pdl0=$(date +%s); pdl=$(( pdl0 + $(_sob_n "${BATCH_HEADS_SHARE_FETCH_SECONDS:-}" 180 10 3600) ))
   (( hdl > 0 && pdl > hdl )) && pdl=$hdl   # (a site claim: the fetches one at a time end by its deadline too)
@@ -2897,7 +3006,7 @@ land_yield_capped() {  # 0 while this landing may still wait
 main_tips() {
   local t; MAIN_TIPS=()
   for t in "${BATCH_MAIN_REF:-refs/batch/main}" HEAD; do
-    GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "$t^{commit}" > /dev/null 2>&1 && MAIN_TIPS+=("--negotiation-tip=$t")
+    GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" rev-parse -q --verify "$t^{commit}" > /dev/null 2>&1 && MAIN_TIPS+=("--negotiation-tip=$t")
   done
   return 0
 }
@@ -2908,17 +3017,23 @@ land_yield_stamp() { (( ${land_yield_t0:-0} > 0 )) || land_yield_t0=$(date +%s);
 # blob, cut after 30 s and used only when its Git id is the one asked for (none with LANES_REST=0 or .github/lanes-rest-off,
 # nor for 120 s after a REST read that failed). 1: not read; the caller holds the file, as for any unread flag.
 review_blob() {
-  local c=$1 id=$2 s=${REVIEW_GIT_SECONDS:-60} f at=0 off
+  local c=$1 id=$2 s=${REVIEW_GIT_SECONDS:-60} f at=0 off rest_s=30
   [[ $s =~ ^[1-9][0-9]{0,2}$ ]] || s=60
-  if GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file -e "$id" 2>/dev/null; then GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file blob "$id"; return; fi
-  timeout -k 2 "$s" "${G[@]}" cat-file -e "$id" < /dev/null && { GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file blob "$id"; return; }
+  if GIT_NO_LAZY_FETCH=1 site_claim_probe "${G[@]}" cat-file -e "$id" 2>/dev/null; then GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file blob "$id"; return; fi
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+    site_claim_fetch_bounded "$s" "${G[@]}" fetch -q --no-tags --no-write-fetch-head --recurse-submodules=no origin "$id" < /dev/null &&
+      site_claim_probe "${G[@]}" cat-file blob "$id" && return
+  else
+    timeout -k 2 "$s" "${G[@]}" cat-file -e "$id" < /dev/null && { GIT_NO_LAZY_FETCH=1 "${G[@]}" cat-file blob "$id"; return; }
+  fi
   [[ ${LANES_REST:-1} == 1 && -n ${REPO:-} && $id =~ ^[0-9a-f]{40}$ && ! -e ${ROOT:-}/.github/lanes-rest-off ]] || return 1
   off=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree --name-only "$c" -- .github/lanes-rest-off 2>/dev/null) && [[ -z $off ]] || return 1
   read -r at 2>/dev/null < "$BC/review.rest-failed" || at=0
   [[ $at =~ ^[0-9]{1,12}$ ]] || at=0
   (( $(date +%s) - 10#$at >= 120 )) || return 1
+  [[ ${SITE_CLAIM_REST_ACTIVE:-0} != 1 ]] || rest_s=$(site_claim_seconds 30) || return 1
   f=$(mktemp "$BC/review.XXXXXX") || return 1
-  if timeout -k 2 30 gh api "repos/$REPO/git/blobs/$id" -H "Accept: application/vnd.github.raw" > "$f" 2>/dev/null < /dev/null &&
+  if timeout -k 2 "$rest_s" gh api "repos/$REPO/git/blobs/$id" -H "Accept: application/vnd.github.raw" > "$f" 2>/dev/null < /dev/null &&
      [[ $("${G[@]}" hash-object --no-filters -- "$f" 2>/dev/null) == "$id" ]]; then
     "${G[@]}" hash-object -w --no-filters -- "$f" > /dev/null 2>&1 || :   # (kept: the next commit with the same file reads nothing)
     cat -- "$f"; rm -f -- "$f"; return 0
@@ -2933,13 +3048,13 @@ review_blob() {
 # read of a blob (which has no time limit): not cached, it fails (unknown), so the caller's own bounded read decides.
 flags_of() {
   local c out src entry json
-  c=$("${G[@]}" rev-parse -q --verify "$1^{commit}") || return 1
+  c=$(site_claim_probe "${G[@]}" rev-parse -q --verify "$1^{commit}") || return 1
   out="$BC/flags.$c"
   [[ -f $out ]] && { printf '%s\n' "$out"; return 0; }
   [[ ${FLAGS_CACHE_ONLY:-0} == 1 ]] && return 1
   : > "$out.tmp" || return 1
   for src in content/open_review.json content/community_review.json; do
-    entry=$("${G[@]}" ls-tree "$c" -- "$src") || { rm -f "$out.tmp"; return 1; }
+    entry=$(site_claim_probe "${G[@]}" ls-tree "$c" -- "$src") || { rm -f "$out.tmp"; return 1; }
     [[ -n $entry ]] || continue   # not in that tree: nothing flagged there
     json=$(review_blob "$c" "$(awk '{ print $3 }' <<< "$entry")") || { rm -f "$out.tmp"; return 1; }
     jq -r '(.flagged // {}) | if type == "object" then keys[] else error("flagged is not an object") end' <<< "$json" >> "$out.tmp" ||
@@ -2995,7 +3110,7 @@ group_rebase() {
     rm -f "$idx"
     msg=$(git -C "$WS" log -1 --format=%B "$c") || return 1
     c=$(git -C "$WS" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-      commit-tree "$tree" -p "$prev" -p "$(git -C "$WS" rev-parse "$c^2")" -m "$msg") || return 1
+      commit-tree "$tree" -p "$prev" -p "$(site_claim_probe git -C "$WS" rev-parse "$c^2")" -m "$msg") || return 1
     out+=("$n:$c"); prev=$c
   done
   members=("${out[@]}"); tip=$prev
@@ -3010,7 +3125,7 @@ group_open_same() {
   (( ${#members[@]} )) || return 1
   [[ $t =~ ^[0-9]{1,3}$ ]] && (( 10#$t > 0 )) || t=15
   for m in "${members[@]}"; do   # every head first (a member that cannot be read here: planned again)
-    ns+=("${m%%:*}"); wants+=("$(git -C "$WS" rev-parse --verify -q "${m#*:}^2" 2>/dev/null)") || return 1
+    ns+=("${m%%:*}"); wants+=("$(site_claim_probe git -C "$WS" rev-parse --verify -q "${m#*:}^2" 2>/dev/null)") || return 1
   done
   dir=$(mktemp -d "$BC.open.XXXXXX") || return 2   # this call's own answers only
   for i in "${!ns[@]}"; do
@@ -3145,17 +3260,25 @@ publisher_lanes_on() {
   fi
   # (ls-tree first, from the trees alone: no such file costs no blob fetch in the blob-less clone)
   # (a tree not in this clone (a tree-less one): read as before, fetching it)
-  line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) ||
-    line=$(git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) || return $(( started ? 2 : 1 ))
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+    line=$(site_claim_probe git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) || return $(( started ? 2 : 1 ))
+  else
+    line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) ||
+      line=$(git -C "$WS" ls-tree "$1" -- .github/publisher-lanes 2>/dev/null) || return $(( started ? 2 : 1 ))
+  fi
   oid=$(awk '$2 == "blob" { print $3; exit }' <<< "$line")
   [[ $oid =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
-  if GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$oid" 2>/dev/null; then
+  if GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" cat-file -e "$oid" 2>/dev/null; then
     line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return $(( started ? 2 : 1 ))
   elif [[ -n ${ROOT:-} && -f $f && $(git -C "$WS" hash-object --no-filters -- "$f" 2>/dev/null) == "$oid" ]]; then
     line=$(cat -- "$f") || return $(( started ? 2 : 1 ))
   elif (( started )); then
     # (the switch changed on main since this job started under use: its one lazy fetch; unreadable: land nothing)
-    line=$(timeout -k 5 60 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return 2
+    if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+      line=$(site_claim_read_blob 60 "$WS" "$oid" 2>/dev/null) || return 2
+    else
+      line=$(timeout -k 5 60 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return 2
+    fi
   else
     line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return 1
   fi
@@ -3172,16 +3295,20 @@ publisher_lanes_on() {
 site_gate_on() {
   local line mode exp oid f
   [[ -n ${1:-} ]] || return 1
-  line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" ls-tree "$1" -- .github/site-gate 2>/dev/null) || return 1
+  line=$(GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" ls-tree "$1" -- .github/site-gate 2>/dev/null) || return 1
   oid=$(awk '$2 == "blob" { print $3; exit }' <<< "$line")
   [[ $oid =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || return 1
   f=${ROOT:-}/.github/site-gate
-  if GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$oid" 2>/dev/null; then
+  if GIT_NO_LAZY_FETCH=1 site_claim_probe git -C "$WS" cat-file -e "$oid" 2>/dev/null; then
     line=$(GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return 1
   elif [[ -n ${ROOT:-} && -f $f && $(git -C "$WS" hash-object --no-filters -- "$f" 2>/dev/null) == "$oid" ]]; then
     line=$(cat -- "$f") || return 1
   else
-    line=$(timeout -k 5 60 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return 1
+    if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+      line=$(site_claim_read_blob 60 "$WS" "$oid" 2>/dev/null) || return 1
+    else
+      line=$(timeout -k 5 60 git -C "$WS" cat-file blob "$oid" 2>/dev/null) || return 1
+    fi
   fi
   line=${line%%$'\n'*}
   read -r mode exp _ <<< "$line"
@@ -3284,11 +3411,16 @@ final_answers_ok() { awk '$1 ~ /^[0-9a-f]{40}$/ && $2 ~ /^[0-9]+$/ && ($3 == "fi
 # that lands other receipts still holds it (a19d591 took a returned receipt as landed so: credit to the wrong claim).
 receipt_landed_in() {
   local g=$1 c=$2 s=$3 p=$4 e=${5:--} b=${6:--} m at pa
-  m=$(git -C "$g" log -1 --format=%B "$c" 2>/dev/null) || return 1
+  m=$(site_claim_probe git -C "$g" log -1 --format=%B "$c" 2>/dev/null) || return 1
   awk -v s="$s" -v p="$p" -v e="$e" '$1 == "Receipt:" && $2 == s && $3 == p && (e == "-" || $5 == e) { f = 1 } END { exit !f }' <<< "$m" || return 1
-  at=$(git -C "$g" rev-parse -q --verify "$c:$p" 2>/dev/null) || return 1
+  at=$(site_claim_probe git -C "$g" rev-parse -q --verify "$c:$p" 2>/dev/null) || return 1
   [[ $b == - || $at == "$b" ]] || return 1
-  pa=$(git -C "$g" rev-parse -q --verify "$c^1:$p" 2>/dev/null) || pa=""
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+    pa=$(site_claim_probe git -C "$g" ls-tree "$c^1" -- "$p" 2>/dev/null) || return 1
+    pa=$(awk '{print $3}' <<< "$pa")
+    [[ $pa != "$at" ]]; return
+  fi
+  pa=$(site_claim_probe git -C "$g" rev-parse -q --verify "$c^1:$p" 2>/dev/null) || pa=""
   [[ $pa != "$at" ]]
 }
 # The decision store's CLI (tools/writer_admission.py, track A: offer-lane and wait), or PUBLISHER_CLI (a command, for
@@ -3379,7 +3511,7 @@ site_subject_claims() {
 outbox_file() {
   local g
   if [[ -n ${SITE_OUTBOX:-} ]]; then printf '%s\n' "$SITE_OUTBOX"; return 0; fi
-  g=$(git -C "$WS" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  g=$(site_claim_probe git -C "$WS" rev-parse --absolute-git-dir 2>/dev/null) || return 1
   printf '%s\n' "$g/oma-site-outbox.tsv"
 }
 # outbox_put <state> <claim> <key> <commit or -> ; stdin "<seq> <entry> <path>" lines. 1 when it could not be written
@@ -3421,11 +3553,19 @@ outbox_offered_any() {
 # still open. Safe to run any number of times, at once in several processes (flock).
 # outbox_commit_readable <commit>: 0 once the commit is in this clone (main fetched, else the commit itself), 1 if not
 outbox_commit_readable() {
-  git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  if [[ ${SITE_CLAIM_REST_ACTIVE:-0} == 1 ]]; then
+    site_claim_probe git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+    site_claim_fetch_bounded 300 git -C "$WS" fetch -q --no-tags --refmap= --recurse-submodules=no origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" 2>/dev/null
+    site_claim_probe git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+    site_claim_fetch_bounded 120 git -C "$WS" fetch -q --no-tags --no-write-fetch-head --recurse-submodules=no origin "$1" 2>/dev/null
+    site_claim_probe git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null
+    return
+  fi
+  site_claim_probe git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null && return 0
   timeout 300 git -C "$WS" fetch -q --no-tags origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" 2>/dev/null
-  git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  site_claim_probe git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null && return 0
   timeout 120 git -C "$WS" fetch -q --no-tags --no-write-fetch-head origin "$1" 2>/dev/null
-  git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null
+  site_claim_probe git -C "$WS" cat-file -e "$1^{commit}" 2>/dev/null
 }
 # outbox_open: outbox_latest less the rows of the claims still running in the lane's other slot (SITE_OUTBOX_LIVE, a
 # directory: tools/site_lane.sh's overlap writes one file per running claim, its claim id, from its claim to its end):

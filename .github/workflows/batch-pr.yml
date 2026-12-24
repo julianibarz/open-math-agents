@@ -44,6 +44,11 @@ permissions:
 # credit in bulk. "0" turns it off (one by one, as before). The merger (backlog.yml) does not read this.
 env:
   OMA_CREDIT_BATCH: "1"
+  # Claim recovery admits capacity for every site lane and every matrix shard.
+  # The reader clamps allowance * runners + floor to the Actions quota limit.
+  SITE_CLAIM_REST_FIRST_CALLS: ${{ vars.SITE_CLAIM_REST_FIRST_CALLS || '60' }}
+  SITE_LANE_COUNT: ${{ vars.SITE_LANE_COUNT || '2' }}
+  SITE_CLAIM_REST_SHARDS: "6"
   # Shadow of credit at the checking server's accept (go-shadow, s2): the repository variable SITE_ACCEPT_SHADOW=1 makes
   # every site lane, split job and claim report the files it lands to the site's accept action (tools/site_batch.sh
   # accept_shadow: best effort, one try, records only, credits nothing; default 0: no call). RECHECK_ONE_IN (default 0:
@@ -100,7 +105,7 @@ jobs:
       # build_open_paths; restored below, saved after the job's work)
       BATCH_MAP_KEEP: /mnt/oma/open-map
       # that map's REST reads while Git is refused: how many at once (4; 1: one after the other), calls a map (30) and an
-      # hour in one job (30 here, plus at most 60 for REST main); empty: these defaults.
+      # hour in one job (at most 30 here, plus a shared 60 for main/blockers/regular claims).
       # They end when half of the token's hourly allowance is spent.
       BATCH_MAP_REST_AT_ONCE: ${{ vars.BATCH_MAP_REST_AT_ONCE || '' }}
       BATCH_MAP_REST_CALLS: ${{ vars.BATCH_MAP_REST_CALLS || '' }}
@@ -1172,9 +1177,13 @@ jobs:
         run: |
           set -o pipefail
           date +%s > "$RUNNER_TEMP/work-start"
-          # GH_TOKEN is this job's installation token. Only the map reader's Python
+          # GH_TOKEN is this job's installation token. Only the shared reader's Python
           # invocation receives it as GITHUB_TOKEN; controls are checked on current main.
           export BATCH_MAP_REST_MAIN_JOB=1
+          # Keep map heads + main/blockers <= 90/hour even with a repository override.
+          [[ $BATCH_MAP_REST_HOUR =~ ^[0-9]{1,6}$ ]] || BATCH_MAP_REST_HOUR=30
+          (( 10#$BATCH_MAP_REST_HOUR <= 30 )) || BATCH_MAP_REST_HOUR=30
+          export BATCH_MAP_REST_HOUR
           if [[ -n $OMA_WRITER_PG_CA_PEM ]]; then   # (the store's CA, as writer-database-preflight.yml)
             OMA_WRITER_PG_CA_FILE=$(mktemp "$RUNNER_TEMP/oma-writer-ca.XXXXXXXX"); printf '%s\n' "$OMA_WRITER_PG_CA_PEM" > "$OMA_WRITER_PG_CA_FILE"
             export OMA_WRITER_PG_CA_FILE
@@ -1691,7 +1700,8 @@ jobs:
       SITE_LANES: "site-0 site-1 site-2 site-3 site-4 site-5 site-6"   # (as the batch job's)
       SITE_ORDER_RETRY_SECONDS: "21600"
       BATCH_MAP_KEEP: /mnt/oma/open-map
-      # Head REST (30) + REST main/blockers (at most 60): at most 90 calls/hour in this job.
+      # Heads (30) + shared main/blockers/regular claims (60): <=90/hour.
+      # First claim's separate allowance uses the same ledger/token as main/blockers.
       BATCH_MAP_REST_HOUR: "30"
     steps:
       # (the job's start: the claim's tries stop while enough of its 100 minutes is left for a claim's work and give-back)
