@@ -162,6 +162,11 @@ landings) to guard against operator mistakes. That guard is not implemented; the
   swept and paid per receipt, without durable path ownership; shortening landings still record only a `shorter`
   event. Preserved here to keep base behavior unchanged. Regression: `tests/mirror-points.test.mjs`,
   "known issue: a deleted path's ordinary re-addition earns another solve with FINAL off or on".
+- (P1, FINAL on only; last-round review, not fixed) The delayed-mirror-report owner check (lib/submitstore.ts ~2691)
+  compares against an ordinary row's `landed_at`, which `report()` stores as report time, not commit time. With
+  FINAL on: an ordinary receipt lands, the path is deleted, a mirror re-adds it; if the delayed ordinary report is
+  paid before mirror recovery, the existing solve is ignored and a second award follows. Fix: persist the ordinary
+  landing's commit time separately and exclude only proven later landings (FINAL-off behaviour unchanged).
 
 From the round-4 reviews (Codex and Neon):
 - (P1, FINAL off) Path double-pay remains possible: receipt r1 is credited, then requeued, then rejected; receipt r2 on the
