@@ -4102,6 +4102,11 @@ if (( has_accepted )); then
     # nothing pushed, no push counted; the loop's iters bound it)
     rt=0; retip || rt=$?
     if (( rt == 2 )); then lu_sleep 1; continue; fi
+    # Direct gate workers re-check their switch on the landing base (after retip), before the deadline, push-time and
+    # merger-window checks below, so a slow read of the switch can never outlast the merger's opening.
+    if [[ ${SITE_LANE_GATE:-0} == 1 && ${SITE_GATE_DIRECT:-0} == 1 ]] && ! site_gate_on "$LIVE"; then
+      lane_stopped "the gate's switch on main is off, expired or unreadable: nothing is pushed to main" || return 0; break
+    fi
     if ! time_left 0; then stop=deadline; log "the run's deadline: no more pushes"; break; fi
     w=$(lu_cap 150); (( w >= 1 )) || { lu_stop "no time for a push"; return 0; }
     # (the merger's turn, again after the push was prepared: its opening may have passed meanwhile)
@@ -4123,10 +4128,6 @@ if (( has_accepted )); then
         done
         continue
       fi
-    fi
-    # Direct gate workers re-check their switch on the final landing base, after retip and reservations.
-    if [[ ${SITE_LANE_GATE:-0} == 1 && ${SITE_GATE_DIRECT:-0} == 1 ]] && ! site_gate_on "$LIVE"; then
-      lane_stopped "the gate's switch on main is off, expired or unreadable: nothing is pushed to main" || return 0; break
     fi
     pushes=$(( pushes + 1 )); MAIN_READ=0
     # A plain fast-forward could restore discarded commits if main rewound after retip.
