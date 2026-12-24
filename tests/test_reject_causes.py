@@ -16,6 +16,11 @@ sys.dont_write_bytecode = True
 import reject_causes as rc   # noqa: E402
 
 FAILS = []
+# Both historical and current pending-mirror messages retain the ordering cause.
+with sqlite3.connect(":memory:") as db:
+    for reason in ("its statement is checked, waiting to land through the mirror", "its statement was credited at the checking server"):
+        assert db.execute("SELECT " + rc.CAUSE_CASE + " FROM (SELECT ? AS rr)", (reason,)).fetchone()[0] == "ordering"
+
 
 
 def ok(cond, msg):
@@ -52,7 +57,7 @@ ROWS = [
     (9, "h2", "proofs/ex-9.lean", "rejected", CS + "lint: unknown reduction target ex-9.R4", None, D2),
     (10, "h3", "proofs/ex-10.lean", "rejected", "lint: statements/ex-10.lean has no Lean statement yet: send statements/ first", None, D2),
     (11, "i", "proofs/ex-11.lean", "landed", None, D2, D2),
-    # an accepted receipt has landed_at (the accept sets it); a later credit update moved updated_at to another day
+    # a mirrored accepted receipt has landed_at (the mirror sets it); a later credit update moved updated_at to another day
     (12, "j", "proofs/ex-12.lean", "accepted", None, D2, "2026-12-21T01:00:00.000Z"),
     (13, "k", "proofs/ex-13.lean", "rejected", "something new", None, D2),
     (14, "l", "proofs/ex-14.lean", "rejected", "replacement proof for proofs/ex-14.lean must preserve -- Credit:", None, D2),

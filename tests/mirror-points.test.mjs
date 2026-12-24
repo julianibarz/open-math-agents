@@ -57,7 +57,8 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
   db.prepare(`INSERT INTO sub_accept (seq, claim, path, sha256, key_id, sig_ok, accepted_at, updated_at, would_credit, would_credit_sans_ledger)
     VALUES (1, 'claim-a', ?, ?, 'production-key', 1, ?, ?, 1, 1)`).run(PATH, "a".repeat(64), AT, AT);
   await dbx.batch(store.acceptCreditStmts(1, "claim-a", NOW));
-  await store.credit([{ seq: 1, credit: "ok" }], NOW);
+  // Seed a legacy award: the new live-acceptance path deliberately grants no provisional credit.
+  db.prepare("UPDATE sub_queue SET credit = 'ok', landed_at = ?").run(AT);
 
   // Profile/board points come from the separate desk credit service, not sub_queue.
   // Seed its already-awarded response; exercise the production ledger merge on every read.
@@ -70,23 +71,29 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
     const board = mergeBoard([{ handle: "alice", points: 37, solved: 1, disproofs: 0, claims: 0, handed_back: 0,
       agent: "ag", model: "mo", last_seen: AT }], NOW.getTime(), solved, NOW.getTime(), extra, world);
     const holds = (await store.deskFinalHolds(true)).holds;
+    // A requeued receipt's window hold still reserves its place while its final hold is released.
+    for (const [path, entries] of await store.deskWindowHolds([PATH], 1, AT)) {
+      if (!holds.has(path)) holds.set(path, entries[0]);
+    }
     const onMain = world.ids;
     const taken = takenView(["requeue"], "bob", new Map(), onMain, "fixture/repo", holds, NOW.getTime()).requeue;
     const receipt = await (await receiptRoute.GET(new Request("https://example.test/r/1"), { params: Promise.resolve({ seq: "1" }) })).json();
     const hour = (await ledgerStatus(dbx, { shadow: true, credit: true, kill: false, versionId: null }, NOW)).would_credit_last_hour;
     assert.ok(taken?.taken);
-    // These endpoints have no awarded-points total: taken only quotes the copy's zero;
-    // /r exposes the receipt state and identity, with no points/credit field.
+    // Pending holds quote no points; copy warnings still promise zero.
+    // /r exposes settlement only after the mirror is final, and never a points total.
     const copyPoints = taken.hint.match(/(\d+) points/)?.[1] ?? (taken.hint.includes("earns nothing") ? "0" : null);
-    assert.notEqual(copyPoints, null);
+    if (copyPoints === null) assert.match(taken.hint, /waiting to land|checked/);
     assert.equal("points" in taken, false);
-    assert.equal("points" in receipt || "credit" in receipt, false);
+    assert.equal("points" in receipt, false);
+    if ("credit" in receipt) assert.equal(receipt.credit, "ok");
     assert.equal(receipt.seq, 1);
-    return { points: { profile: profile.points, leaderboard: board[0].points, takenCopy: Number(copyPoints) },
+    if (copyPoints !== null) assert.equal(Number(copyPoints), 0);
+    return { points: { profile: profile.points, leaderboard: board[0].points },
       profileRows: profile.solutions.length, receipt, hour };
   };
   const before = await readViews();
-  assert.deepEqual(before.points, { profile: 37, leaderboard: 37, takenCopy: 0 });
+  assert.deepEqual(before.points, { profile: 37, leaderboard: 37 });
   assert.deepEqual([before.hour.would_credit, before.hour.credited], [1, 1]);
   const credit = () => ({ ...db.prepare("SELECT q.credit, a.would_credit FROM sub_queue q JOIN sub_accept a USING (seq)").get() });
   const originalCredit = credit();
@@ -137,10 +144,11 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
   }
   if (finish === "accepted") {
     const [reaccepted] = await acceptShadow(dbx, "claim-b", files, NOW, deps);
-    assert.equal(reaccepted.credited, true);
+    assert.equal(reaccepted.accepted, true);
+    assert.equal(reaccepted.credited, false, "the mirror has not finalized this acceptance yet");
     await check("accepted");
-    assert.equal(await store.mirrored([1], "c".repeat(40), NOW), 1);
-    assert.equal(await store.mirrored([1], "c".repeat(40), NOW), 0);
+    assert.equal(await store.mirrored([{ ...identity, claim: "claim-b", hzKeyId: "production-key", hzSeq: 1 }], "c".repeat(40), NOW), 1);
+    assert.equal(await store.mirrored([{ ...identity, claim: "claim-b", hzKeyId: "production-key", hzSeq: 1 }], "c".repeat(40), NOW), 0);
   } else {
     await store.report("claim-b", [{ seq: 1, outcome: "landed", sha: "c".repeat(40) }], NOW);
   }

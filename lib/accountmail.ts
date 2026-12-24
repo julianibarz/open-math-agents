@@ -1,7 +1,7 @@
 import "server-only";
 import { env } from "cloudflare:workers";
 import { deskOnline, deskRpc } from "@/lib/db";
-import { CREDITED_PAGE, CREDITED_SQL, mailConfig, mailer, sha256Hex, TOKEN, type Credited, type MailConfig, type Outgoing, type RemoveResult, type RunReport, type SaveResult, type Who } from "@/lib/mailcore";
+import { CREDITED_PAGE, CREDITED_SQL, CREDITED_MIRROR_SQL, mailConfig, mailer, sha256Hex, TOKEN, type Credited, type MailConfig, type Outgoing, type RemoveResult, type RunReport, type SaveResult, type Who } from "@/lib/mailcore";
 
 /**
  * The site's emails, the Worker side: the settings, Cloudflare's EMAIL binding, the database (oma_api mail_*,
@@ -11,7 +11,7 @@ import { CREDITED_PAGE, CREDITED_SQL, mailConfig, mailer, sha256Hex, TOKEN, type
  * Off unless configured: MAIL_ENABLED "1", MAIL_FROM and the EMAIL binding (cloudflare.config.ts). While off nothing is
  * sent, stored or asked of the database, and the pages and routes answer 404.
  */
-type Row = { seq: number; path: string; state: string; at: string };
+type Row = { seq: number; path: string; on_main: number; at: string };
 type Bindings = { EMAIL?: { send(m: Outgoing): Promise<{ messageId?: string }> };
   SUBMISSIONS?: { prepare(sql: string): { bind(...v: unknown[]): { all<T>(): Promise<{ results: T[] }> } } } };
 const bound = () => env as unknown as Bindings;
@@ -86,10 +86,17 @@ const PAGES = 4;
 async function creditedSince(handle: string, since: string, cursor: string): Promise<{ items: Credited[]; more: boolean }> {
   const items: Credited[] = [], iso = (s: string) => new Date(s).toISOString(); // (the queue's own format: compared as text)
   const received = new Date(Date.parse(cursor) - 60 * 86400_000).toISOString();
-  let at = iso(cursor), seq = 0;
+  let at = iso(cursor), seq = 0, sql = CREDITED_MIRROR_SQL;
   for (let i = 0; i < PAGES; i++) {
-    const { results } = await bound().SUBMISSIONS!.prepare(CREDITED_SQL).bind(handle, received, iso(since), at, seq).all<Row>();
-    for (const r of results) items.push({ seq: Number(r.seq), path: r.path, on_main: r.state === "landed", at: r.at });
+    const read = () => bound().SUBMISSIONS!.prepare(sql).bind(handle, received, iso(since), at, seq).all<Row>();
+    let results: Row[];
+    try { ({ results } = await read()); }
+    catch (e) {
+      if (!/no such table: (?:main\.)?sub_accept\b/i.test(String(e))) throw e;
+      sql = CREDITED_SQL; // optional/off schema: ordinary landed proofs only; no schema creation or switch change
+      ({ results } = await read());
+    }
+    for (const r of results) items.push({ seq: Number(r.seq), path: r.path, on_main: Number(r.on_main) === 1, at: r.at });
     if (results.length < CREDITED_PAGE) return { items, more: false };
     ({ at, seq } = results[results.length - 1]);
   }

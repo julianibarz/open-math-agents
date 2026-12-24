@@ -35,13 +35,13 @@ run under systemd on the checking box as its own Unix user (docs/accept-lane.md)
             which the lane cannot see without a clone. It sends neither envOnMain nor admit: the site decides both for
             a lane accept from its own data (lib/acceptadmit.ts: env_commit recorded in main_sync_hist, the landing
             rules from the facts main_sync.py records) and ignores any the lane would send; a file it cannot admit yet
-            is not credited (not_admitted, admit:<code>; docs/accept-lane.md) and goes back below as "defer", no mark.
+            is not accepted (not_admitted, admit:<code>; docs/accept-lane.md) and goes back below as "defer", no mark.
             It only holds back a file whose prerequisite is in the
             same claim (not on main yet: the site would refuse it).
   accept    the verified accepts in 'accept' calls of at most ACCEPT_LANE_ACCEPT_CHUNK_BYTES (256 KiB; the site reads
-            512 KB at most) and 100 files: a file the site answers credited is done (state 'accepted' there, mirrored
-            to main later by tools/accept_mirror.sh). Shadow: nothing is credited (would_accept counted), all go back.
-  report    every file not credited goes back with 'report' outcome "defer" (no attempt spent), reason "accept lane: ...".
+            512 KB at most) and 100 files: a file the site answers accepted is done (state 'accepted' there, mirrored
+            to main later by tools/accept_mirror.sh). Shadow: nothing is accepted (would_accept counted), all go back.
+  report    every file not accepted goes back with 'report' outcome "defer" (no attempt spent), reason "accept lane: ...".
             Live: retryAt now + ACCEPT_LANE_RETRY_SECONDS doubled for each earlier check of that receipt by the lane
             (at most ~6 h); a Lean timeout on the server with "slow" (the site's second-try rule), a check that ran and
             ended with no verdict with "runnerFault"; a rejection whose signed receipt verifies here is reported
@@ -80,7 +80,7 @@ Config, environment only (no secret in the environment: both keys are read from 
   ACCEPT_LANE_IDLE_ONLY (1, the default: no claim while hz1's signed /v1/capacity shows queued_all > 0 or no free
   slots, and a shadow claim is at most its free slots; 0: off), ACCEPT_LANE_STATUS_FILE (optional: a JSON status line, counts and hz1 busy %, rewritten each cycle), ACCEPT_LANE_ONCE,
   ACCEPT_LANE_NEW_PATHS ("1": every claim asks newPaths, so the site leaves out the submissions with a file whose path is
-  already on main, which can never be credited at acceptance (path_on_main); "" or "0", the default: off, the claim as
+  already on main, which cannot be admitted for mirroring (path_on_main); "" or "0", the default: off, the claim as
   before; a site that does not echo it ignored it: logged, the claim goes on).
   Tests only: ACCEPT_LANE_ALLOW_HTTP=1 (http and loopback URLs), ACCEPT_LANE_ALLOW_TEST_KEYS=1, ACCEPT_LANE_ED25519=ref
   (the built-in verifier even with `cryptography` installed).
@@ -722,9 +722,9 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
     prior = {}        # seq -> the lane's earlier checks of it (the bound, and live's growing retryAt)
     def rs(q):
         return retry_for(cfg, mode, prior.get(q, 0))
-    out = {}          # seq -> report row (a give-back or a rejection); absent and not credited at the end: given back
+    out = {}          # seq -> report row (a give-back or a rejection); absent and not accepted at the end: given back
     done_with = set() # seqs the lane is done with (the bound reached): given back with laneSkip
-    credited = set()
+    accepted = set()
     rows = {}         # seq -> {path, sha, blob, bytes (in memory), order}
     held = [f.get("seq") for f in files if isinstance(f.get("seq"), int)]
     bid, done_batch = None, False
@@ -881,15 +881,15 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                     x = got.get(f["seq"])
                     if x and x.get("wouldCredit") is True:
                         would += 1
-                    if x and x.get("credited") is True:
-                        credited.add(f["seq"])
+                    if x and (x.get("accepted") is True or x.get("credited") is True):
+                        accepted.add(f["seq"])
                     else:
                         why = ",".join(x.get("refuse") or [])[:150] if x else f"HTTP {st}"
-                        out[f["seq"]] = defer(f["seq"], ("shadow: not credited at acceptance" if shadow else "not credited at acceptance")
+                        out[f["seq"]] = defer(f["seq"], ("shadow: not admitted for mirroring" if shadow else "not admitted for mirroring")
                                               + (f" ({why})" if why else ""), rs(f["seq"]))
             stats["would_accept"] = stats.get("would_accept", 0) + would
             log(f"slot {slot}: claim {claim}: accept in {len(chunks)} call(s) (HTTP {','.join(map(str, sorted(set(codes))))}): "
-                f"{len(credited)} of {len(sendable)} credited, {would} would credit" + (" (shadow)" if shadow else ""))
+                f"{len(accepted)} of {len(sendable)} accepted for mirroring, {would} would accept" + (" (shadow)" if shadow else ""))
         elif sendable:
             for f in sendable:
                 out[f["seq"]] = defer(f["seq"], "stopped", rs(f["seq"]))
@@ -906,7 +906,7 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
             for q in done_with:
                 if q in out and out[q]["outcome"] == "defer" and not out[q].get("laneSkip"):
                     out[q] = skip(out[q], mode == "live")
-            give_back(cfg, site, slot, claim, files, held, out, credited, stats, mode)
+            give_back(cfg, site, slot, claim, files, held, out, accepted, stats, mode)
         finally:
             if bid and not done_batch:
                 for _ in range(3):
@@ -950,11 +950,11 @@ def report_chunks(rows, max_bytes):
     return parts
 
 
-def give_back(cfg, site, slot, claim, files, held, out, credited, stats, mode="shadow"):
+def give_back(cfg, site, slot, claim, files, held, out, accepted, stats, mode="shadow"):
     rows = []
     for f in files:
         s = f.get("seq")
-        if not isinstance(s, int) or s in credited:
+        if not isinstance(s, int) or s in accepted:
             continue
         rows.append(out.get(s) or defer(s, "stopped" if STOP.is_set() else "not decided", retry_for(cfg, mode)))
     rej = given = 0
@@ -982,10 +982,10 @@ def give_back(cfg, site, slot, claim, files, held, out, credited, stats, mode="s
         k = sum(1 for r in part if r["outcome"] == "rejected")
         stats["skipped"] = stats.get("skipped", 0) + sum(1 for r in part if r.get("laneSkip"))
         rej, given = rej + k, given + len(part) - k
-    stats["credited"] += len(credited)
+    stats["accepted"] += len(accepted)
     stats["given_back"] += given
     stats["rejected"] += rej
-    log(f"slot {slot}: claim {claim}: done: {len(credited)} credited, {given} given back"
+    log(f"slot {slot}: claim {claim}: done: {len(accepted)} accepted for mirroring, {given} given back"
         + (" (released at once)" if mode != "live" else "") + f", {rej} rejected")
     write_status(cfg, stats)
 
@@ -1116,7 +1116,7 @@ def main() -> int:
         STOP.set()
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, on_stop)
-    stats = {"credited": 0, "given_back": 0, "rejected": 0, "would_accept": 0, "site_429": 0, "busy_pct": None, "mode": None}
+    stats = {"accepted": 0, "given_back": 0, "rejected": 0, "would_accept": 0, "site_429": 0, "busy_pct": None, "mode": None}
     site = Site(cfg.site, cfg.site_key, stats)
     log(f"on: live {cfg.inflight} claim(s) of at most {cfg.max_files} files; shadow {cfg.shadow_files} files every "
         f"{cfg.shadow_interval} s; {len(cfg.keys)} pinned receipt key(s) ({' '.join(sorted(cfg.keys))}); rejections {cfg.reject}; checks state "
@@ -1129,7 +1129,7 @@ def main() -> int:
     while any(t.is_alive() for t in threads):
         for t in threads:
             t.join(timeout=1)
-    log(f"stopped: {stats['credited']} credited, {stats['given_back']} given back, {stats['rejected']} rejected, {stats['site_429']} site 429s")
+    log(f"stopped: {stats['accepted']} accepted, {stats['given_back']} given back, {stats['rejected']} rejected, {stats['site_429']} site 429s")
     return EXIT["code"]
 
 
