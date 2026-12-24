@@ -427,6 +427,7 @@ class FeederTests(unittest.TestCase):
             site.post.reset_mock()
             self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
             site.post.assert_not_called()
+            self.assertFalse(f.data["abandoned"]["claims"])
 
     def test_recovery_renewal_deadline_survives_repeated_restarts(self):
         now = [1000.0]
@@ -443,6 +444,7 @@ class FeederTests(unittest.TestCase):
                 self.assertEqual(f.pending()[CLAIM]["renew_until"], 1090)
                 actions = [c.args[0]["action"] for c in site.post.call_args_list]
                 self.assertEqual(actions.count("renew"), int(instant < 1090))
+                self.assertFalse(f.data["abandoned"]["claims"])  # Renewal cutoff is not a lapse.
                 f.close()
                 f = self.feeder()
             lane.FEEDER = f
@@ -450,6 +452,7 @@ class FeederTests(unittest.TestCase):
             site.post.reset_mock()
             self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
             site.post.assert_not_called()
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
         self.assertIn("renewal deadline reached", self.output.getvalue())
 
     def test_old_uncertain_journal_upgraded_once(self):
@@ -478,7 +481,7 @@ class FeederTests(unittest.TestCase):
             f.close()
             f = self.feeder()
             self.assertIn(CLAIM, f.pending())
-            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+            self.assertFalse(f.data["abandoned"]["claims"])  # Full possible lease has not expired.
             now[0] = until + 1
             self.assertTrue(f.expired(CLAIM))
             self.assertFalse(f.pending())
@@ -504,7 +507,7 @@ class FeederTests(unittest.TestCase):
                               released["results"][0]["outcome"]), ("report", 7, "defer"))
             self.assertFalse(f.data["abandoned"]["claims"])
 
-    def test_empty_discovery_after_possible_lapse_counts_conservatively(self):
+    def test_empty_discovery_after_original_intent_clears_abandonment_risk(self):
         now = [1000.0]
         with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
             f = self.feeder()
@@ -516,7 +519,115 @@ class FeederTests(unittest.TestCase):
             site = mock.Mock()
             site.post.return_value = 200, {"held": [], "detail": []}
             self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
-            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+            self.assertFalse(f.data["abandoned"]["claims"])
+
+    def test_release_after_renewal_cutoff_and_restart_does_not_count(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            lane.FEEDER = f
+            site = mock.Mock()
+            site.post.side_effect = [(200, {"held": [7]}), (503, {})]
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            now[0] += f.cfg.recovery_budget + 1
+            f.close()
+            f = self.feeder()
+            lane.FEEDER = f
+            site.post.reset_mock()
+            site.post.side_effect = [(200, {"results": [{"seq": 7, "ok": True}]})]
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual([c.args[0]["action"] for c in site.post.call_args_list], ["report"])
+            self.assertFalse(f.data["abandoned"]["claims"])
+            f.close()
+            f = self.feeder()
+            now[0] = f.pending()[CLAIM]["lease_until"] + 1
+            self.assertTrue(f.expired(CLAIM))
+            self.assertFalse(f.data["abandoned"]["claims"])
+
+    def test_partial_release_counts_only_when_remaining_receipts_expire(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [1, 2])
+            f.renew(CLAIM, recovery=True)
+            now[0] += f.cfg.recovery_budget + 1
+            self.assertFalse(f.renew(CLAIM, recovery=True))
+            f.released(CLAIM, [1])
+            self.assertFalse(f.data["abandoned"]["claims"])
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            self.assertTrue(f.expired(CLAIM))
+            self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: now[0]})
+
+    def assert_benign_claim_recovery(self, response, assigned=False):
+        cfg = self.cfg()
+        lane.FEEDER_LIB = F
+        now = [1000.0]
+        state = {"claims": 0, "reports": 0, "held": set(), "until": 0, "lapses": 0, "waits": 0}
+
+        def post(body, **kw):
+            action = body["action"]
+            if action == "main_state":
+                return 200, {"state": {"commit": "a" * 40}, "acceptMode": "live"}
+            if action == "claim":
+                self.assertFalse(state["held"])
+                state["claims"] += 1
+                if state["claims"] == 3:
+                    lane.STOP.set()
+                    return 200, {"files": [], "claimState": "empty"}
+                if assigned:
+                    state.update(held={7}, until=now[0] + F.SITE_LEASE)
+                return response
+            if action == "renew":
+                self.assertTrue(body["detail"])
+                if state["held"]:
+                    state["until"] = now[0] + F.SITE_LEASE
+                return 200, {"held": sorted(state["held"])}
+            self.assertEqual(action, "report")
+            self.assertEqual([(r["seq"], r["outcome"]) for r in body["results"]], [(7, "defer")])
+            state["reports"] += 1
+            state["held"].clear()
+            return 200, {"results": [{"seq": 7, "ok": True}]}
+
+        def wait(feeder, seconds, **kw):
+            if feeder.stopping():
+                return False
+            state["waits"] += 1
+            self.assertLess(state["waits"], 200, "benign recovery stalled")
+            now[0] += seconds
+            if state["held"] and now[0] > state["until"]:
+                state["lapses"] += 1
+                state["held"].clear()
+            return True
+
+        site = mock.Mock()
+        site.post.side_effect = post
+        with mock.patch.dict(os.environ, {"ACCEPT_LANE_ENABLED": "1"}), \
+             mock.patch.object(lane, "config", return_value=cfg), \
+             mock.patch.object(lane, "Site", return_value=site), \
+             mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {
+                 "running": 0, "workers": 1, "room": 1, "queued_all": 0, "free_slots": 1}}), \
+             mock.patch.object(F.time, "time", side_effect=lambda: now[0]), \
+             mock.patch.object(F.Feeder, "wait", wait):
+            for expected in (3, 3, 0):
+                lane.STOP.clear()
+                lane.STOP_AT["t"] = None
+                lane.EXIT["code"] = 0
+                self.assertEqual(lane.main(["--loop"]), expected)
+                saved = json.loads(Path(cfg.feeder_state).read_text())
+                self.assertEqual(saved["abandoned"], {"claims": {}, "blocked": False})
+                now[0] += 60
+        self.assertFalse(saved["pending"])
+        self.assertEqual((state["claims"], state["lapses"], state["reports"]), (3, 0, 2 if assigned else 0))
+
+    def test_main_two_benign_503_claims_do_not_block(self):
+        self.assert_benign_claim_recovery((503, {}))
+
+    def test_main_two_unconfirmed_claims_do_not_block(self):
+        self.assert_benign_claim_recovery((200, {"files": [], "claimState": "unconfirmed", "unserved": 1}))
+
+    def test_main_two_lost_claims_cleanly_deferred_do_not_block(self):
+        self.assert_benign_claim_recovery((0, None), assigned=True)
 
     def test_abandonment_write_failure_retains_journal_for_counted_replay(self):
         now = [1000.0]
@@ -539,7 +650,7 @@ class FeederTests(unittest.TestCase):
             self.assertFalse(f.pending())
             self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
 
-    def test_abandonment_window_latch_and_operator_clear(self):
+    def test_abandonment_rolling_window_and_operator_clear(self):
         now = [1000.0]
         with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
             f = self.feeder()
@@ -553,12 +664,24 @@ class FeederTests(unittest.TestCase):
                     now[0] += F.ABANDON_WINDOW + 1
             f.finish(clean=True)
             f.close()
-            now[0] += F.ABANDON_WINDOW + 1
             lane.STOP.clear()
             f = self.feeder()
-            self.assertTrue(f.blocked())  # Neither time nor a clean exit resets the latch.
+            self.assertTrue(f.blocked())
             with self.assertRaises(F.Stopped):
                 f.remember(CLAIM, "live", [], uncertain=True)
+            # Unblock as soon as only one timestamp remains, in-process and on disk.
+            now[0] = min(f.data["abandoned"]["claims"].values()) + F.ABANDON_WINDOW
+            self.assertFalse(f.blocked())
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+            f.close()
+            lane.STOP.clear()
+            f = self.feeder()
+            self.assertFalse(f.blocked())
+            self.assertFalse(lane.STOP.is_set())
+            f.remember(CLAIM, "live", [1])
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            f.expired(CLAIM)
+            self.assertTrue(f.blocked())
             f.close()
             saved = json.loads(Path(f.cfg.feeder_state).read_text())
             saved["abandoned"] = {"claims": {}, "blocked": False}  # Documented operator reset.
@@ -579,11 +702,52 @@ class FeederTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.feeder(cfg)
 
+    def test_round1_pending_marks_are_recovered_without_blocking(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            claims = [CLAIM[:-8] + f"{n:08x}" for n in (1, 2)]
+            for claim in claims:
+                f.remember(claim, "live", [], uncertain=True)
+                f.reconciled(claim, [7])
+                f.renew(claim, recovery=True)
+            f.close()
+            saved = json.loads(Path(f.cfg.feeder_state).read_text())
+            for row in saved["pending"].values():
+                del row["confirmed"]  # Round-1 schema counted at the renewal cutoff.
+            now[0] += f.cfg.recovery_budget + 1
+            saved["abandoned"] = {"claims": {claim: now[0] for claim in claims}, "blocked": True}
+            F.atomic_json(f.cfg.feeder_state, saved)
+            f = self.feeder()
+            lane.FEEDER = f
+            self.assertFalse(f.blocked())
+            self.assertFalse(lane.STOP.is_set())
+            site = mock.Mock()
+            site.post.return_value = 200, {"results": [{"seq": 7, "ok": True}]}
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual([c.args[0]["action"] for c in site.post.call_args_list], ["report", "report"])
+            f.close()
+            f = self.feeder()
+            lane.FEEDER = f
+            now[0] = max(row["lease_until"] for row in f.pending().values()) + 1
+            self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual(f.data["abandoned"], {"claims": {}, "blocked": False})
+
+    def test_pending_confirmation_state_validation(self):
+        f = self.feeder()
+        f.remember(CLAIM, "live", [], uncertain=True)
+        f.close()
+        saved = json.loads(Path(f.cfg.feeder_state).read_text())
+        saved["pending"][CLAIM]["confirmed"] = 1
+        F.atomic_json(f.cfg.feeder_state, saved)
+        with self.assertRaises(ValueError):
+            self.feeder()
+
     def test_repeated_crashes_with_lost_claim_and_renew_responses_stop_before_four_lapses(self):
         cfg = self.cfg(ACCEPT_LANE_STATUS_FILE=str(self.directory / "status.json"))
         lane.FEEDER_LIB = F
         now = [1000.0]
-        state = {"claim": None, "until": 0, "claims": 0, "lapses": 0, "reports": 0}
+        state = {"claim": None, "until": 0, "claims": 0, "lapses": 0, "reports": 0, "healthy": False}
 
         def sweep():
             if state["claim"] and now[0] > state["until"]:
@@ -598,6 +762,10 @@ class FeederTests(unittest.TestCase):
             if action == "claim":
                 self.assertIsNone(state["claim"])
                 self.assertLess(state["lapses"], 4, "oldest receipt was quarantined")
+                if state["healthy"]:
+                    state["claims"] += 1
+                    lane.STOP.set()
+                    return 200, {"files": [], "claimState": "empty"}
                 state.update(claim=body["claim"], until=now[0] + F.SITE_LEASE,
                              claims=state["claims"] + 1)
                 raise RuntimeError("crash after site assignment; response lost")
@@ -632,9 +800,9 @@ class FeederTests(unittest.TestCase):
                 lane.STOP_AT["t"] = None
                 lane.EXIT["code"] = 0
                 code = lane.main(["--loop"])
-                if code == 2:
-                    break
                 self.assertEqual(code, 3)
+                if json.loads(Path(cfg.feeder_state).read_text())["abandoned"]["blocked"]:
+                    break
                 now[0] += 60  # systemd restart cadence, with the same on-disk journal.
                 sweep()
             else:
@@ -645,18 +813,27 @@ class FeederTests(unittest.TestCase):
             saved = json.loads(Path(cfg.feeder_state).read_text())
             self.assertTrue(saved["abandoned"]["blocked"])
             self.assertEqual(len(saved["abandoned"]["claims"]), 2)
-            # Forced restarts also fail closed, even once the 96-hour window ages out.
-            for advance in (F.SITE_LEASE + F.SITE_TIMEOUT, F.ABANDON_WINDOW + 1):
+            # Automatic restarts cannot admit more claims while the cap is active.
+            for advance in (60, F.SITE_LEASE + F.SITE_TIMEOUT):
                 now[0] += advance
                 sweep()
                 lane.STOP.clear()
                 lane.STOP_AT["t"] = None
                 lane.EXIT["code"] = 0
-                self.assertEqual(lane.main(["--loop"]), 2)
+                self.assertEqual(lane.main(["--loop"]), 3)
             self.assertEqual((state["claims"], state["lapses"], state["reports"]), (2, 2, 0))
-        self.assertEqual(json.loads(Path(cfg.heartbeat_file).read_text())["state"], "blocked")
-        status = json.loads(Path(cfg.status_file).read_text())
-        self.assertEqual((status["state"], status["abandoned_claims"]), ("blocked", 2))
+            self.assertEqual(json.loads(Path(cfg.heartbeat_file).read_text())["state"], "blocked")
+            status = json.loads(Path(cfg.status_file).read_text())
+            self.assertEqual((status["state"], status["abandoned_claims"]), ("blocked", 2))
+            now[0] += F.ABANDON_WINDOW + 1
+            state["healthy"] = True
+            lane.STOP.clear()
+            lane.STOP_AT["t"] = None
+            lane.EXIT["code"] = 0
+            self.assertEqual(lane.main(["--loop"]), 0)
+            saved = json.loads(Path(cfg.feeder_state).read_text())
+            self.assertEqual(saved["abandoned"], {"claims": {}, "blocked": False})
+            self.assertEqual((state["claims"], state["lapses"]), (3, 2))
         self.assertIn("CRITICAL feeder", self.output.getvalue())
 
     def test_concurrent_gateway_poll_does_not_block_renew_or_cancel(self):

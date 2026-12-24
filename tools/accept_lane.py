@@ -1015,6 +1015,8 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                     last_renew = now
                     if st == 200 and isinstance((rn or {}).get("held"), list):
                         held = [s for s in rn["held"] if isinstance(s, int)]
+                        if FEEDER is not None:
+                            FEEDER.reconciled(claim, held)
                 if now - last_lease >= cfg.lease / 3:
                     gateway_call("POST", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/renew", {}, timeout=10)
                     last_lease = now
@@ -1155,7 +1157,9 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                 # Recovery renewals have a durable deadline; STOP bounds all waits.
                 if FEEDER.renew(claim, recovery=True):
                     try:
-                        site.post({"action": "renew", "claim": claim}, timeout=30, tries=1)
+                        st, rn = site.post({"action": "renew", "claim": claim}, timeout=30, tries=1)
+                        if st == 200 and isinstance((rn or {}).get("held"), list):
+                            FEEDER.reconciled(claim, rn["held"])
                     except (FEEDER_LIB.CoolingDown, FEEDER_LIB.Stopped):
                         pass
                 if not FEEDER.wait(max(cfg.backoff_max, FEEDER.cooldown_left())):
@@ -1596,7 +1600,9 @@ def main(argv=None) -> int:
                 log(f"feeder stopped with {pending} pending claim(s): release journal retained; recovery required")
                 EXIT["code"] = EXIT["code"] or 3
             if FEEDER.blocked():
-                EXIT["code"] = 2  # Sticky across cleanup failures; systemd must not restart.
+                # Retryable: systemd must revisit the rolling cap after it ages
+                # out. Configuration/authentication refusals still exit 2.
+                EXIT["code"] = EXIT["code"] or 3
                 with STATS_LOCK:
                     stats.update(state="blocked", abandoned_claims=len(FEEDER.data["abandoned"]["claims"]))
                 write_status(cfg, stats)
