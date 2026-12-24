@@ -6,7 +6,7 @@ snapshot is written even when red (one upsert into sub_meta, an allowed key only
 the sender's fields and the pr-ingest log parsing. Problem ids and links: EXAMPLES.
 Run: python3 -I tests/test_status_snapshot.py
 """
-import contextlib, datetime as dt, io, json, os, re, sys, tempfile
+import contextlib, datetime as dt, io, json, os, re, sqlite3, sys, tempfile
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -245,6 +245,65 @@ ok(s["bad_count"] == 4000 and 0 < len(s["bad"]) < 4000 and len(v) <= ss.CAP_CHAR
 
 real_read_d1, real_stats, real_awards = ss.read_d1_expected, ss.read_award_stats, ss.read_awards
 
+# Exercise the D1 reader against both schemas using only read-only statements during each check.
+for has_credited_at in (True, False):
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+        CREATE TABLE sub_accept (seq INTEGER PRIMARY KEY, path TEXT, would_credit INTEGER,
+                                 accepted_at TEXT, mirror_state TEXT);
+        CREATE TABLE sub_accept_double (seq INTEGER PRIMARY KEY, credit_at TEXT);
+        CREATE TABLE sub_queue (seq INTEGER PRIMARY KEY, state TEXT, credit TEXT, landed_at TEXT);
+        CREATE TABLE sub_receipts (seq INTEGER PRIMARY KEY, path TEXT);
+    """)
+    if has_credited_at:
+        con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+    con.execute("INSERT INTO sub_accept (seq, path, would_credit, accepted_at) VALUES (1, 'proofs/requeued.lean', 0, ?)", (IN,))
+    con.execute("INSERT INTO sub_queue VALUES (1, 'rejected', 'ok', ?)", (IN,))
+    con.execute("INSERT INTO sub_receipts VALUES (1, 'proofs/requeued.lean')")
+    if has_credited_at:
+        con.execute("UPDATE sub_accept SET credited_at = ? WHERE seq = 1", (IN,))
+    for twice in (False, True):
+        if twice:
+            con.execute("INSERT INTO sub_accept (seq, path, would_credit, accepted_at) VALUES (2, 'proofs/requeued.lean', 1, ?)", (IN,))
+            con.execute("INSERT INTO sub_queue VALUES (2, 'accepted', 'ok', ?)", (IN,))
+            con.execute("INSERT INTO sub_receipts VALUES (2, 'proofs/requeued.lean')")
+        con.commit()
+        con.execute("PRAGMA query_only = ON")
+        queries = []
+
+        def fixture_query(sql, params=None, code="d1_unreadable"):
+            queries.append(sql)
+            return ss.d1_results({"success": True, "result": [{"success": True,
+                                  "results": [dict(r) for r in con.execute(sql, params or [])]}]}, code)
+
+        aw = [award(1, 1, "requeued")] + ([award(2, 2, "requeued")] if twice else [])
+        with patch.object(ss, "d1_query", side_effect=fixture_query):
+            s, rows, pend = ss.credit_snapshot(NOW, SINCE, real_read_d1, stub_awards(aw), stats())
+        ok(s["red"] == twice and s["bad_count"] == int(twice) and s["errors"] == [] and pend == 0
+           and len(queries) == 2 and queries[0] == "PRAGMA table_info(sub_accept)"
+           and ("a.credited_at" in queries[1]) == has_credited_at
+           and (not twice or s["bad"][0]["scope"] == "path" and s["bad"][0]["expected"] == 2
+                and s["bad"][0]["actual"] == 2),
+           f"D1 schema credited_at={has_credited_at}: {'two credits are red' if twice else 'one credit is green'}; read-only", s)
+        commands = []
+
+        def fixture_wrangler(cmd, **kwargs):
+            commands.append(cmd)
+            result = [{"success": True, "results": [dict(r) for r in con.execute(cmd[-1])]}]
+            return ss.cc.subprocess.CompletedProcess(cmd, 0, json.dumps(result), "")
+
+        args = ss.cc.argparse.Namespace(since=SINCE, d1_sqlite=None, d1_json=None, d1="remote")
+        with patch.object(ss.cc.subprocess, "run", side_effect=fixture_wrangler), \
+             patch.dict(os.environ, {"OMA_SCORECARD_DB": "oma-submissions"}):
+            remote_rows = ss.cc.d1_rows(args)
+        ok(ss.cc.run_check(remote_rows, [ss.cc.award_row(r) for r in aw], SINCE) == rows
+           and len(commands) == 2 and commands[0][-1] == "PRAGMA table_info(sub_accept)"
+           and all(cmd[:6] == ["npx", "--no-install", "wrangler", "d1", "execute", "oma-submissions"] for cmd in commands),
+           f"wrangler reader matches the D1 API with credited_at={has_credited_at}, twice={twice}")
+        con.execute("PRAGMA query_only = OFF")
+    con.close()
+
 # --- missing credit URL: notice + success, no reads, no snapshot (including no false zero) ---------------------------
 for missing in (None, ""):
     with tempfile.TemporaryDirectory() as skip_dir, patch.dict(os.environ):
@@ -434,7 +493,14 @@ ss.subprocess.run = lambda *a, **k: _Out(2, "", f'psql: error: connection to ser
 os.environ["OMA_CREDIT_PG_URL"] = "postgresql://u:p@h.example/db"
 os.environ["OMA_WRITER_PG_URL"] = "postgresql://u:p@h.example/db"
 writes = []
-ss.d1_query = lambda sql, params=None, code="d1_unreadable": writes.append(params) or (win([exp(1, "proofs/a.lean")]) if params is None else [])
+def d1_with_schema(sql, params=None, code="d1_unreadable"):
+    if sql == "PRAGMA table_info(sub_accept)":
+        return [{"name": "seq"}, {"name": "mirror_state"}]
+    writes.append(params)
+    return win([exp(1, "proofs/a.lean")]) if params is None else []
+
+
+ss.d1_query = d1_with_schema
 ss.read_d1_expected = real_read_d1
 ss.read_award_stats, ss.read_awards = real_stats, real_awards
 summary = os.path.join(tempfile.mkdtemp(), "summary.md")

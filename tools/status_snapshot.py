@@ -17,7 +17,7 @@ a landed row whose credit is still 'owed' is expected, not bad). A store read fa
 counts are then null and `error` says which read failed. A field that cannot be read is null with an error code,
 never a guess.
 
-What is stored (review round 2, P1 1-4): `error` (the first) and `errors` (all, at most 20) are CODES only, the sets
+What is stored: `error` (the first) and `errors` (all, at most 20) are CODES only, the sets
 GET /api/ledger-status accepts (docs/ledger-status.md: CREDIT_CHECK_ERROR_CODES, SENDER_ERROR_CODES; nothing else, so
 nothing reads "other"); never an upstream message (a psql or HTTP error text can quote a host, a user, a DSN or a
 token). Every time stored is strict ISO 8601 UTC (YYYY-MM-DDTHH:MM:SS.fffZ) or null. Fail closed: partial D1 rows
@@ -233,7 +233,7 @@ def pg_env(url, ca_file, what, code):
 
 
 def pg_error(stderr, what):
-    """A psql failure as a FIXED category (review round 2, P1 4): never any of psql's text, which can quote a DSN, a
+    """A psql failure as a FIXED category: never any of psql's text, which can quote a DSN, a
     host, a user, an address, a value or a token. Only for the job's log; the snapshot gets the read's code."""
     low = (stderr or "").lower()
     if "password authentication failed" in low:
@@ -275,7 +275,7 @@ def psql(sql, env, what, code, csv_out=False):
 # --- credit_check_last ----------------------------------------------------------------------------------------------
 def read_d1_expected(since):
     # (credit_check compares the times as milliseconds, never as text; credit_snapshot checks the rows whole)
-    return d1_query(cc.d1_sql(since), code="d1_unreadable")
+    return cc.read_d1_expected(d1_query, since)
 
 
 def credit_env(code):
@@ -524,7 +524,7 @@ def owed_doubts(text):
 def read_last_run(get=None):
     """last_run {at, exit_code, owed_doubts} from the newest pr-ingest.yml run on main whose `next` job finished.
     Returns (last_run, notes): notes are ReadErrors (each with its SENDER_ERROR_CODES code). EVERY note makes the
-    sender status red (review round 2, P1 3): a field that could not be read is never a quiet null."""
+    sender status red: a field that could not be read is never a quiet null."""
     get = get or gh_get
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
@@ -572,7 +572,7 @@ def _sweep(v):
 
 
 def sender_snapshot(now, read_row=None, read_run=None):
-    """(snapshot, red). RED on ANY error or note (review round 2, P1 3), each stored as a SENDER_ERROR_CODES code in
+    """(snapshot, red). RED on ANY error or note, each stored as a SENDER_ERROR_CODES code in
     error / errors (last_run.error: the last run's first code); a value of the wrong kind is null and a code too."""
     read_row, read_run = read_row or read_ledger, read_run or read_last_run
     snap = {"updated_at": iso(now), "rewind_hold": None, "caught_up_through": None, "from_sweep": None,

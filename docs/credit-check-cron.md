@@ -8,17 +8,28 @@ an optional `since`). It writes the two snapshots `GET /api/ledger-status` passe
 
 - **credit** — `tools/credit_check.py`'s own check (its `D1_SQL`, `awards_sql`, `load_awards`, `run_check`, imported,
   reused by the snapshot builder) from `since`. D1 is read through the Cloudflare D1 HTTP API, and the award log
-  (`public.oma_credit_awards`, 041) through `psql -1` in a `READ ONLY` transaction. "Bad" is the reviewers' definition:
-  per receipt exactly one `new` award with its `receipt_seq` and path, and per path exactly one. This now includes
-  ordinary `sub_queue` landings (`state = 'landed'`, `credit = 'ok'`) with `landed_at >= since`, even without a
+  (`public.oma_credit_awards`, 041) through `psql -1` in a `READ ONLY` transaction. Acceptance receipts require exactly
+  one `new` award with their `receipt_seq` and path; ordinary receipts allow at most one. This includes
+  ordinary `sub_queue` receipts with `credit = 'ok'` and `landed_at >= since`, even without a
   `sub_accept` row or after an acceptance outside the window. `sub_receipts.path`, keyed by the queue row's `seq`, supplies the path;
-  `updated_at` does not select the window. A receipt already selected through acceptance is checked only once.
+  `updated_at` does not select the window. If `landed_at` is absent, an acceptance's `accepted_at` supplies the time.
+  A receipt already selected through acceptance is checked only once.
   Landings still awaiting credit are also included to report pending work; refused ordinary landings are excluded.
-  The existing per-path definition is unchanged: group by the canonical file path, with exactly one expected receipt
-  and one `new` award of **any** identity or age (including a PR or a reduction's `#closed` parent credit), belonging
-  to that receipt. No proof-content/hash grouping is added. Acceptance and ordinary receipts share that path check.
+  **Count credited receipts in any state**, including `queued` or `rejected` after a requeue:
+  `sub_accept.credited_at` or `mirror_state` of `pending`/`done` retains acceptance receipts, and `sub_queue.credit = 'ok'`
+  retains other credited receipts. The acceptance window uses `sub_accept_double.credit_at`, then `credited_at`, then
+  `accepted_at` when `would_credit = 1` or the mirror state is `pending`/`done`.
+  Each automatic D1 read first runs read-only `PRAGMA table_info(sub_accept)`. When `credited_at` is missing, the query
+  omits that column and uses queue credit plus mirror state alongside the existing acceptance eligibility rule.
+  A missing optional column alone never makes the check red; no migration or schema write is attempted.
+  For manual `d1-sql` exports, add `--has-credited-at` only when the schema probe lists the column.
+  The per-path rule groups by the canonical file path and allows at most one `new` award of **any** identity or age
+  (including a PR or a reduction's `#closed` parent credit). If acceptance receipts are present, exactly one acceptance
+  receipt and its own `new` award are required. No proof-content/hash grouping is added. Acceptance and ordinary
+  receipts share that path check. For example, r1 credited at acceptance, then requeued and rejected, followed by
+  credited r2 on the same path counts both receipts; two `new` awards make that path bad.
   **`shorter` events remain excluded** from both counts: one `new` plus a `shorter` is good; a `shorter` alone does
-  not fill a missing `new` award. `bad[]` keeps `scope`, `path`, `seq`, `expected`, and `actual`, and adds `kind`:
+  not fill a missing acceptance `new` award. `bad[]` keeps `scope`, `path`, `seq`, `expected`, and `actual`, and adds `kind`:
   `accept` for the existing rule, `landing` for ordinary landings (also for a path involving both kinds).
   A missing award counts only
   once the landing and the credit are no longer pending (`queued`/`claimed`, or landed/accepted with the credit not yet
@@ -46,7 +57,7 @@ an optional `since`). It writes the two snapshots `GET /api/ledger-status` passe
 Exit codes of `tools/status_snapshot.py`: 0 green and written **or credit skipped without a write**, 1 red and written,
 3 the write failed.
 
-## What is stored: codes and strict times only (review round 2)
+## What is stored: codes and strict times only
 
 `error` (the first code) and `errors` (every code, at most 20) hold only the codes `GET /api/ledger-status` accepts
 ([ledger-status.md](ledger-status.md), `lib/ledgerstatus.ts`); no upstream text is ever stored or printed (a psql or
@@ -116,7 +127,7 @@ create policy oma_credit_check_read on public.oma_credit_awards for select to om
 
 ## Notes
 
-- Each configured run reads `sub_accept` and ordinary landings in `sub_queue`: the window's `COALESCE(...)` cannot
+- Each configured run probes the `sub_accept` schema and reads acceptance and queue receipts: the window's `COALESCE(...)` cannot
   use `sub_accept_at`. Expect about 96 runs a day. Award rows remain unbounded in time for each selected path, as the
   per-path rule requires.
 - In `sender_status`, `from_sweep` and `caught_up_sweep` are sweep **numbers** (bigint columns in 040), even though
