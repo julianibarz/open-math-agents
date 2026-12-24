@@ -1516,6 +1516,58 @@ class HeavySkip(unittest.TestCase):
         keys = {(str(n), h) for n in range(1, 5)}
         self.assertEqual(set(self.choose(self.out, keys, {}, {}, '', self.now, 120)), {('3', h), ('4', h)})
 
+    def test_old_oom_tsv_rows_return_to_weekly_retries(self):
+        key = '1', self.head
+        path = self.here / 'batch-check-heavy.tsv'
+        for age in (60, 14):
+            row = f'1\t{self.head}\t2\t{self.now - age * self.day}\t3000\toom\n'
+            path.write_text(row)
+            for enabled in (False, True):
+                with self.subTest(age=age, enabled=enabled):
+                    self.switch.write_text('on\n' if enabled else 'off\n')
+                    self.assertEqual(self.choose(self.out, {key}, {}, {}, '', self.now, 60), [key])
+                    self.assertEqual(self.module['again'], [key])
+                    self.assertEqual(path.read_text(), row)
+
+    def test_fresh_oom_tsv_rows_stay_held(self):
+        key = '1', self.head
+        path = self.here / 'batch-check-heavy.tsv'
+        for age in (8 * self.day, 14 * self.day - 1):
+            row = f'1\t{self.head}\t2\t{self.now - age}\t3000\toom\n'
+            path.write_text(row)
+            for enabled in (False, True):
+                with self.subTest(age=age, enabled=enabled):
+                    self.switch.write_text('on\n' if enabled else 'off\n')
+                    self.assertEqual(self.choose(self.out, {key}, {}, {}, '', self.now, 60), [] if enabled else [key])
+                    if enabled:
+                        self.assertEqual(self.module['waiting'][key], ('wait for a checker with more memory', 2, None))
+                    self.assertEqual(path.read_text(), row)
+
+    def test_fresh_oom_tsv_rows_expire_after_nonfault_verdict(self):
+        key = '1', self.head
+        path = self.here / 'batch-check-heavy.tsv'
+        self.switch.write_text('on\n')
+        for age in (1, 8):
+            since = self.now - age * self.day
+            row = f'1\t{self.head}\t2\t{since}\t3000\toom\n'
+            path.write_text(row)
+            # Recheck keeps the candidate eligible despite its completed verdict.
+            (self.out / 'recheck.tsv').write_text(f'1\t{self.head}\t{self.now}\n')
+            for head, when, mark, expires in ((self.head, self.now, 'green', True),
+                                               (self.head, since, 'failed', True),
+                                               (self.head, self.now, '', True),
+                                               (self.head, since - 1, 'green', False),
+                                               (self.head, self.now, 'fault', False),
+                                               ('b' * 40, self.now, 'green', False)):
+                with self.subTest(age=age, head=head, when=when, mark=mark):
+                    (self.out / 'done.tsv').write_text(f'1\t{head}\t{when}\t{mark}\n')
+                    self.assertEqual(self.choose(self.out, {key}, {}, {}, '', self.now, 60),
+                                     [key] if expires and age >= 7 else [])
+                    self.assertEqual(self.module['waiting'][key],
+                                     ('its check ran out of memory', 2, since + 7 * self.day) if expires else
+                                     ('wait for a checker with more memory', 2, None))
+                    self.assertEqual(path.read_text(), row)
+
     def test_memory_expires_at_fourteen_days_and_after_nonfault_verdict(self):
         h, now, day = self.head, self.now, self.day
         rows = [(1, 1, now - 14 * day + 1), (2, 2, now - 14 * day), (3, 1, now - 15 * day),

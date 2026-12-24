@@ -24,9 +24,10 @@ it stays open, and another head of it is taken as any other. After the week a ro
 places at most, the one that has waited longest first. With batch-check-heavy-skip on, proven OOM heads instead wait
 for a checker with more memory, even after a solo handoff: an explicit "oom" evidence column in the heavy TSV, or a
 positive count from census OOM receipts. Shutdowns, unverified legacy rows and large-only holds keep their old path.
-With that switch on, only OOM holds in memory.tsv expire after MEMORY_DAYS since their last OOM, or after a non-fault
-verdict at least as new as the hold. deferred.tsv says why each one waits, how often it was tried and when its next turn
-comes ("-" for a memory hold with no scheduled runner retry). One not tried yet whose file has more than LINES lines is set aside too, before any check: the
+With that switch on, OOM holds expire after MEMORY_DAYS since their own date, or after a non-fault verdict at least as
+new as the hold; expired heavy TSV rows keep their old weekly path. deferred.tsv says why each one waits, how often it
+was tried and when its next turn comes ("-" for a memory hold with no scheduled runner retry). One not tried yet whose
+file has more than LINES lines is set aside too, before any check: the
 round counts them in the files it has just read, and adds it to memory.tsv as run out of memory 0 times. A problem that
 tools/large_proofs.txt lists is not concerned. One pull request never stops a round: one that cannot
 be prepared, whose file is larger than the checker's per-problem limit (tools/large_proofs.txt; its size is asked first,
@@ -69,7 +70,7 @@ PENDING = 6 * 3600  # an unreported answer reserves its path for at most the cen
 TIMES = 3           # rounds that may take a pull request without a verdict before it is taken once a day only
 DAY = 86400
 WEEK = 7 * DAY      # how long one stays set aside after its last try
-MEMORY_DAYS = 14    # census OOM holds expire since their last receipt, only with batch-check-heavy-skip on
+MEMORY_DAYS = 14    # OOM skip holds expire since their own date, only with batch-check-heavy-skip on
 LINES = 2000        # of the 111 files with more that reached Lean on a runner by 23 Dec, 110 ran out of memory
 RETRIES = 30        # then one place in so many of a round, and one at least, goes to those whose week is over
 OWN = 500           # merged files the checks of one pull request may read
@@ -220,15 +221,19 @@ def choose(out, open_heads, first, hints, hold, now, count=0):
     skip_heavy = heavy_skip()
     proven = {}
     if skip_heavy:
+        def oom_expired(key, row):
+            return (now - int(row[1]) >= MEMORY_DAYS * DAY or
+                    (key in done and int(done[key][0]) >= int(row[1]) and done[key][1:] != ["fault"]))
+
         # Size-only holds (ran == 0) must keep their weekly slot, or files() would defer them all over again.
-        expired = {key for key, row in memory.items()
-                   if int(row[0]) > 0 and (now - int(row[1]) >= MEMORY_DAYS * DAY or
-                   (key in done and int(done[key][0]) >= int(row[1]) and done[key][1:] != ["fault"]))}
+        expired = {key for key, row in memory.items() if int(row[0]) > 0 and oom_expired(key, row)}
         if expired:
             memory = {key: row for key, row in memory.items() if key not in expired}
             (out / "memory.tsv").write_text("".join("\t".join([*key, *row]) + "\n" for key, row in memory.items()))
         # A legacy positive count also includes six unidentified runner shutdowns. Only explicit evidence qualifies.
-        proven = {key: int(row[0]) for key, row in heavy_rows.items() if int(row[0]) > 0 and row[3:] == ["oom"]}
+        # Expired TSV evidence no longer proves a skip hold; keep the row unchanged for the weekly path below.
+        proven = {key: int(row[0]) for key, row in heavy_rows.items()
+                  if int(row[0]) > 0 and row[3:] == ["oom"] and not oom_expired(key, row)}
         for key, row in memory.items():
             if int(row[0]) > 0:  # Only the census's OOM receipts increment this count; size holds start at zero.
                 proven[key] = max(proven.get(key, 0), int(row[0]))
