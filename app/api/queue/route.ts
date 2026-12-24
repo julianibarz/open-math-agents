@@ -275,6 +275,7 @@ async function post(req: Request) {
       return json({ ok: true, released, ...(released.length ? {} : { note: "that receipt is not quarantined" }) });
     }
     case "owed": {
+      await store.init();   // (the probe below reads sub_queue: on a fresh database it exists only after init)
       // Existing acceptance credits remain payable during drain, landedSha their env_commit.
       const sh = (await acceptEnv())?.acceptHoldsEnv();
       // (only when credit is on or an unpaid accepted row exists: with every switch off and none, owed is upstream's,
