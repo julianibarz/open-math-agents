@@ -2624,8 +2624,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
            claim_until = NULL, updated_at = ?3 WHERE seq = ?1 AND claim = ?2 AND state = 'claimed' AND claim_until >= ?3 AND ${ACCEPT_CREDITABLE("?1")}`,
       ).bind(seq, claim, nowIso),
       this.db.prepare(
-        "UPDATE sub_accept SET mirror_state = 'pending' WHERE seq = ?1 AND mirror_state IS NULL AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'accepted')",
-      ).bind(seq),
+        "UPDATE sub_accept SET mirror_state = 'pending', credited_at = COALESCE(credited_at, ?2) WHERE seq = ?1 AND mirror_state IS NULL AND EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'accepted')",
+      ).bind(seq, nowIso),
     ];
   }
   /** A receipt credited at acceptance: its sub_accept row (for /api/verdict), or null (none, or the table is not there). */
@@ -2657,7 +2657,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     ).bind(JSON.stringify(seqs), sha, now.toISOString()).run());
   }
   /** Requeue this pending acceptance only. Main credits at acceptance: preserve credit, its timestamps and audit;
-   *  the existing credit/owed state gates exclude queued rows. Never revoke points or change a completed mirror. */
+   *  owed() excludes queued rows; credit() may acknowledge an award already in flight. Never revoke points or change a completed mirror. */
   async mirrorRequeue(acceptances: MirrorAcceptance[], reason: string, now: Date): Promise<number> {
     await this.init();
     const ids = JSON.stringify(acceptances), at = now.toISOString();
@@ -2674,6 +2674,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         attempts = MAX(attempts - 1, 0), retry_at = NULL, reason = ?2, updated_at = ?3
         WHERE ${pending}`).bind(ids, queueReason, at),
       this.db.prepare(`UPDATE sub_accept SET mirror_state = NULL, mirror_sha = NULL, mirror_at = NULL,
+        credited_at = COALESCE(credited_at, (SELECT q.landed_at FROM sub_queue q WHERE q.seq = sub_accept.seq), accepted_at),
         refuse_reason = ?2, updated_at = ?3
         WHERE seq IN (${MIRROR_ACCEPTANCES}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'queued')`).bind(ids, `mirror:${reason}`, at),
@@ -2727,10 +2728,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     for (const r of results) {
       // held: its due time; owed or withheld: tried again in two hours (so entries that keep failing yield to others);
       // ok, or refused (the ledger's answer is final): none, and owed() never selects them
+      // An in-flight award may be acknowledged after mirror requeue, while its credit label is still retained.
       const due = r.credit === "held" ? (r.due ?? null) : r.credit === "ok" || r.credit === "refused" ? null : (r.due ?? new Date(now.getTime() + 2 * 3600_000).toISOString());
       n += changes(await this.db.prepare(
-        "UPDATE sub_queue SET credit = ?, credit_due = ?, updated_at = ? WHERE seq = ? AND state IN ('landed', 'accepted') AND (credit IS NULL OR credit != 'ok')",
-      ).bind(r.credit, due, now.toISOString(), r.seq).run());
+        "UPDATE sub_queue SET credit = ?, credit_due = ?, updated_at = ? WHERE seq = ? AND (state IN ('landed', 'accepted') OR (? = 'ok' AND credit IS NOT NULL)) AND (credit IS NULL OR credit != 'ok')",
+      ).bind(r.credit, due, now.toISOString(), r.seq, r.credit).run());
     }
     return n;
   }

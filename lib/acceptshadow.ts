@@ -540,7 +540,7 @@ export type AcceptDeps = {
 let schemaDone: WeakSet<object> = new WeakSet();
 /** sub_accept and its view, once per database per isolate (CREATE ... IF NOT EXISTS); a sub_accept created without the
  *  receipt id columns (0002, older code) gets them (ACCEPT_HZ_ALTERS, each only when missing; a concurrent add is the
- *  same column), then their unique index. */
+ *  same column), then their unique index. Acceptance-credit provenance is added and backfilled atomically. */
 export async function ensureAcceptSchema(db: D1Like) {
   if (schemaDone.has(db as object)) return;
   await db.batch(ACCEPT_SCHEMA.map((s) => db.prepare(s)));
@@ -550,6 +550,15 @@ export async function ensureAcceptSchema(db: D1Like) {
     }
   }
   await db.prepare(ACCEPT_HZ_INDEX).run();
+  // Actual acceptance credit, independent of the shadow decision and later rechecks (which overwrite its reasons).
+  try { await db.prepare("SELECT credited_at FROM sub_accept LIMIT 0").all(); } catch {
+    try { await db.batch([db.prepare("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT"),
+      db.prepare(`UPDATE sub_accept SET credited_at = COALESCE(
+        (SELECT q.landed_at FROM sub_queue q WHERE q.seq = sub_accept.seq), accepted_at)
+        WHERE credited_at IS NULL AND (mirror_state IS NOT NULL OR (would_credit = 1 AND refuse_reason LIKE 'mirror:%'
+          AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.credit IS NOT NULL)))`)]); }
+    catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
+  }
   schemaDone.add(db as object);
 }
 /** (tests: forget which databases have the table) */

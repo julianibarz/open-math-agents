@@ -5,8 +5,21 @@ import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 
 const STUBS = {
+  "server-only": "export {};",
+  "cloudflare:workers": "export const env = {}; export function waitUntil(p) { p.catch(() => {}); }",
   "@/lib/submitenv": "export const submitStore = () => globalThis.__pointsStore;",
+  "@/lib/acceptenv": "export const acceptShadowEnv = () => ({ credit: true, kill: false, db: globalThis.__pointsDb });",
   "@/lib/desk": "export const guarded = f => f; export const json = (b, s) => Response.json(b, {status: s});",
+  "@/lib/db": `export const deskOnline = true, verdict2 = a => globalThis.__award(a);
+    export const getStepsStrict = async () => [], registerReduction = () => { throw Error('unexpected reduction'); };
+    export const logEvent = () => { throw Error('unexpected event'); };`,
+  "@/lib/catalog": "export const getProblem = id => ({ id, kind: 'open', difficulty: 5 });",
+  "@/lib/ghoidc": `export const verifyWorkflowToken = async () => ({ repository: 'fixture/repo',
+    workflow_ref: 'fixture/repo/.github/workflows/batch-pr.yml@refs/heads/main' });`,
+  "@/lib/team": "export const creditCandidates = async () => [], verdict3 = () => { throw Error('unexpected team'); };",
+  "@/lib/stepinfo": "export const reductionFile = () => { throw Error('unexpected step'); };",
+  "@/lib/deskoffline": "export const dbDown = () => false;",
+  "@/lib/mergedtrust": "export const mergedSourceTrust = () => null;",
   "next/server": "export const NextResponse = {json: (b, init) => Response.json(b, init)};",
 };
 registerHooks({
@@ -28,6 +41,8 @@ const { computeWorld, extraCredits, mergeBoard, mergeProfile } = await import(".
 const { takenView } = await import("../lib/taken-core.ts");
 const { ledgerStatus } = await import("../lib/ledgerstatus.ts");
 const receiptRoute = await import("../app/r/[seq]/route.ts");
+const verdictRoute = await import("../app/api/verdict/route.ts");
+globalThis.fetch = async () => { throw Error("unexpected network request"); };
 
 function d1(db) {
   const mk = (sql, args = []) => ({
@@ -45,7 +60,7 @@ function d1(db) {
 }
 
 const NOW = new Date("2026-12-24T00:00:00Z"), AT = NOW.toISOString(), PATH = "proofs/requeue.lean";
-for (const finish of ["accepted", "landed"]) test(`displayed credit survives requeue, stale recheck and ${finish} without duplication`, async t => {
+async function acceptedFixture(t) {
   resetAcceptSchema(); resetAcceptUnmirrored(); resetPrLedgerSchema();
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
   const dbx = d1(db), store = new D1SubmitStore(dbx);
@@ -57,6 +72,11 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
   db.prepare(`INSERT INTO sub_accept (seq, claim, path, sha256, key_id, sig_ok, accepted_at, updated_at, would_credit, would_credit_sans_ledger)
     VALUES (1, 'claim-a', ?, ?, 'production-key', 1, ?, ?, 1, 1)`).run(PATH, "a".repeat(64), AT, AT);
   await dbx.batch(store.acceptCreditStmts(1, "claim-a", NOW));
+  return { db, dbx, store };
+}
+
+for (const finish of ["accepted", "landed"]) test(`displayed credit survives requeue, stale recheck and ${finish} without duplication`, async t => {
+  const { db, dbx, store } = await acceptedFixture(t);
   await store.credit([{ seq: 1, credit: "ok" }], NOW);
 
   // Profile/board points come from the separate desk credit service, not sub_queue.
@@ -152,4 +172,59 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
   await check(finish);
   await store.credit([{ seq: 1, credit: "ok" }], NOW);
   await check(finish);
+});
+
+for (const finish of ["accepted", "landed"]) test(`sweep award, mirror requeue, delayed ok and ${finish} award exactly once`, async t => {
+  const { db, dbx, store } = await acceptedFixture(t);
+  globalThis.__pointsDb = dbx;
+  // The external desk boundary appends every award; no dedupe hides a repeated verdict call.
+  db.exec("CREATE TABLE oma_credit_awards (points INTEGER NOT NULL, args TEXT NOT NULL)");
+  globalThis.__award = async args => {
+    db.prepare("INSERT INTO oma_credit_awards VALUES (?, ?)").run(args.points, JSON.stringify(args));
+    return { ok: true };
+  };
+  const env = "e".repeat(40), landed = "c".repeat(40), source = "theorem OMA.proof : True := trivial\n";
+  db.prepare("UPDATE sub_accept SET env_commit = ?").run(env);
+  db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, ?, ?)")
+    .run("a".repeat(64), "b".repeat(40), source.length, source);
+  const verdict = async mergeSha => {
+    const res = await verdictRoute.POST(new Request("https://example.test/api/verdict", {
+      method: "POST", body: JSON.stringify({ receipt: 1, mergeSha, oidc: "fixture-token" }),
+    }));
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const [owed] = await store.owed(NOW, 10, true);
+  assert.equal(owed.seq, 1);
+  assert.deepEqual(await verdict(owed.landedSha), { ok: true });
+  const awards = () => db.prepare("SELECT * FROM oma_credit_awards").all();
+  const original = awards();
+  assert.equal(original.length, 1);
+  assert.ok(original[0].points > 0);
+  const identity = { seq: 1, claim: "claim-a", hzKeyId: null, hzSeq: null, acceptedAt: AT };
+  assert.equal(await store.mirrorRequeue([identity], "basis changed", NOW), 1);
+  assert.equal(await store.credit([{ seq: 1, credit: "ok" }], NOW), 1, "persist the in-flight award acknowledgement while queued");
+  assert.equal(await store.credit([{ seq: 1, credit: "ok" }], NOW), 0, "acknowledgement is idempotent");
+  assert.deepEqual({ ...db.prepare("SELECT state, credit, credit_due FROM sub_queue").get() },
+    { state: "queued", credit: "ok", credit_due: null });
+  db.prepare("UPDATE sub_queue SET state = 'claimed', claim = 'claim-b', claim_until = ?").run(AT);
+  if (finish === "accepted") await dbx.batch(store.acceptCreditStmts(1, "claim-b", NOW));
+  else await store.report("claim-b", [{ seq: 1, outcome: "landed", sha: landed }], NOW);
+  assert.equal(db.prepare("SELECT state FROM sub_queue").get().state, finish);
+  assert.deepEqual(await store.owed(NOW, 10, true), []);
+  assert.deepEqual(await verdict(finish === "accepted" ? env : landed), { ok: true, already_credited: true });
+  assert.deepEqual(awards(), original, "one append-only award and unchanged points after either finish");
+});
+
+test("queued credit only acknowledges ok for an existing credit label", async t => {
+  const { db, store } = await acceptedFixture(t);
+  const identity = { seq: 1, claim: "claim-a", hzKeyId: null, hzSeq: null, acceptedAt: AT };
+  await store.mirrorRequeue([identity], "basis changed", NOW);
+  for (const credit of ["owed", "held", "withheld", "refused"]) {
+    assert.equal(await store.credit([{ seq: 1, credit }], NOW), 0);
+    assert.equal(db.prepare("SELECT credit FROM sub_queue").get().credit, "owed");
+  }
+  db.exec("UPDATE sub_queue SET credit = NULL");
+  assert.equal(await store.credit([{ seq: 1, credit: "ok" }], NOW), 0);
+  assert.equal(db.prepare("SELECT credit FROM sub_queue").get().credit, null);
 });

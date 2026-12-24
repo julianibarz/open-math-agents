@@ -164,6 +164,48 @@ test("switches: OMA_ACCEPT_KILL / OMA_ACCEPT_CREDIT / a pending mirror make the 
   assert.equal(b.worker.version_id, null);
 });
 
+test("normal-lane credit never turns a refused or shadow-only acceptance into acceptance credit", async t => {
+  const { db, dbx } = await fullDb(); t.after(() => db.close());
+  const store = new D1SubmitStore(dbx);
+  globalThis.__env = env(dbx);
+  const counts = async () => {
+    const h = (await get()).body.would_credit_last_hour;
+    return [h.would_credit, h.credited];
+  };
+  const before = await counts();
+  for (const seq of [11, 13]) {
+    db.prepare("INSERT INTO sub_queue (seq, submission, state, claim, updated_at) VALUES (?, 'sub1', 'claimed', 'normal-lane', ?)")
+      .run(seq, ISO(0));
+    await store.report("normal-lane", [{ seq, outcome: "landed", sha: "c".repeat(40) }], NOW);
+    assert.equal(db.prepare("SELECT credit FROM sub_queue WHERE seq = ?").get(seq).credit, "owed");
+    assert.deepEqual(await counts(), before, `${seq}: normal-lane owed is not acceptance credit`);
+    assert.equal(await store.credit([{ seq, credit: "ok" }], NOW), 1);
+    assert.deepEqual(await counts(), before, `${seq}: normal-lane ok is not acceptance credit`);
+  }
+});
+
+test("acceptance-credit schema upgrade retains legacy mirror credit through rechecks, excluding normal landings", async t => {
+  const { db, dbx } = await fullDb(); t.after(() => db.close());
+  acceptRow(db, 16, ISO(-60_000), 1, null);
+  db.prepare("UPDATE sub_accept SET refuse_reason = 'mirror:basis changed' WHERE seq IN (13, 16)").run();
+  for (const seq of [11, 13, 16]) db.prepare(`INSERT INTO sub_queue (seq, submission, state, credit, landed_at, updated_at)
+    VALUES (?, 'sub1', ?, 'owed', ?, ?)`).run(seq, seq === 16 ? "queued" : "landed", ISO(-60_000), ISO(0));
+  db.exec("ALTER TABLE sub_accept DROP COLUMN credited_at"); // Pre-fix database, including an already requeued acceptance.
+  resetAcceptSchema();
+  await ensureAcceptSchema(dbx);
+  const credited = () => db.prepare("SELECT seq, credited_at FROM sub_accept WHERE credited_at IS NOT NULL ORDER BY seq").all();
+  assert.deepEqual(credited().map(x => x.seq), [12, 15, 16], "shadow credit and a mirror reason on a refused row are insufficient");
+  assert.equal(credited().at(-1).credited_at, ISO(-60_000));
+  const before = credited();
+  db.prepare("UPDATE sub_accept SET would_credit = 0, refuse_reason = 'index_stale' WHERE seq = 16").run();
+  resetAcceptSchema();
+  await ensureAcceptSchema(dbx);
+  assert.deepEqual(credited(), before, "schema initialization is idempotent; recheck cannot erase credit provenance");
+  globalThis.__env = env(dbx);
+  const h = (await get()).body.would_credit_last_hour;
+  assert.deepEqual([h.would_credit, h.credited], [3, 2]);
+});
+
 // (each fixture: a change to the full database and the reason expected; known only for "ok")
 const GATE = [
   ["ok", () => {}],
