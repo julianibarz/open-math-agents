@@ -10,11 +10,14 @@
 # receipt's Ed25519 signature is checked here again; a test key id (hz1-test*, or any id with "test" in it) is never taken.
 #
 # The queue (app/api/queue, the batch job's OIDC token from batch-pr.yml on main, as tools/site_batch.sh):
-#   mirror_pending {limit, after?} -> {ok, more, files: [{seq, path, sha256, gitBlob, content, acceptedAt, envCommit,
-#           receipt: {record, sig, key_id}}]}: accepted receipts with mirror_state 'pending', seq ascending, seq > after,
-#           at most limit (the site caps it at 2000, and at its byte cap; a row whose body cannot be served yet ends the
-#           page: an empty page with more: true ends this round, the cursor kept); read only. (git_blob is taken as a
-#           synonym of gitBlob.)
+#   mirror_pending {limit, after?} -> {ok, more, parked, blocked?: {seq, acceptance}, files: [{seq, path, sha256, gitBlob,
+#           content, acceptedAt, envCommit, receipt: {record, sig, key_id}}]}: accepted receipts with mirror_state
+#           'pending', seq ascending, seq > after, at most limit (the site caps it at 2000, and at its byte cap; parked
+#           rows are skipped and counted in parked; a row whose body cannot be served yet ends the page with more: true
+#           and blocked); read only. (git_blob is taken as a synonym of gitBlob.)
+#   mirror_body_unreadable {seqs: [seq], acceptances: [acceptance], park_after?} -> {ok, tries, parked}: increments
+#           sub_accept.mirror_body_tries for a matching pending acceptance and parks it (mirror_state 'parked',
+#           mirror_park_reason 'body_unreadable') once tries reaches park_after (1..20, default 3). Never touches credit.
 #   mirror_requeue {seqs, acceptances, reason} -> {ok, updated}: matching pending acceptances return to the queue.
 #   mirrored {seqs (1-2000), mirror_sha, already?, lagSeconds?} -> {ok, updated}: those receipts' bytes are on main in
 #           mirror_sha (already: they were there before this job, at main's tip mirror_sha); the site sets mirror_state
@@ -58,7 +61,8 @@
 # ACCEPT_MIRROR_PAGE (200), ACCEPT_MIRROR_MB (64), ACCEPT_MIRROR_ROUNDS (1), ACCEPT_MIRROR_TRIES (6),
 # ACCEPT_MIRROR_DEADLINE (epoch seconds; a round it stops before the push ends the run and keeps the cursor),
 # ACCEPT_MIRROR_ORIGIN_S (120: the run's seconds, all conflicts together, for looking up where main's conflicting bytes
-# came from), ACCEPT_MIRROR_ENV_S (60), GITHUB_REPOSITORY (owner/repo; defaults to the GitHub origin),
+# came from), ACCEPT_MIRROR_ENV_S (60), ACCEPT_MIRROR_PARK_TRIES (3, 1-20: passes before parking an unreadable body),
+# GITHUB_REPOSITORY (owner/repo; defaults to the GitHub origin),
 # GITHUB_API_URL (https://api.github.com),
 # BATCH_PUSH_GAP, BATCH_PUSH_STAMP, SITE_LAND_YIELD_CAP.
 # Kill switch: the site's mirror actions refusing (OMA_ACCEPT_KILL or the D1 kill row: HTTP 409 accept_killed;
@@ -90,6 +94,15 @@ num() { local v=${1:-}; [[ $v =~ ^[0-9]{1,7}$ ]] && (( 10#$v >= $3 && 10#$v <= $
 MAX=$(num "${ACCEPT_MIRROR_MAX:-}" 2000 1 2000); PAGE=$(num "${ACCEPT_MIRROR_PAGE:-}" 200 1 2000)
 BYTES=$(( $(num "${ACCEPT_MIRROR_MB:-}" 64 1 512) * 1048576 ))
 ROUNDS=$(num "${ACCEPT_MIRROR_ROUNDS:-}" 1 1 1000); TRIES=$(num "${ACCEPT_MIRROR_TRIES:-}" 6 1 50)
+PARK_TRIES=3
+if [[ ${ACCEPT_MIRROR_PARK_TRIES:-} =~ ^-?[0-9]{1,7}$ ]]; then
+  if [[ $ACCEPT_MIRROR_PARK_TRIES == -* ]]; then PARK_TRIES=1
+  else
+    PARK_TRIES=$(( 10#$ACCEPT_MIRROR_PARK_TRIES ))
+    (( PARK_TRIES >= 1 )) || PARK_TRIES=1
+    (( PARK_TRIES <= 20 )) || PARK_TRIES=20
+  fi
+fi
 YCAP=$(num "${SITE_LAND_YIELD_CAP:-}" 600 1 3600)
 deadline=${ACCEPT_MIRROR_DEADLINE:-0}; [[ $deadline =~ ^[0-9]{1,12}$ ]] || deadline=0; deadline=$(( 10#$deadline ))
 time_left() { (( deadline == 0 || $(date +%s) + ${1:-0} <= deadline )); }
@@ -181,10 +194,10 @@ token() {
 KILL_ERRORS='^(accept_killed|accept_kill|accept_off|accept_credit_off|accept_disabled|mirror_disabled|mirror_off)$'
 rm -f "$BC/mirror.killed"
 killed() { head -c 200 "$BC/mirror.killed" 2>/dev/null | tr -cd '[:alnum:] _.-'; }
-queue_api() {  # $1 a JSON object (the action and its fields); prints the answer; fails unless HTTP 200 (3 tries); 4: the
+queue_api() {  # $1 a JSON object (the action and its fields), $2 max tries (default 3); prints the answer; fails unless HTTP 200; 4: the
   # kill switch (killed: the site's answer), never tried again
-  local t code oidc e ao="$BC/api.$BASHPID.out"
-  for t in 1 2 3; do
+  local t max_t=${2:-3} code oidc e ao="$BC/api.$BASHPID.out"
+  for (( t = 1; t <= max_t; t++ )); do
     code=000
     if oidc=$(token); then
       code=$(OIDC="$oidc" jq -c '. + {oidc: env.OIDC}' <<< "$1" |
@@ -196,8 +209,8 @@ queue_api() {  # $1 a JSON object (the action and its fields); prints the answer
         if [[ $e =~ $KILL_ERRORS || $code == 404 ]]; then printf 'HTTP %s%s\n' "$code" "${e:+ $e}" > "$BC/mirror.killed"; rm -f "$ao"; return 4; fi
       fi
     fi
-    log "the site's queue ($(jq -r '.action' <<< "$1")): try $t of 3 failed, HTTP $code$(jq -r '.error // empty | strings | select(test("^[A-Za-z0-9_]{1,40}$")) | ": " + .' "$ao" 2>/dev/null)"
-    rm -f "$ao"; (( t == 3 )) || sleep $(( 5 * t ))
+    log "the site's queue ($(jq -r '.action' <<< "$1")): try $t of $max_t failed, HTTP $code$(jq -r '.error // empty | strings | select(test("^[A-Za-z0-9_]{1,40}$")) | ": " + .' "$ao" 2>/dev/null)"
+    rm -f "$ao"; (( t == max_t )) || sleep $(( 5 * t ))
   done
   return 1
 }
@@ -388,19 +401,55 @@ skip_note() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$BC/mirror.skip"; }
 # back to 0 at the end of the queue (the stuck ones are looked at again on the next pass). MORE=1: another round may
 # find more. A run goes back to the first row at most once, and only when it started past it: rows stuck at the head
 # of the queue are read once per run, never once per round.
+declare -A BODY_REPORTED=()
+PARKED_COUNT=0
 read_rows() {
-  local after=$CURSOR start=$CURSOR got=0 bytes=0 ans page np n k b lim rc ended=0 cut=0
+  local after=$CURSOR start=$CURSOR got=0 bytes=0 ans page np n k b lim rc ended=0 cut=0 pk blocked bseq bacc bkey bans btries bparked
   : > "$BC/mirror.rows"
   while (( got < MAX && bytes < BYTES )); do
     lim=$(( MAX - got < PAGE ? MAX - got : PAGE ))
     rc=0; ans=$(queue_api "$(jq -nc --argjson l "$lim" --argjson a "$after" '{action: "mirror_pending", limit: $l} + (if $a > 0 then {after: $a} else {} end)')") || rc=$?
     if (( rc == 4 )); then log "the site refuses the mirror (kill switch: $(killed)): stopped, nothing pushed"; return 4; fi
     if (( rc )); then (( got )) && { cut=1; break; }; log "the site's mirror_pending failed: nothing mirrored"; return 1; fi
+    pk=$(jq -r '(.parked // .stats.parked // empty) | numbers | floor | select(. >= 0)' <<< "$ans" 2>/dev/null) || pk=""
+    [[ -z $pk ]] || PARKED_COUNT=$pk
     np=$(jq '.files | if type == "array" then length else 0 end' <<< "$ans" 2>/dev/null) || np=0
     [[ $np =~ ^[0-9]+$ ]] || np=0
     if (( np == 0 )); then
-      # (an empty page with more: a row the site cannot serve yet; this round stops there, the cursor kept)
-      if jq -e '.more == true' <<< "$ans" > /dev/null 2>&1; then cut=1; log "an empty page with more rows behind it: the site cannot serve the next row yet"; else ended=1; fi
+      # (an empty page with more: a row the site cannot serve yet; report once per pass, continue if parked, else stop)
+      if jq -e '.more == true' <<< "$ans" > /dev/null 2>&1; then
+        blocked=$(jq -c 'select(.blocked | type == "object" and (.seq | type == "number" and . > 0 and . == floor) and (.acceptance | type == "object")) | .blocked' <<< "$ans" 2>/dev/null) || blocked=""
+        if [[ -n $blocked ]]; then
+          bseq=$(jq -r '.seq' <<< "$blocked")
+          bacc=$(jq -c '.acceptance' <<< "$blocked")
+          bkey="$bseq:$(jq -cS '.acceptance' <<< "$blocked")"
+          if [[ -z ${BODY_REPORTED[$bkey]:-} ]]; then
+            BODY_REPORTED[$bkey]=1
+            rc=0; bans=$(queue_api "$(jq -nc --argjson s "$bseq" --argjson a "$bacc" --argjson p "$PARK_TRIES" \
+              '{action: "mirror_body_unreadable", seqs: [$s], acceptances: [$a], park_after: $p}')" 1) || rc=$?
+            if (( rc == 4 )); then log "the site refuses the mirror (kill switch: $(killed)): stopped, nothing pushed"; return 4; fi
+            if (( rc == 0 )); then
+              btries=$(jq -r '.tries | numbers | floor' <<< "$bans" 2>/dev/null) || btries=0
+              bparked=$(jq -r 'if .parked == true then 1 else 0 end' <<< "$bans" 2>/dev/null) || bparked=0
+              if (( bparked )); then
+                PARKED_COUNT=$(( PARKED_COUNT + 1 ))
+                log "receipt $bseq: body unreadable (try $btries of $PARK_TRIES): parked; continuing past it"
+                continue
+              fi
+              log "receipt $bseq: body unreadable (try $btries of $PARK_TRIES): still pending, ending this round"
+            else
+              log "receipt $bseq: mirror_body_unreadable report failed: ending this round"
+            fi
+          else
+            log "receipt $bseq: body unreadable (already reported in this pass): ending this round"
+          fi
+        else
+          log "an empty page with more rows behind it: the site cannot serve the next row yet"
+        fi
+        cut=1
+      else
+        ended=1
+      fi
       break
     fi
     page=$(jq -c --argjson rem $(( BYTES - bytes )) --argjson any "$got" '
@@ -901,7 +950,7 @@ basis_summary() {
     (( age <= 86400 )) || count=$((count + 1))
     (( age <= oldest )) || oldest=$age
   done
-  log "held_over_24h=$count oldest_held_h=$((oldest / 3600))"
+  log "held_over_24h=$count oldest_held_h=$((oldest / 3600)) parked=${PARKED_COUNT:-0}"
 }
 BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=""; BASIS_COMPARE_LEFT=90
 unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY

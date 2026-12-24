@@ -97,13 +97,31 @@ landed_files() { git --git-dir="$fx/origin.git" diff-tree -r --no-commit-id --na
 # The offline flow tests also replace the site's transport; production planning/reporting stays intact.
 # Other curl calls still reach the existing loopback mock site. No /proc or secret-bearing argv needed.
 REALCURL=$(command -v curl); export REALCURL
-export GITHUB_REPOSITORY=fixture/repo GITHUB_API_URL=https://api.github.test FAKE_COMPARE_ROOT="$fx" REALGIT
+export GITHUB_REPOSITORY=fixture/repo GITHUB_API_URL=https://api.github.test FAKE_COMPARE_ROOT="$fx" REALGIT MOCK_SITE_SCRIPT="$here/tests/mock_site.py"
 mkdir -p "$fx/api-bin"
 cat > "$fx/api-bin/curl" <<'PYCURL'
 #!/usr/bin/env python3
-import json, os, re, subprocess, sys, time
+import io, json, os, re, runpy, subprocess, sys, time
 from pathlib import Path
+from unittest.mock import patch
 args = sys.argv[1:]
+if args and args[-1] == 'https://mirror.mock.test/api/queue':
+    raw = sys.stdin.buffer.read()
+    with patch.dict(os.environ, {'MOCK_SITE': os.environ['MOCK_SITE'], 'MOCK_PORT_FILE': ''}), \
+         patch.object(sys, 'argv', ['mock_site.py', '0']), \
+         patch('http.server.HTTPServer'):
+        H = runpy.run_path(os.environ['MOCK_SITE_SCRIPT'])['H']
+    req = object.__new__(H)
+    req.path = '/api/queue'
+    req.command = 'POST'
+    req.headers = {'Content-Length': str(len(raw))}
+    req.rfile = io.BytesIO(raw)
+    out = []
+    req.send = lambda code, value, headers=None: out.extend((code, value))
+    req.do_POST()
+    Path(args[args.index('-o') + 1]).write_text(json.dumps(out[1]))
+    sys.stdout.write(str(out[0]))
+    sys.exit(0)
 if args and args[-1] == 'https://mirror.site.test/api/queue':
     site = Path(os.environ['MOCK_SITE'])
     body = json.load(sys.stdin)
@@ -1095,11 +1113,95 @@ EOF_CLOCK
   echo "mirror safety flow tests finished ($FAILS failures)"
 }
 
+park_flow_tests() {
+  local -x OMA_SITE=https://mirror.mock.test
+  local before m
+  # Bad body at head of queue with good rows behind it: reported once per pass over 3 passes,
+  # then parked on pass 3 so good rows mirror in that pass while the bad row stays unlanded/unrequeued.
+  setup
+  row 1 proofs/bad1.lean "bad body"
+  row 2 proofs/good2.lean "good two"
+  row 3 proofs/good3.lean "good three"
+  publish
+  printf '1\n' > "$MOCK_SITE/mirror_unreadable"
+  before=$(omain)
+  ACCEPT_MIRROR_ROUNDS=5 run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && ! -s $MOCK_SITE/mirror_requeued.log ]] ||
+    fail "park head pass 1: pushed/requeued ($RC): $(tail -5 "$fx/err")"
+  [[ $(wc -l < "$MOCK_SITE/mirror_body_unreadable.log") == 1 ]] &&
+    jq -e '.seq == 1 and .tries == 1 and .parked == false and .park_after == 3' "$MOCK_SITE/mirror_body_unreadable.log" >/dev/null ||
+    fail "park head pass 1: not reported exactly once: $(cat "$MOCK_SITE/mirror_body_unreadable.log" 2>/dev/null)"
+  grep -q 'receipt 1: body unreadable (try 1 of 3): still pending' "$fx/err" || fail "park head pass 1: not logged"
+  grep -q 'held_over_24h=0 oldest_held_h=0 parked=0' "$fx/err" || fail "park head pass 1: summary missing parked=0"
+  [[ $(cat "$fx/bc/mirror.cursor") == 0 ]] || fail "park head pass 1: cursor moved"
+
+  ACCEPT_MIRROR_ROUNDS=5 run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && $(wc -l < "$MOCK_SITE/mirror_body_unreadable.log") == 2 ]] &&
+    tail -1 "$MOCK_SITE/mirror_body_unreadable.log" | jq -e '.seq == 1 and .tries == 2 and .parked == false' >/dev/null ||
+    fail "park head pass 2: wrong state or retry count ($RC): $(tail -5 "$fx/err")"
+  grep -q 'receipt 1: body unreadable (try 2 of 3): still pending' "$fx/err" || fail "park head pass 2: not logged"
+
+  ACCEPT_MIRROR_ROUNDS=5 run
+  m=$(omain)
+  [[ $RC == 0 && $(landed_files "$before" "$m") == "proofs/good2.lean proofs/good3.lean " &&
+     $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[2,3]' && ! -s $MOCK_SITE/mirror_requeued.log &&
+     $(wc -l < "$MOCK_SITE/mirror_body_unreadable.log") == 3 ]] &&
+    tail -1 "$MOCK_SITE/mirror_body_unreadable.log" | jq -e '.seq == 1 and .tries == 3 and .parked == true' >/dev/null ||
+    fail "park head pass 3: bad row not parked or good rows not mirrored ($RC): $(tail -5 "$fx/err")"
+  grep -q 'receipt 1: body unreadable (try 3 of 3): parked; continuing past it' "$fx/err" || fail "park head pass 3: park not logged"
+  grep -q 'held_over_24h=0 oldest_held_h=0 parked=1' "$fx/err" || fail "park head pass 3: summary missing parked=1: $(tail -5 "$fx/err")"
+
+  # Next pass sees parked=1, skips the parked row, and does not call mirror_body_unreadable again.
+  run
+  [[ $RC == 0 && $(omain) == "$m" && $(wc -l < "$MOCK_SITE/mirror_body_unreadable.log") == 3 ]] &&
+    grep -q 'held_over_24h=0 oldest_held_h=0 parked=1' "$fx/err" ||
+    fail "park head pass 4: parked row re-reported or count lost"
+
+  # Bad row between good rows with ACCEPT_MIRROR_PARK_TRIES=2: pass 1 mirrors prefix and reports once;
+  # pass 2 parks it and mirrors the trailing good row.
+  setup
+  row 1 proofs/pre1.lean "prefix"
+  row 2 proofs/mid_bad.lean "unreadable mid"
+  row 3 proofs/post3.lean "suffix"
+  publish
+  printf '2\n' > "$MOCK_SITE/mirror_unreadable"
+  before=$(omain)
+  ACCEPT_MIRROR_PARK_TRIES=2 ACCEPT_MIRROR_ROUNDS=5 run
+  m=$(omain)
+  [[ $RC == 0 && $(landed_files "$before" "$m") == "proofs/pre1.lean " &&
+     $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[1]' && $(cat "$fx/bc/mirror.cursor") == 1 &&
+     $(wc -l < "$MOCK_SITE/mirror_body_unreadable.log") == 1 ]] &&
+    jq -e '.seq == 2 and .tries == 1 and .parked == false and .park_after == 2' "$MOCK_SITE/mirror_body_unreadable.log" >/dev/null ||
+    fail "park mid pass 1: wrong prefix/report/cursor ($RC): $(tail -5 "$fx/err")"
+
+  ACCEPT_MIRROR_PARK_TRIES=2 ACCEPT_MIRROR_ROUNDS=5 run
+  [[ $RC == 0 && $(landed_files "$m" "$(omain)") == "proofs/post3.lean " &&
+     $(jq -sc '[.[].seqs[]] | sort' "$MOCK_SITE/mirrored.log") == '[1,3]' && ! -s $MOCK_SITE/mirror_requeued.log &&
+     $(wc -l < "$MOCK_SITE/mirror_body_unreadable.log") == 2 ]] &&
+    tail -1 "$MOCK_SITE/mirror_body_unreadable.log" | jq -e '.seq == 2 and .tries == 2 and .parked == true and .park_after == 2' >/dev/null &&
+    grep -q 'held_over_24h=0 oldest_held_h=0 parked=1' "$fx/err" ||
+    fail "park mid pass 2: did not park and mirror suffix ($RC): $(tail -5 "$fx/err")"
+
+  # Transient 503 on mirror_body_unreadable is attempted only once per pass (no retry storm) and keeps cursor.
+  setup
+  row 1 proofs/bad_err.lean "bad"
+  row 2 proofs/good_err.lean "good"
+  publish
+  printf '1\n' > "$MOCK_SITE/mirror_unreadable"
+  touch "$MOCK_SITE/mirror_body_unreadable_fail"
+  before=$(omain)
+  ACCEPT_MIRROR_ROUNDS=5 run
+  [[ $RC == 0 && $(omain) == "$before" && $(calls mirror_body_unreadable) == 1 && $(cat "$fx/bc/mirror.cursor") == 0 ]] ||
+    fail "park 503: retried within pass or moved cursor ($RC, calls $(calls mirror_body_unreadable)): $(tail -5 "$fx/err")"
+  echo "body-unreadable park flow tests finished ($FAILS failures)"
+}
+
 compare_tests
 compare_flow_tests
 recheck_flow_tests
 batch_recheck_flow_tests
 safety_flow_tests
+park_flow_tests
 if [[ ${1:-} == --offline ]]; then
   (( FAILS == 0 )) || exit 1
   echo 'offline accept_mirror tests passed'; exit 0
@@ -2043,15 +2145,17 @@ summary_probe() {
     printf '%s\n' "$*" >> "$fx/summary-log"
   }
   basis_summary
-  [[ $(cat "$fx/summary") == 'held_over_24h=2 oldest_held_h=49' ]] || return 1
+  [[ $(cat "$fx/summary") == 'held_over_24h=2 oldest_held_h=49 parked=0' ]] || return 1
   # Check current main so this is a successful basis check.
   LIVE=$(omain)
   PATHS=(proofs/summary1.lean proofs/summary2.lean proofs/summary3.lean proofs/summary4.lean proofs/summary5.lean)
   SENV=("$LIVE" "$LIVE" "$LIVE" "$LIVE" "$LIVE")
   basis_on_live > "$fx/summary-out" || return 1
   [[ ${#HELD[@]} == 0 && ${#BASIS_HELD_AT[@]} == 0 ]] || return 1
-  basis_summary
-  [[ $(cat "$fx/summary") == 'held_over_24h=0 oldest_held_h=0' ]]
+  PARKED_COUNT=2 basis_summary
+  [[ $(cat "$fx/summary") == 'held_over_24h=0 oldest_held_h=0 parked=2' ]] || return 1
+  PARKED_COUNT=0 basis_summary
+  [[ $(cat "$fx/summary") == 'held_over_24h=0 oldest_held_h=0 parked=0' ]]
 }
 basis_probe summary_probe || {
   fail "hold summary: count/age/boundary/deduplication/success clearing/zero holds"
