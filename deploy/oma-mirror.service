@@ -10,7 +10,9 @@ UMask=0077
 StateDirectory=oma-mirror
 Environment=OMA_MIRROR_STATE=/var/lib/oma-mirror
 Environment=OMA_MIRROR_STORE=r2
+Environment=OMA_MIRROR_KEEP_PREVIOUS_SECONDS=21600
 Environment=OMA_MIRROR_GITHUB_TOKEN_FILE=/etc/lts/github-read.token
+# Run mirror_snapshot.sh --seed manually in the transient unit documented in tools/MIRROR.md first.
 # Existing bucket: oma-mirror; consumer OMA_MIRROR_URL=https://mirror.lefttosolve.com.
 ExecStart=/bin/bash /opt/open-math-agents/tools/mirror_snapshot.sh --incremental
 # Load check on hz1: full bundle took 29 min / 1,683 CPU-s, hit 8 GB, wrote 4.1 GB;
