@@ -146,7 +146,7 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         check = writer.check_inputs
         def isolated(repo, main, row, *args, **kwargs):
             self.assertEqual(Path(repo), self.root / 'prepare-pool/serial/base')
-            self.assertTrue(kwargs['sync'])
+            self.assertFalse(kwargs['sync'])  # serial_check has already synchronized this row.
             self.assertFalse(any((Path(repo) / item['path']).exists() for item in self.rows))
             self.assertFalse(any((self.repo / item['path']).exists() for item in self.rows))
             return check(repo, main, row, *args, **kwargs)
@@ -250,6 +250,80 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         with patch.object(subprocess, 'Popen', side_effect=without_timeout):
             self.assertTrue(writer.check_inputs(slot, self.main, self.rows[0]))
         self.assertEqual(writer.git(slot, 'status', '--porcelain'), '')
+
+    def test_serial_reset_timeout_discards_initialized_slot_and_rebuilds(self):
+        pool = self.pool(0)
+        self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+        slot, claim = pool.serial_slot, pool.serial_claim
+        index_lock = Path(writer.git(slot, 'rev-parse', '--path-format=absolute', '--git-path', 'index.lock'))
+        self.git('commit', '--allow-empty', '-qm', 'advance main')
+        main = self.git('rev-parse', 'HEAD')
+        publisher_lock = self.repo / '.git/index.lock'
+        publisher_lock.write_text('publisher lock: leave alone')
+        original_init = subprocess.Popen.__init__
+        children = []
+
+        def stalled_reset(process, command, *args, **kwargs):
+            if command[:5] == ['git', '-C', str(slot), 'reset', '-q']:
+                command = [sys.executable, '-c',
+                           'import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(60)',
+                           str(index_lock)]
+                children.append(process)
+            original_init(process, command, *args, **kwargs)
+
+        with patch.object(subprocess.Popen, '__init__', stalled_reset), \
+                patch.object(writer, 'SWITCH_SECONDS', .5):
+            self.assertEqual(pool.check(main, self.rows), [None] * 3)
+        self.assertEqual(len(children), 1)
+        self.assertEqual(children[0].returncode, -signal.SIGKILL)
+        self.assertTrue(index_lock.exists())
+        self.assertTrue(claim.closed)
+        self.assertIsNone(pool.serial_slot)
+        self.assertIsNone(pool.serial_claim)
+        with (slot.parent / 'claim.lock').open('a') as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(pool.check(main, self.rows), [None] * 3)
+            self.assertTrue(index_lock.exists())  # A different owner prevents cleanup.
+        with patch.object(writer, 'prepare_worktree', wraps=writer.prepare_worktree) as rebuild:
+            self.assertEqual(pool.check(main, self.rows), [True] * 3)
+        rebuild.assert_called_once_with(self.repo, slot, main)
+        self.assertFalse(index_lock.exists())
+        self.assertEqual(writer.git(slot, 'rev-parse', 'HEAD'), main)
+        self.assertEqual(publisher_lock.read_text(), 'publisher lock: leave alone')
+        self.assertEqual(self.git('status', '--porcelain'), '')
+
+    def test_serial_sync_errors_release_slot_but_row_errors_do_not(self):
+        pool = self.pool(0)
+        for error in (subprocess.TimeoutExpired('git clean', 60),
+                      subprocess.CalledProcessError(1, 'git reset'), OSError('sync failed')):
+            with self.subTest(error=error):
+                self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+                claim = pool.serial_claim
+                with patch.object(writer, 'sync_worktree', side_effect=error):
+                    self.assertEqual(pool.check(self.main, self.rows), [None] * 3)
+                self.assertTrue(claim.closed)
+                self.assertIsNone(pool.serial_claim)
+                self.assertIsNone(pool.serial_slot)
+        self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+        claim = pool.serial_claim
+        with patch.object(writer, 'inputs_match', side_effect=OSError('row failed')):
+            self.assertEqual(pool.check(self.main, self.rows), [None] * 3)
+        self.assertIs(pool.serial_claim, claim)
+        self.assertFalse(claim.closed)
+
+    def test_owner_eof_reaps_and_exits_when_killpg_reports_gone_child(self):
+        for error in (ProcessLookupError, PermissionError):
+            with self.subTest(error=error), (self.root / 'claim.lock').open('a') as claim:
+                with writer._prepare_processes(claim) as processes:
+                    with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
+                        child.wait(timeout=5)
+                        with patch.object(os, 'killpg', side_effect=error), \
+                                patch.object(child, 'wait', wraps=child.wait) as reap, \
+                                patch.object(os, '_exit', side_effect=SystemExit) as exit_process:
+                            with self.assertRaises(SystemExit):
+                                writer._pool_watch(Mock(recv_bytes=Mock(side_effect=EOFError)), processes)
+                            reap.assert_called_once_with()
+                            exit_process.assert_called_once_with(0)
 
     def test_timed_out_running_worker_exits_and_releases_its_claim(self):
         pool = self.pool(1)

@@ -281,3 +281,26 @@ Not run: Linux runtime validation, PostgreSQL-backed tests, excluded HTTPS tests
 Remaining review items: P2 unknown per-row results still permanently select serial fallback; P3 fallback still rechecks completed rows. Separating infrastructure failure from per-row failure requires a broader retry-policy change. Switch-off `workers=0` retains the reported crash-residue risk; mirror-mode zero workers is fixed. This change does not automatically clean publisher-checkout residue left by an older build.
 
 No PR created. An eventual `[infra]` PR requires maintainer/manual merge.
+
+
+---
+
+Round-2 P1 and P2 #1 fixes on `claude/tenx-publisher-on-fixes` at `5dbe903`.
+
+Files changed:
+
+- `tools/writer_publish.py`: serial synchronization failures now close the claim and forget the slot. The next check reacquires ownership and forces a fresh worktree, pruning stale Git metadata/index locks only after claim ownership and child checks. The publisher checkout is preserved. Child-group cleanup catches both `ProcessLookupError` and `PermissionError`, allowing reaping and worker exit.
+- `tests/test_writer_prepare_pool.py`: adds regressions for an initialized serial slot's real reset timeout leaving `index.lock`, recovery after other synchronization failures, and worker cleanup when `killpg` reports a gone child. Updates the serial isolation assertion for synchronization before row checking.
+- `NOTES.md`: this summary.
+
+Switches/defaults: no new switch. Changes remain behind `OMA_PUBLISHER_MIRROR=1`, OFF when unset or `0`; legacy behavior is unchanged.
+
+Offline checks used `GIT_NO_LAZY_FETCH=1`, file-only Git transport, and disabled PostgreSQL integration:
+
+- `python3 -B -I tests/test_writer_prepare_pool.py -v`: **15 passed**, zero failures/errors (17.137 seconds).
+- `python3 -B -I tests/run_publisher_offline.py`: **184 passed, 74 skipped**, zero failures/errors (258 tests, 193.284 seconds); five HTTPS-server tests excluded.
+- Python syntax checks for both changed Python files and `git diff --check`: **passed**.
+
+Not run: Linux runtime validation, PostgreSQL-backed tests, excluded HTTPS-server tests, or live service integration. Open questions: none for these fixes; other review items remain outside scope.
+
+No network access, installation, commit, push, or PR creation. An eventual `[infra]` PR needs maintainer/manual merge.

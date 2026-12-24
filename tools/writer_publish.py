@@ -1834,7 +1834,7 @@ def sync_worktree(path, main):
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()
                 raise
@@ -1879,7 +1879,7 @@ def _prepare_processes(claim):
         def kill(self):
             try:
                 os.killpg(self.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
 
         def __exit__(self, *args):
@@ -1974,15 +1974,28 @@ class PreparePool:
                     claim.close()
                     raise
                 self.serial_claim = claim
-            with _prepare_processes(self.serial_claim):
+            with _prepare_processes(self.serial_claim) as (gate, children):
                 if self.serial_slot is None:
                     # The claim (also inherited by children) fences the old
-                    # owner. Rebuild once to discard crash residue and Git locks.
-                    if path.exists():
-                        shutil.rmtree(path)
+                    # owner. Remove the checkout so prepare_worktree must rebuild
+                    # it and prune its old metadata, including any index.lock.
+                    with gate:
+                        if any(child.poll() is None for child in children):
+                            raise OSError('prepare slot still has a live child')
+                        if path.exists():
+                            shutil.rmtree(path)
                     self.serial_slot = prepare_worktree(self.repo, path, main)
-                return [check_inputs(self.serial_slot, main, row, id_cache, sync=True) for row in rows]
+                results = []
+                for row in rows:
+                    # Let sync failures invalidate the slot instead of being
+                    # swallowed as an unknown per-row result by check_inputs.
+                    sync_worktree(self.serial_slot, main)
+                    results.append(check_inputs(self.serial_slot, main, row, id_cache, sync=False))
+                return results
         except (OSError, ValueError, subprocess.SubprocessError):
+            if self.serial_claim is not None:
+                self.serial_claim.close()
+            self.serial_slot = self.serial_claim = None
             return [None] * len(rows)
 
     def check(self, main, rows):
