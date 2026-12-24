@@ -82,6 +82,12 @@ recovery = recovery.replace('        run: bash "$RUNNER_TEMP/oma-bootstrap/ws_mi
           rm -rf -- "${GITHUB_WORKSPACE:?}/"*
           bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror
 ''')
+recovery = recovery.replace('        run: bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" cache\n', '''        run: |
+          # A failed mirror can leave .git before the sparse checkout files finish moving.
+          shopt -s dotglob nullglob
+          rm -rf -- "${GITHUB_WORKSPACE:?}/"*
+          bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" cache
+''')
 recovery += '''      - name: Require a recovered checkout
         id: co_ready
         if: ${{ RECOVERY_GUARD }}

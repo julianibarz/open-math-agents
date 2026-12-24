@@ -1338,7 +1338,7 @@ def enabled(expr, values, failed, cancelled):
         expr = expr.replace(status + '()', str(value))
     return (bool(explicit) or not failed and not cancelled) and bool(evaluate(expr, values))
 
-def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=False, sparse_fail=False, missing_chain=False, mirror_rc=0, mirror_ok=False, artifact='missing', past=False, checkout_failures=0, cancel_after_checkout=False, prior_failure=False):
+def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=False, sparse_fail=False, missing_chain=False, mirror_rc=0, mirror_ok=False, mirror_partial=False, artifact='missing', past=False, checkout_failures=0, cancel_after_checkout=False, prior_failure=False):
     for path in (t / 'mnt/oma/ws', t / 'workspace'):
         shutil.rmtree(path, ignore_errors=True)
     (t / 'workspace').mkdir()
@@ -1414,6 +1414,13 @@ def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=Fals
         if id in ('co_mirror', 'mirror') and mirror_rc:
             # Model a failed/killed step, including one that already emitted its success output.
             prefix = script.split('bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror')[0]
+            if mirror_partial:
+                assert id == 'co_mirror'
+                # The workspace move can install .git before all sparse checkout files arrive.
+                prefix += '''mkdir -p "$GITHUB_WORKSPACE/.git" "$GITHUB_WORKSPACE/tools"
+echo incomplete > "$GITHUB_WORKSPACE/.git/mirror-partial"
+echo incomplete > "$GITHUB_WORKSPACE/tools/mirror-partial"
+'''
             script = prefix + ('echo ok=1 >> "$GITHUB_OUTPUT"\n' if mirror_ok else '') + f'exit {mirror_rc}'
         script = script.replace('/mnt/oma', str(t / 'mnt/oma'))
         if id == 'ws_left': script = script.replace('bash .github/main_clone.sh', f'bash "{root}/.github/main_clone.sh"')
@@ -1465,6 +1472,9 @@ def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=Fals
         if recovered:
             assert (t / 'workspace/tools/tool.sh').read_text() == 'new tool\n', logs
             assert (t / 'workspace/.github/a').is_file() and (t / 'workspace/data').is_dir()
+            if mirror_partial:
+                assert not (t / 'workspace/.git/mirror-partial').exists()
+                assert not (t / 'workspace/tools/mirror-partial').exists()
             assert 'stagger' in setup and ('fc' in setup) == (not past)
             assert expected_reused == '1'
         else:
@@ -1533,6 +1543,7 @@ scenario('ON all checkouts fail, cache damaged, fail before setup', checkout_fai
 scenario('ON all checkouts fail, stale cache has WS but no checkout', checkout_failures=3, good=False, stale=True)
 scenario('ON all checkouts fail, cache sparse checkout fails', checkout_failures=3, good=False, sparse_fail=True)
 scenario('ON all checkouts fail, mirror times out after ok, cache recovers', checkout_failures=3, mirror_rc=124, mirror_ok=True)
+scenario('ON all checkouts fail, mirror times out mid-install, cache replaces partial checkout', checkout_failures=3, mirror_rc=124, mirror_partial=True)
 scenario('ON all checkouts fail, cancelled job does not recover', checkout_failures=3, cancel_after_checkout=True)
 scenario('ON prior failure does not start checkout or recovery', prior_failure=True)
 scenario('OFF second checkout succeeds', mirror=False, checkout_failures=1, artifact='ok')
