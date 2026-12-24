@@ -133,13 +133,40 @@ test("tables present: every field", async () => {
   const { bad: _bad, ...checkShown } = CHECK;
   assert.deepEqual(body.credit_check, checkShown);
   assert.deepEqual(body.main, { commit: "a".repeat(40), synced_at: ISO(-120_000), observed_at: ISO(-60_000), loading: false, usable: true });
-  // (point SELECTs only, a few)
+  // (a few point SELECTs and the read-only column check)
   assert.ok(SENT.length <= 9, SENT.join("\n"));
-  for (const s of SENT) assert.match(s, /^\s*SELECT\b/i, s);
+  for (const s of SENT) assert.match(s, /^\s*(SELECT\b|PRAGMA table_info\(sub_accept\)$)/i, s);
   // (the ledger state: ONE statement reads the head, main_sync and the gate together)
   const state = SENT.filter((s) => /pr_ledger_c9_head|main_sync/.test(s));
   assert.equal(state.length, 1, state.join("\n"));
   assert.match(state[0], /LEFT JOIN pr_ledger_c9_head/); assert.match(state[0], /LEFT JOIN main_sync/);
+});
+
+test("credited_at missing under kill: numeric mirror-state counts, read only, and a later upgrade is visible", async t => {
+  const { db, dbx } = await fullDb(); t.after(() => db.close());
+  db.exec("ALTER TABLE sub_accept DROP COLUMN credited_at");
+  // A recheck can clear would_credit; both done and pending mirrors still prove acceptance credit.
+  db.prepare("UPDATE sub_accept SET would_credit = 0 WHERE seq = 12").run();
+  acceptRow(db, 16, ISO(-60_000), 0, "pending");
+  for (const kill of ["0", "1"]) {
+    globalThis.__env = env(dbx, { OMA_ACCEPT_KILL: kill }); // fullDb also has the D1 kill row.
+    SENT.length = 0;
+    const { res, body } = await get();
+    assert.equal(res.status, 200);
+    assert.equal(body.switches.kill.present, true);
+    assert.equal(body.switches.accept_kill_env, kill === "1");
+    const h = body.would_credit_last_hour;
+    assert.ok(h);
+    assert.deepEqual({ ...h, since: null }, { since: null, accepted: 4, would_credit: 3, credited: 2, would_double_credit_alerts: 1 });
+    assert.equal(SENT.filter(s => s === "PRAGMA table_info(sub_accept)").length, 1);
+    for (const s of SENT) assert.match(s, /^\s*(SELECT\b|PRAGMA table_info\(sub_accept\)$)/i, s);
+    assert.ok(!db.prepare("PRAGMA table_info(sub_accept)").all().some(c => c.name === "credited_at"));
+  }
+  // Same D1 binding: a later schema upgrade must not leave a cached "column missing" answer behind.
+  db.exec("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT");
+  db.prepare("UPDATE sub_accept SET credited_at = ? WHERE seq = 13").run(ISO(-60_000));
+  const h = (await get()).body.would_credit_last_hour;
+  assert.deepEqual([h.would_credit, h.credited], [4, 3]);
 });
 
 test("switches: OMA_ACCEPT_KILL / OMA_ACCEPT_CREDIT / a pending mirror make the path reservation required; no version binding: null", async () => {
@@ -247,6 +274,7 @@ test("fail closed: each read error makes its part null; ledger_known unreadable;
     [/pr_ledger_c9_head/, (b) => { assert.equal(b.ledger, null); assert.equal(b.main, null); assert.deepEqual(b.ledger_known, { known: false, reason: "unreadable", receipts_from: null, receipts_through: null }); }],
     [/FROM main_sync/, (b) => { assert.equal(b.main, null); assert.equal(b.ledger, null); assert.deepEqual(b.ledger_known, { known: false, reason: "unreadable", receipts_from: null, receipts_through: null }); }],
     [/FROM sub_meta WHERE k IN/, (b) => { assert.equal(b.switches.kill, null); assert.equal(b.sender, null); assert.equal(b.credit_check, null); assert.equal(b.ledger_known.known, true); }],
+    [/PRAGMA table_info\(sub_accept\)/, (b) => { assert.equal(b.would_credit_last_hour, null); assert.equal(b.ledger_known.known, true); }],
     [/FROM sub_accept INDEXED BY/, (b) => { assert.equal(b.would_credit_last_hour, null); }],
     [/FROM sub_accept_alert/, (b) => { assert.equal(b.would_credit_last_hour.would_double_credit_alerts, null); assert.equal(b.would_credit_last_hour.accepted, 3); }],
     [/mirror_state = 'pending'/, (b) => { assert.deepEqual(b.switches.path_reserve, { required: true, active: true, unmirrored: true }); }],

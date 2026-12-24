@@ -74,6 +74,46 @@ queue() {
 queue '{"action":"mirror_pending","after":0,"limit":1}'
 ```
 
+### If the drain stalls
+
+1. **A path conflict stays pending.** The job logs `mirror_conflict` or `mirror_conflict_pr_merged`, with the receipt
+   `seq` and path, and adds an `Accept mirror conflict` warning. Other rows can land, but the pending count never
+   reaches zero: the conflict is skipped for the rest of that job and can recur in the next job.
+   Inspect the accepted blob and main's bytes and landing history for that path. Recover and acknowledge any proven
+   prior landing before considering requeue; different current bytes alone do not prove the acceptance never landed.
+   If the receipt has never landed and the conflict requires a fresh normal-lane decision, follow **all** prerequisites
+   in [the manual requeue alternative](#manual-requeue-alternative) below (stop mirror writers, finish landing recovery,
+   settle promised payments). Fetch the single row with `mirror_pending`, `after` set to its `seq - 1`, and `limit:1`;
+   verify the returned `seq` matches. Send `mirror_requeue` with only that `seq`, its exact returned `acceptance` object,
+   and a reason such as `mirror_conflict: other bytes on main`. Check `updated:1`; if it is zero, reread the row before
+   proceeding. Then resume the drain for remaining rows and confirm the pending count reaches zero. A conflict is
+   never resolved by reporting different bytes as mirrored or by deleting its acceptance/credit record.
+
+2. **One unreadable body blocks every later row.** The API returns the readable prefix of a page, then
+   `files:[]` with `more:true` at the blocked row. The job logs
+   `an empty page with more rows behind it: the site cannot serve the next row yet`; it may then say `nothing pending`,
+   even though the SQL pending count is nonzero. `blob_get_failed` in the Worker logs can identify a storage read
+   failure. The cursor stays before the unreadable row, so retries hit it again and later receipts cannot drain.
+   Identify the first pending row after the stalled cursor (replace `0` below with `$BC/mirror.cursor`, or the last
+   returned `seq`; use `0` for a drain check starting at the beginning):
+
+   ```sql
+   SELECT a.seq, a.path, a.sha256, b.store, b.size, length(b.content) AS stored_chars
+   FROM sub_accept a JOIN sub_queue q ON q.seq = a.seq
+   LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
+   WHERE a.mirror_state = 'pending' AND q.state = 'accepted' AND a.seq > 0
+   ORDER BY a.seq LIMIT 1;
+   ```
+
+   Check that body's storage access: D1 content, the configured body bucket and its R2 fallback. Repair the binding
+   or storage failure, or restore the exact bytes from the original submission or a verified backup, checking they
+   match the accepted `sha256`. Retry `mirror_pending` at the same cursor and resume the mirror when the row is served.
+   If no verified copy is available, keep the drain incomplete and escalate that receipt to a maintainer for recovery;
+   the manual requeue loop below also stops at this body and cannot resolve it. Advancing the cursor, clearing the
+   pending state or declaring `files:[]` drained would hide an unresolved acceptance.
+
+### Manual requeue alternative
+
 Use the mirror drain in steps 1–3 unless all of the following prerequisites for the `mirror_requeue` alternative
 are satisfied. Accepted rows are not claimable by lanes until requeued; disabling the flag alone never requeues them.
 
