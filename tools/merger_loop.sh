@@ -697,7 +697,11 @@ for line in sys.stdin.buffer:
   C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 1
   # Round 8: a failed push is a failed save (it returned 0, so no caller's "could not save" line ever fired). The
   # checkpoint clock still moves on, so slow_poll retries after 120 s, as before, not every 10 s.
-  if timeout 60 $G push -q --force origin "$C:refs/heads/merger-state" 2>/dev/null; then
+  local PUSH=(timeout 60 $G push -q --force origin "$C:refs/heads/merger-state")
+  if [[ -n ${OMA_RETRY_DEADLINE:-} && -f "$ROOT/base/.github/merger-retry" ]]; then
+    PUSH=(env "OMA_RETRY_ROOT=$ROOT" python3 -I "$ROOT/base/tools/merger_retry.py" checkpoint-push "$C")
+  fi
+  if "${PUSH[@]}" 2>/dev/null; then
     echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"; LAST_STATE=$(date -u +%s)
   else
     LAST_STATE=$(date -u +%s)
