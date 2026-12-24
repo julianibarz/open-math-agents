@@ -319,7 +319,7 @@ class H(BaseHTTPRequestHandler):
                        or not isinstance(x["acceptedAt"], str) or not 1 <= len(x["acceptedAt"]) <= 40
                        for i, x in enumerate(identities))):
                 return self.send(400, {"error": "bad_request"})
-            if not isinstance(b.get("reason"), str) or not b["reason"].strip() or len(b["reason"]) > 240:
+            if not isinstance(b.get("reason"), str) or not b["reason"].strip() or len(b["reason"].encode("utf-16-le")) // 2 > 240:  # JS length: UTF-16 units
                 return self.send(400, {"error": "bad_request"})
             identities = [{k: x[k] for k in ("seq", "claim", "hzKeyId", "hzSeq", "acceptedAt")} for x in identities]
             current = json.loads(read("mirror_pending.json", "[]"))

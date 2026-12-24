@@ -717,7 +717,8 @@ plan_on_live() {
 # Return only the observed acceptance to the site queue; never infer a new identity on retry.
 report_already_proved() {  # index, reason, optional retry of saved evidence
   local i=$1 reason rc=0
-  reason=$(jq -rn --arg reason "$2" '$reason[:240]') || return 1
+  # The route counts UTF-16 units (JS length): keep whole characters up to 240 units (astral ones count 2).
+  reason=$(jq -rn --arg reason "$2" '[foreach ($reason | explode[]) as $c (0; . + (if $c > 65535 then 2 else 1 end); select(. <= 240) | $c)] | implode') || return 1
   # Save exactly what is sent, including retries of older, unbounded evidence.
   if [[ ${3:-} != retry || $reason != "$2" ]]; then
     jq -nc --argjson seq "${SEQ[$i]}" --arg path "${PATHS[$i]}" --arg blob "${BLOB[$i]}" --arg reason "$reason" --arg main "$LIVE" --argjson acceptance "${ACCEPTANCE[$i]}" \
