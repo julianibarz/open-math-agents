@@ -164,6 +164,24 @@ test("switches: OMA_ACCEPT_KILL / OMA_ACCEPT_CREDIT / a pending mirror make the 
   assert.equal(b.worker.version_id, null);
 });
 
+test("ledger-status counts only mirrored final credits, including after later catalogue changes", async () => {
+  const { db, dbx } = await fullDb();
+  db.prepare("DELETE FROM sub_accept").run();
+  acceptRow(db, 21, ISO(-60_000), 1, "pending");
+  globalThis.__env = env(dbx, { OMA_ACCEPT_CREDIT: "1" });
+  const counts = async () => {
+    const { accepted, would_credit, credited } = (await get()).body.would_credit_last_hour;
+    return { accepted, would_credit, credited };
+  };
+  assert.deepEqual(await counts(), { accepted: 1, would_credit: 1, credited: 0 }, "accepted, waiting for mirror");
+  db.prepare("UPDATE sub_accept SET mirror_state = 'done', mirror_sha = ? WHERE seq = 21").run("b".repeat(40));
+  assert.deepEqual(await counts(), { accepted: 1, would_credit: 1, credited: 1 }, "mirror finalized the row");
+  db.prepare("UPDATE main_sync SET commit_sha = ?, observed_at = ?").run("c".repeat(40), ISO(-10_000));
+  assert.deepEqual(await counts(), { accepted: 1, would_credit: 1, credited: 1 }, "later catalogue edits do not remove final credit");
+  globalThis.__env = env(dbx, { OMA_ACCEPT_CREDIT: "0", OMA_ACCEPT_SHADOW: "0" });
+  assert.deepEqual(await counts(), { accepted: 1, would_credit: 1, credited: 1 }, "switching off does not erase final credit");
+});
+
 // (each fixture: a change to the full database and the reason expected; known only for "ok")
 const GATE = [
   ["ok", () => {}],

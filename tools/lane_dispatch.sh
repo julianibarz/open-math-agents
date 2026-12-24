@@ -19,7 +19,7 @@ log() { echo "lane dispatch check: $*"; }
 [[ ${1:-} == check ]] || { echo "usage: lane_dispatch.sh check <lane> <dispatched at> [<gh workflow run argument>...]" >&2; exit 0; }
 lane=${2:-}; since=${3:-}; shift 3 2>/dev/null || shift $#
 repo=${REPO:-${GITHUB_REPOSITORY:-}}
-[[ $lane =~ ^(site-[0-9]+|gate)$ && $since =~ ^[0-9]{9,11}$ && $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
+[[ $lane =~ ^(site-[0-9]+|gate|mirror)$ && $since =~ ^[0-9]{9,11}$ && $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
   { log "lane '$lane', time '$since', repository '$repo': not checked"; exit 0; }
 self=${RUN_ID:-0}; [[ $self =~ ^[0-9]{1,20}$ ]] || self=0
 w=${LANE_DISPATCH_CHECK_SECONDS:-60}; [[ $w =~ ^[0-9]{1,4}$ ]] || w=60

@@ -229,7 +229,7 @@ function mainOf(m: MainRaw | null | undefined, now: Date): LedgerStatus["main"] 
 
 /**
  * The path reservation's switch as app/api/queue path_reserve reads it: required while OMA_ACCEPT_CREDIT or
- * OMA_ACCEPT_KILL is on or a row credited at acceptance is not mirrored yet (acceptUnmirroredExist, fail closed:
+ * OMA_ACCEPT_KILL is on or an accepted row is not mirrored yet (acceptUnmirroredExist, fail closed:
  * unreadable reads true); active (leases written) while required or OMA_ACCEPT_SHADOW is on. null: no D1 binding (the
  * action then reserves nothing).
  */
@@ -241,15 +241,15 @@ async function pathReserveOf(db: D1Like, sw: LedgerStatusEnv): Promise<LedgerSta
 }
 
 /**
- * The accepts of the last hour (sub_accept, by its index sub_accept_at): rows, would_credit, and credited at acceptance
- * (mirror_state set: the live credit's mark); and the would-double-credit alerts of the hour (sub_accept_alert, by its
+ * The accepts of the last hour (sub_accept, by its index sub_accept_at): rows, would_credit, and final credits
+ * (mirror_state done: the mirror landed the file); and the would-double-credit alerts of the hour (sub_accept_alert, by its
  * index sub_accept_alert_at; null when unreadable). null: sub_accept unreadable.
  */
 async function lastHourOf(db: D1Like, now: Date): Promise<LedgerStatus["would_credit_last_hour"]> {
   const since = new Date(now.getTime() - LAST_HOUR_MS).toISOString();
   let r: { n?: unknown; w?: unknown; c?: unknown } | null;
   try {
-    r = await db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(would_credit = 1), 0) AS w, COALESCE(SUM(mirror_state IS NOT NULL), 0) AS c
+    r = await db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(would_credit = 1), 0) AS w, COALESCE(SUM(mirror_state = 'done'), 0) AS c
       FROM sub_accept INDEXED BY sub_accept_at WHERE accepted_at >= ?1`).bind(since).first();
   } catch { return null; }
   let alerts: number | null = null;

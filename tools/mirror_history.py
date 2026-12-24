@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate one bounded GitHub commits page and keep only LIVE's first parents.
 
-Usage: python3 -I tools/mirror_history.py LIVE INPUT_JSON
+Usage: python3 -I tools/mirror_history.py LIVE INPUT_JSON [PREVIOUS_HISTORY_JSON]
 No fetches or Git graph walks: the caller supplies at most 100 commits from
 GET /repos/{owner}/{repo}/commits?sha=LIVE&per_page=100. That endpoint may include
 merged branch commits; adjacency in its response does not establish ancestry.
@@ -76,13 +76,34 @@ def first_parents(live, page):
     return {"commits": chain, "complete": False}
 
 
+def extend_history(previous, page):
+    """Append only a page rooted at the previous walk's missing first parent."""
+    if previous.get("complete") or not previous.get("commits"):
+        raise ValueError("history has no missing first parent")
+    chain = previous["commits"]
+    continuation = first_parents(chain[-1]["parents"][0], page)
+    seen = {item["sha"] for item in chain}
+    if any(item["sha"] in seen for item in continuation["commits"]):
+        raise ValueError("first-parent cycle across pages")
+    seen.update(item["sha"] for item in continuation["commits"])
+    if not continuation["complete"] and continuation["commits"][-1]["parents"][0] in seen:
+        raise ValueError("first-parent cycle across pages")
+    return {"commits": chain + continuation["commits"], "complete": continuation["complete"]}
+
+
 def main():
-    if len(sys.argv) != 3:
-        print("usage: mirror_history.py LIVE INPUT_JSON", file=sys.stderr)
+    if len(sys.argv) not in (3, 4):
+        print("usage: mirror_history.py LIVE INPUT_JSON [PREVIOUS_HISTORY_JSON]", file=sys.stderr)
         return 2
     try:
         page = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-        result = first_parents(sys.argv[1], page)
+        if len(sys.argv) == 4:
+            previous = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+            if previous["commits"][0]["sha"] != sha(sys.argv[1]):
+                raise ValueError("history starts at a different LIVE")
+            result = extend_history(previous, page)
+        else:
+            result = first_parents(sys.argv[1], page)
     except (OSError, UnicodeError, ValueError) as exc:
         # Commit messages are untrusted; never include their contents in errors.
         reason = str(exc) if type(exc) is ValueError else "could not read commits JSON"
