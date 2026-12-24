@@ -155,7 +155,8 @@ import json, sys
 h = sys.argv[2]
 with open(sys.argv[1], 'w') as f:
     f.write(json.dumps(dict(key=f'12:{h}:proofs/example.lean', pr=12, head=h,
-        file='proofs/example.lean', attempts=0, status='batch_wait')) + '\n')
+        file='proofs/example.lean', run='91', observed=1, due=0, failures=0,
+        attempts=0, status='batch_wait', links=[], seen=[])) + '\n')
 PY
     GITHUB_RUN_ID=124 SHARD=0  # the optional third lane is off
     touch "$BC/done.tsv"

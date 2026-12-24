@@ -180,7 +180,7 @@ def choose(out, open_heads, first, hints, hold, now, count=0):
     if (Path(__file__).resolve().parent / "merger-retry").is_file():
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
         from merger_retry import batch_candidates
-        retry_first, retry_blocked = batch_candidates(out, Path(__file__).resolve().parents[1], now)
+        retry_first, retry_blocked = batch_candidates(out, Path(__file__).resolve().parents[1], now, open_heads)
         first = {**first, **retry_first}
     found, given_up, heavy, alone, due = [], [], [], [], []
     waiting.clear()

@@ -329,12 +329,14 @@ read_api_checkpoint() {
   timeout 60 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/done.list?ref=$STATE_SHA" > "$T/done.tmp" &&
     mv "$T/done.tmp" "$T/merger-done" || return 1
   if [[ -f .github/merger-retry ]]; then
-    local listing
+    local listing retry_file
     listing=$(timeout 30 gh api "repos/$REPO/git/trees/$STATE_SHA" --jq '.tree[].path') || return 1
-    : > "$OUT/merger-retry.jsonl"
-    if grep -qx merger-retry.jsonl <<< "$listing"; then
-      timeout 60 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/merger-retry.jsonl?ref=$STATE_SHA" > "$OUT/merger-retry.jsonl" || return 1
-    fi
+    for retry_file in merger-retry.jsonl merger-retry-quarantine.jsonl; do
+      : > "$OUT/$retry_file"
+      if grep -qx "$retry_file" <<< "$listing"; then
+        timeout 60 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$retry_file?ref=$STATE_SHA" > "$OUT/$retry_file" || return 1
+      fi
+    done
   fi
   CHECKPOINT_SAVED=$(date -u -d "$stamp" +%s 2>/dev/null) || CHECKPOINT_SAVED=0
   if recent_checkpoint; then
@@ -347,7 +349,7 @@ read_api_checkpoint() {
 read_git_checkpoint() {
   # Read the same commit if the branch API supplied it. If the branch lookup
   # failed, the named ref in this single fetch pins both files and their age.
-  local store="$T/checkpoint.git" revision
+  local store="$T/checkpoint.git" revision retry_file
   git init -q --bare "$store" &&
     GIT_TERMINAL_PROMPT=0 timeout 30 git -C "$store" fetch -q --no-tags --depth=1 \
       "${GITHUB_SERVER_URL:-https://github.com}/$REPO.git" "${STATE_SHA:-refs/heads/merger-state}" || return 1
@@ -356,10 +358,12 @@ read_git_checkpoint() {
   git -C "$store" cat-file blob "$revision:done.list" > "$T/done.tmp" &&
     mv "$T/done.tmp" "$T/merger-done" || return 1
   if [[ -f .github/merger-retry ]]; then
-    : > "$OUT/merger-retry.jsonl"
-    if git -C "$store" cat-file -e "$revision:merger-retry.jsonl" 2>/dev/null; then
-      git -C "$store" cat-file blob "$revision:merger-retry.jsonl" > "$OUT/merger-retry.jsonl" || return 1
-    fi
+    for retry_file in merger-retry.jsonl merger-retry-quarantine.jsonl; do
+      : > "$OUT/$retry_file"
+      if git -C "$store" cat-file -e "$revision:$retry_file" 2>/dev/null; then
+        git -C "$store" cat-file blob "$revision:$retry_file" > "$OUT/$retry_file" || return 1
+      fi
+    done
   fi
   CHECKPOINT_SAVED=$(git -C "$store" show -s --format=%ct "$revision") || CHECKPOINT_SAVED=0
   if recent_checkpoint; then

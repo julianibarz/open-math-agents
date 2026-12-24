@@ -15,8 +15,13 @@ merger_retry_tick() (
   [[ $last =~ ^[0-9]+$ ]] || last=0
   (( now - last >= 60 )) || exit 0
   echo "$now" > "$ROOT/merger-retry-tick"
+  # All CLI invocations share this monotonic budget, not a fresh network
+  # allowance per command. Local checkpoint/cancel work can still finish.
+  export OMA_RETRY_DEADLINE
+  OMA_RETRY_DEADLINE=$(python3 -I -c 'import time; print(time.monotonic() + 8)')
   for deferred in "$ROOT"/retry-ingest.*; do
     [[ -f $deferred ]] || continue
+    python3 -I -c 'import os,time,sys; sys.exit(time.monotonic() >= float(os.environ["OMA_RETRY_DEADLINE"]))' || exit 0
     merger_retry_cmd ingest "$deferred" && rm -f -- "$deferred" || exit 1
   done
   key=$(merger_retry_cmd prepare) || exit 1

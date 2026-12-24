@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -241,7 +242,7 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(r['status'], 'human')
         self.q.rows = {}
         r = self.q.add(335767, HEAD, FILE, '91', 1, 'startup')
-        self.assertEqual(r['status'], 'memory-held')
+        self.assertEqual(r['status'], 'batch_wait')
 
     def test_comment_switch_and_deduplication(self):
         r = self.add(3)
@@ -352,12 +353,25 @@ comment() { printf 'COMMENT %%s\\n' "$1"; }
         self.assertEqual(row['attempts'], 1)
 
     def test_explicit_seed_checks_exact_head_and_enters_batch_queue(self):
-        self.q.run.update(id=int(retry.SEED[2]), conclusion='startup_failure', pull_requests=[], head_sha='')
-        self.q.pr['head']['sha'] = retry.SEED[1]
-        self.q.discover(retry.SEED[2], seed=True)
-        r = next(iter(self.q.rows.values()))
+        self.q.seed()
+        self.assertEqual(self.q.rows, {})
+        seed = self.q.base / '.github/merger-retry-seed'
+        seed.write_text(f'# PR HEAD RUN\n12 {HEAD} 91\ninvalid seed\n')
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            self.q.seed(); self.q.seed()
+        self.assertEqual(log.getvalue().count('skipped bad line'), 1)
+        self.q.run.update(conclusion='startup_failure', pull_requests=[], head_sha='')
+        self.q.pr['head']['sha'] = 'b' * 40
+        self.q.discover('91', HEAD, seed_pr=12)
+        self.assertNotIn(retry.target(12, HEAD, FILE), self.q.rows)
+        self.q.pr['head']['sha'] = HEAD
+        self.q.prepare()
+        r = self.q.rows[retry.target(12, HEAD, FILE)]
         self.assertEqual((r['pr'], r['head'], r['status'], r['attempts']),
-                         (retry.SEED[0], retry.SEED[1], 'batch_wait', 0))
+                         (12, HEAD, 'batch_wait', 0))
+        before = copy.deepcopy(self.q.rows)
+        self.q.seed(); self.q.prepare()
+        self.assertEqual(self.q.rows, before)
         self.assertFalse(self.q.posts())
 
     def test_empty_head_startup_is_captured_before_queue_validation(self):
@@ -414,9 +428,11 @@ record "$W" 12 "$H" "$H"
 declare -A ROUND_RUNS=([12]=1) LANE_ITEM=()
 SOLO=()
 [[ -z $(round_next) ]]
-printf 'broken\n' > "${BATCH_ROUND%/*}/merger-retry.jsonl"
+printf 'broken\n' >> "${BATCH_ROUND%/*}/merger-retry.jsonl"
+[[ -z $(round_next) ]]
 ROUND_RUNS[12]=0
-if round_next; then exit 1; fi
+if round_next > "$W/next"; then exit 1; fi
+[[ ! -s "$W/next" ]]
 ''')
         result = subprocess.run([BASH, '-c', script], env=env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -429,7 +445,6 @@ if round_next; then exit 1; fi
         import time
         r = self.add(); r['due'] = int(time.time()) - 1
         (self.root / 'merger-retry.jsonl').write_text(retry.encoded(self.q.rows))
-        (self.root / 'retry-seeded').touch()
         (self.root / 'remote').mkdir()
         binary = self.root / 'gh'
         binary.write_text('''#!/usr/bin/env python3
@@ -517,15 +532,33 @@ date() { if [[ $* == '-u +%s' ]]; then echo 1800000000; else command date "$@"; 
         self.assertEqual(trees[0], trees[1])  # every blob byte and filename identical
         self.switch.touch()
         with self.q.locked(): self.add(2)
+        good = retry.encoded(self.q.rows).encode()
+        with self.q.path.open('ab') as f: f.write(b'broken ledger\nnull\n')
         result = subprocess.run([BASH, '-c', prefix + function(new, 'state_save') + '\nstate_save'], env=env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        saved = (self.root / 'merger-retry.jsonl').read_bytes()
+        saved = retry.encoded(retry.read_rows(self.q.path)).encode()
+        quarantine = (self.root / retry.QUARANTINE).read_bytes()
+        self.assertEqual(quarantine, b'broken ledger\nnull\n')
+        (self.root / retry.QUARANTINE).unlink()
         (self.root / 'merger-retry.jsonl').unlink()
         prefix = prefix.replace('1800000000', '1800100000')
         result = subprocess.run([BASH, '-c', prefix + 'END=1800200000\n' + function(new, 'state_load') + '\nstate_load'], env=env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('too old', result.stdout)
         self.assertEqual(saved, (self.root / 'merger-retry.jsonl').read_bytes())
+        self.assertEqual(quarantine, (self.root / retry.QUARANTINE).read_bytes())
+        self.q.load()
+        # A corrupt blob on cold takeover must not stop startup, even when no
+        # valid rows remain. Git is stubbed only for this optional saved blob.
+        for blob in (saved + b'bad saved row\n', b'bad saved row\n'):
+            poison = self.root / 'poison'; poison.write_bytes(blob)
+            (self.root / 'merger-retry.jsonl').unlink(missing_ok=True)
+            shim = 'git() { if [[ $3 == show && $4 == *:merger-retry.jsonl ]]; then cat "$ROOT/poison"; else command git "$@"; fi; }\n'
+            result = subprocess.run([BASH, '-c', prefix + shim + 'END=1800200000\n' + function(new, 'state_load') + '\nstate_load'],
+                                    env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('too old', result.stdout)
+            self.assertEqual(retry.read_rows(self.q.path), self.q.rows if blob.startswith(saved) else {})
 
     def census(self):
         out = self.root / 'census'; out.mkdir(exist_ok=True)
@@ -536,7 +569,7 @@ date() { if [[ $* == '-u +%s' ]]; then echo 1800000000; else command date "$@"; 
 
     def test_non_batch_wait_rows_without_queued_at_never_break_census(self):
         for pr, reason, attempt, status in (
-                (335767, REASON, 1, 'memory-held'), (13, 'out of memory', 1, 'memory-held'),
+                (16, 'out of memory', 1, 'memory-held'), (13, 'out of memory', 1, 'memory-held'),
                 (14, REASON, 3, 'exhausted'), (15, 'deterministically broken', 1, 'human')):
             r = self.q.add(pr, HEAD, FILE, '91', attempt, 'fault', reason)
             self.assertEqual(r['status'], status)
@@ -1139,7 +1172,7 @@ gh() {
         source = (REPO / 'tools/merger_loop.sh').read_text()
         (self.root / 'spool').mkdir()
         raw = f'91\t\t1\turl\tdate\tstartup_failure\t\n92\t{HEAD}\t1\turl\tdate\tsuccess\tcheck-proof #12\n'
-        self.q.path.write_text('broken ledger\n')
+        self.q.path.mkdir()  # simulate a genuine persistence failure
         script = 'set -euo pipefail\nSPOOL="$ROOT/spool"\n' + function(source, 'spool') + '\nspool\n'
         result = subprocess.run([BASH, '-c', script], input=raw, env=dict(os.environ, ROOT=str(self.root)),
                                 text=True, capture_output=True)
@@ -1148,11 +1181,241 @@ gh() {
         deferred = list(self.root.glob('retry-ingest.*'))
         self.assertEqual([p.read_text() for p in deferred], [raw])
         # Replay captures startup discovery before removing the deferred file.
+        self.q.path.rmdir()
         self.q.path.write_text('')
         result = subprocess.run([sys.executable, '-I', str(REPO / 'tools/merger_retry.py'), 'ingest', str(deferred[0])],
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('discover:91.1', retry.read_rows(self.q.path))
+
+    def test_corrupt_ledger_keeps_good_rows_and_logs_each_bad_line_once(self):
+        r = self.add()
+        good = retry.encoded(self.q.rows).encode()
+        another = self.q.add(13, HEAD, FILE, '92', 1, 'startup')
+        corrupt = [b'{', b'null', b'[]', b'"text"', b'123', b'{}', b'\xff', b'[' * 2000,
+                   json.dumps(dict(r, due='bad')).encode(),
+                   json.dumps(dict(r, attempts=True)).encode(),
+                   json.dumps(dict(r, links={})).encode()]
+        self.q.path.write_bytes(good + b'\n'.join(corrupt) + b'\n' + good +
+                                retry.encoded({another['key']: another}).encode())
+        dest = self.root / 'snapshot'; dest.mkdir()
+        for index in range(2):
+            result = subprocess.run([sys.executable, '-I', str(REPO / 'tools/merger_retry.py'), 'snapshot', str(dest)],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr.count('skipped bad line'), len(corrupt) + 1 if index == 0 else 0)
+            expected = {k: dict(v, needs_reconciliation=True) for k, v in self.q.rows.items()}
+            self.assertEqual(retry.read_rows(dest / self.q.path.name), expected)
+            self.assertEqual((dest / retry.QUARANTINE).read_bytes(), b'\n'.join(corrupt) + b'\n' + good)
+        self.q.load(); self.q.rows[r['key']]['attempts'] = 2; self.q.commit()
+        self.assertEqual(len(retry.read_rows(self.q.path)), 2)
+        self.assertNotIn(b'bad', self.q.path.read_bytes())
+
+    def test_prepare_timeout_defers_across_restart_and_visits_other_target(self):
+        r = self.add(); self.due()
+        other = self.q.add(13, HEAD, FILE, '92', 1, 'fault', REASON)
+        self.due()
+        self.q.path.write_text(retry.encoded(self.q.rows))
+        self.q.load()
+        before = copy.deepcopy(self.q.rows)
+        with patch.object(self.q, 'api', side_effect=retry.BudgetExpired('budget')) as api:
+            self.assertEqual(self.q.prepare(), '')
+        self.assertEqual(api.call_count, 1)
+        expected = dict(before[r['key']], poll_after=self.q.now + retry.POLL, note='budget')
+        self.assertEqual(self.q.rows[r['key']], expected)
+        self.assertEqual(self.q.rows[other['key']], before[other['key']])
+        self.q.commit()
+        q = Fixture(self.root); q.load(); q.now = self.q.now + 60
+        q.run['id'] = 92
+        self.assertEqual(q.prepare(), other['key'])
+        self.assertFalse(any(c[0] == 'pulls/12' for c in q.calls))
+        self.assertEqual(q.rows[r['key']], expected)
+
+    def test_discovery_timeout_defers_across_restart_and_visits_other_target(self):
+        incoming = self.root / 'incoming'
+        incoming.write_text('91\t\t1\tu\td\tstartup_failure\t\n92\t\t1\tu\td\tstartup_failure\t\n')
+        self.q.ingest(incoming)
+        active = self.q.add(13, HEAD, FILE, '93', 1, 'fault', REASON)
+        self.due()
+        self.q.path.write_text(retry.encoded(self.q.rows)); self.q.load()
+        with patch.object(self.q, 'discover', side_effect=retry.BudgetExpired('slow discovery')):
+            self.assertEqual(self.q.prepare(), '')
+        self.q.commit()
+        q = Fixture(self.root); q.load(); q.now = self.q.now + 60; q.run['id'] = 93
+        with patch.object(q, 'discover') as discover:
+            self.assertEqual(q.prepare(), active['key'])
+        self.assertEqual(discover.call_args.args[0], '92')
+        self.assertEqual(discover.call_count, 1)
+        self.assertEqual(q.rows['discover:91.1']['poll_after'], self.q.now + retry.POLL)
+        self.assertEqual(q.rows['discover:92.1']['status'], 'discovered')
+
+    def test_quarantined_target_survives_snapshot_and_rediscovery_fails_closed(self):
+        r = self.add(kind='startup')
+        raw = json.dumps(dict(r, due='garbled')).encode() + b'\n'
+        marker = dict(key='discover:91.1', discovery=True, run='91', head=HEAD, observed=1,
+                      status='discovered', due=self.q.now, failures=0)
+        self.q.path.write_bytes(raw + retry.encoded({marker['key']: marker}).encode())
+        dest = self.root / 'snapshot'; dest.mkdir()
+        cli = [sys.executable, '-I', str(REPO / 'tools/merger_retry.py')]
+        result = subprocess.run(cli + ['snapshot', str(dest)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((dest / retry.QUARANTINE).read_bytes(), raw)
+        saved = retry.read_rows(dest / self.q.path.name)
+        self.assertEqual(saved[marker['key']]['status'], 'discovery')
+        self.assertTrue(saved[marker['key']]['needs_reconciliation'])
+        self.q.path.unlink(); (self.root / retry.QUARANTINE).unlink()
+        result = subprocess.run(cli + ['restore', str(dest / self.q.path.name)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.q.load(); self.q.run['conclusion'] = 'startup_failure'
+        self.assertEqual(self.q.prepare(), '')
+        self.q.commit()
+        rebuilt = self.q.rows[r['key']]
+        self.assertEqual(rebuilt['status'], 'human')
+        self.assertTrue(rebuilt['needs_reconciliation'])
+        self.assertEqual(self.q.rows[marker['key']]['status'], 'discovered')
+        self.assertTrue(self.q.managed('91', HEAD))
+        self.assertEqual((self.root / retry.QUARANTINE).read_bytes(), raw)
+        for command in (['run-managed', '91', HEAD], ['artifact', '91', '1', HEAD]):
+            result = subprocess.run(cli + command, capture_output=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(b'quarantined', result.stderr)
+        unrelated = subprocess.run(cli + ['run-managed', '99', 'b' * 40], capture_output=True)
+        self.assertEqual(unrelated.returncode, 1, unrelated.stderr)
+        self.assertFalse(self.q.posts())
+
+    def test_quarantine_write_failure_does_not_return_partial_ledger(self):
+        self.add(); self.q.path.write_text(retry.encoded(self.q.rows) + 'broken\n')
+        before = self.q.path.read_bytes()
+        with patch.object(retry, 'atomic', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                self.q.load()
+        self.assertEqual(self.q.path.read_bytes(), before)
+
+    def test_unterminated_rejected_line_is_quarantined_only_once(self):
+        self.q.path.write_bytes(b'\xff')
+        for _ in range(3):
+            self.q.load()
+            self.assertEqual((self.root / retry.QUARANTINE).read_bytes(), b'\xff\n')
+
+    def test_quarantined_missing_target_cannot_fall_back_to_ordinary_batch(self):
+        r = self.add(kind='startup')
+        self.q.path.write_text(json.dumps(dict(r, due='bad')) + '\n')
+        candidates = {('12', HEAD), ('13', 'b' * 40)}
+        first, blocked = retry.batch_candidates(self.root, self.q.base, self.q.now, candidates)
+        self.assertEqual(first, {})
+        self.assertEqual(blocked, {('12', HEAD)})
+        with self.assertRaisesRegex(retry.APIError, 'quarantined'):
+            retry.batch_row(self.root, 12, HEAD)
+        # A surviving row is also barred from reservations and result replay.
+        self.q.path.write_text(retry.encoded(self.q.rows))
+        saved = retry.read_rows(self.q.path)[r['key']]
+        verdict = dict(pr=12, head=HEAD, retry=dict(parent=r['key'], attempt=1, run='201'))
+        self.assertFalse(retry.matching_batch_result(saved, verdict))
+        retry.reserve_batch(self.root, self.q.base, [('12', HEAD, HEAD, FILE)], 1, self.q.now, '201')
+        self.assertEqual(retry.reservation_rows(self.root), {})
+        # Unidentifiable corruption conservatively blocks every candidate.
+        with self.q.path.open('ab') as ledger:
+            ledger.write(b'\xff\n')
+        first, blocked = retry.batch_candidates(self.root, self.q.base, self.q.now, candidates)
+        self.assertEqual(first, {})
+        self.assertEqual(blocked, candidates)
+
+    def test_post_requires_minimum_budget_for_reruns_and_comments(self):
+        for remaining in (0, 0.25, 1.499):
+            with self.subTest(remaining=remaining):
+                q = retry.Retry(self.root); q.deadline = 100 + remaining
+                with patch.object(retry.time, 'monotonic', return_value=100), \
+                        patch.object(retry.subprocess, 'Popen') as popen:
+                    with self.assertRaises(retry.BudgetExpired):
+                        q.api('example', 'POST')
+                    popen.assert_not_called()
+        for comment in (False, True):
+            q = Fixture(self.root)
+            r = q.add(12, HEAD, FILE, '91', 3 if comment else 1, 'fault', REASON)
+            (q.base / '.github/merger-retry-comment').touch()
+            q.now = r['due']; key = q.prepare()
+            q.deadline = time.monotonic() + 1
+            q.submit(key)
+            self.assertFalse(q.posts())
+            self.assertNotIn('intent', r)
+            self.assertNotIn('pending_at', r)
+            self.assertNotIn('comment', r)
+            self.assertEqual(r['status'], 'exhausted' if comment else 'waiting')
+            self.assertFalse(self.gate.exists())
+
+    def test_expired_submit_is_unposted_and_retryable_next_tick(self):
+        r = self.add(); self.due(); key = self.q.prepare()
+        with patch.object(self.q, 'api', side_effect=retry.BudgetExpired('budget')):
+            self.q.submit(key)
+        self.assertEqual((r['status'], r['attempts']), ('waiting', 1))
+        self.assertNotIn('intent', r)
+        self.assertEqual(r['poll_after'], self.q.now + 60)
+        self.assertFalse(self.q.posts())
+        # Expiry immediately after the durable claim is also known not to
+        # have sent a request; real POST timeouts remain ambiguous elsewhere.
+        self.q.now = r['poll_after']; key = self.q.prepare()
+        original = self.q.api
+        def api(endpoint, method='GET', body=None):
+            if method == 'POST':
+                raise retry.BudgetExpired('budget')
+            return original(endpoint, method, body)
+        with patch.object(self.q, 'api', side_effect=api):
+            self.q.submit(key)
+        self.assertEqual((r['status'], r['attempts']), ('waiting', 1))
+        self.assertNotIn('pending_at', r)
+        self.assertFalse(self.q.posts())
+
+    def test_api_deadline_kills_shell_children_and_bounds_shared_tick(self):
+        # An inherited pipe held by a grandchild used to defeat shell timeout.
+        binary = self.root / 'slow-gh'
+        binary.write_text('#!/bin/sh\nsleep 30 &\nwait\n')
+        binary.chmod(0o755)
+        start = time.monotonic()
+        with patch.dict(os.environ, GH_BIN=str(binary)), patch.object(retry, 'API_TIMEOUT', 0.2):
+            q = retry.Retry(self.root)
+            with self.assertRaisesRegex(retry.APIError, 'ambiguous timeout'):
+                q.api('example', 'POST')
+        self.assertLess(time.monotonic() - start, 2)
+        deadline = time.monotonic() + 0.25
+        with patch.dict(os.environ, OMA_RETRY_DEADLINE=str(deadline)), \
+                patch.object(retry.subprocess, 'Popen') as popen:
+            for _ in range(3):
+                self.assertLessEqual(retry.Retry(self.root).deadline, deadline)
+            with patch.object(retry.time, 'monotonic', return_value=deadline + 1):
+                with self.assertRaises(retry.BudgetExpired):
+                    retry.Retry(self.root).api('example')
+            popen.assert_not_called()
+        self.assertLessEqual(retry.Retry(self.root).deadline - time.monotonic(), 3)
+
+    def test_slow_api_tick_is_bounded_and_retries_without_spending_attempts(self):
+        r = self.add(); r['due'] = int(time.time()) - 1
+        self.q.path.write_text(retry.encoded(self.q.rows))
+        script = '''set -euo pipefail
+gh() { sleep 30; }; export -f gh
+source "$ROOT/base/tools/merger_retry.sh"
+state_save() { echo unexpected-save; return 1; }
+merger_retry_tick
+'''
+        start = time.monotonic()
+        result = subprocess.run([BASH, '-c', script], env=dict(os.environ, ROOT=str(self.root)),
+                                capture_output=True, text=True, timeout=6)
+        self.assertLess(time.monotonic() - start, 4)
+        self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+        saved = retry.read_rows(self.q.path)[r['key']]
+        self.assertEqual((saved['status'], saved['attempts']), (r['status'], r['attempts']))
+        self.assertGreater(saved['poll_after'], int(time.time()))
+        self.assertEqual(saved['note'], 'retry read timed out; retry next tick')
+        self.assertEqual((self.root / 'watch.txt').read_text(), '')
+
+    def test_busy_ledger_lock_defers_without_waiting(self):
+        import fcntl
+        with (self.root / 'merger-retry.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            start = time.monotonic()
+            with self.assertRaisesRegex(retry.APIError, 'busy'):
+                with self.q.locked():
+                    self.fail('lock acquired')
+            self.assertLess(time.monotonic() - start, 1)
 
     def test_network_readers_leave_ledger_unlocked_and_readonly(self):
         self.add(); self.q.path.write_text(retry.encoded(self.q.rows))

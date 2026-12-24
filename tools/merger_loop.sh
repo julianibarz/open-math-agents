@@ -690,7 +690,7 @@ for line in sys.stdin.buffer:
   local RETRY_STATE=()
   if [[ -f "$ROOT/base/.github/merger-retry" ]]; then
     OMA_RETRY_ROOT="$ROOT" python3 -I "$ROOT/base/tools/merger_retry.py" snapshot "$D" || return 1
-    RETRY_STATE=(merger-retry.jsonl)
+    RETRY_STATE=(merger-retry.jsonl merger-retry-quarantine.jsonl)
   fi
   T=$(for F in queue.tsv publications.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv credit-intents.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}" "${VOTE_STATE[@]}" "${FINAL_CURSOR[@]}" "${RETRY_STATE[@]}"; do
         printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 1
@@ -721,13 +721,17 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   [[ $S =~ ^[1-9][0-9]{0,9}$ ]] || return 1
   # Retry budgets/uncertain requests never expire with the general 12-hour queue.
   if [[ -f "$ROOT/base/.github/merger-retry" ]]; then
-    local retry_tmp
+    local retry_tmp retry_quarantine
     retry_tmp=$(mktemp "$ROOT/retry-load.XXXXXXXX") || return 1
+    retry_quarantine=$(mktemp "$ROOT/retry-quarantine.XXXXXXXX") || return 1
+    if $G cat-file -e "$ref:merger-retry-quarantine.jsonl" 2>/dev/null; then
+      $G show "$ref:merger-retry-quarantine.jsonl" > "$retry_quarantine" || return 1
+    fi
     if $G cat-file -e "$ref:merger-retry.jsonl" 2>/dev/null; then
       $G show "$ref:merger-retry.jsonl" > "$retry_tmp" || return 1
-      OMA_RETRY_ROOT="$ROOT" python3 -I "$ROOT/base/tools/merger_retry.py" restore "$retry_tmp" || return 1
+      OMA_RETRY_ROOT="$ROOT" python3 -I "$ROOT/base/tools/merger_retry.py" restore "$retry_tmp" "$retry_quarantine" || return 1
     fi
-    rm -f "$retry_tmp"
+    rm -f "$retry_tmp" "$retry_quarantine"
   fi
   [ $(( $(date -u +%s) - S )) -lt 43200 ] || { echo "merger: saved state too old, ignored"; return 0; }
   D=$(mktemp -d "$ROOT/state-load.XXXXXXXX") || return 1

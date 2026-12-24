@@ -4,15 +4,20 @@
 Only the merger dispatcher submits reruns. Workers report results, and batch census
 consumes batch_wait rows. Intent must be checkpointed before `submit`; an ambiguous
 POST is reconciled by run_attempt, never blindly sent a second time.
+Optional .github/merger-retry-seed rows are PR HEAD RUN (whitespace separated,
+with # comments); absent means no seeds. Holds use failure evidence and the
+existing merger_hold.txt configuration, never built-in PR numbers.
 """
 import contextlib
 import copy
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,8 +28,11 @@ FILE = re.compile(r"(?:proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean")
 MEMORY = re.compile(r"out.of.memory|memory|oom|bad_alloc|allocation failed|exit (?:code )?137", re.I)
 TRANSIENT = re.compile(r"timeout|timed out|download|HTTP (?:429|5\d\d)|connection|network|runner|rate.limit|unavailable|EOF", re.I)
 TERMINAL = {"exhausted", "memory-held", "human", "settled", "stale", "superseded"}
-SEED = (333258, "e30c8689878adb25e82e46a831bf49f7d25af9ab", "50898291927")
+COMMAND_BUDGET = 3
+API_TIMEOUT = 2
+POST_MIN_BUDGET = 1.5
 POLL = 300
+QUARANTINE = "merger-retry-quarantine.jsonl"
 # Legacy censuses have no reservation owner or only a boolean result marker.
 # Their maximum job lifetime is census (50 minutes) plus checker (90 minutes);
 # never reserve a missing result forever.
@@ -35,25 +43,126 @@ def enabled(base):
     return (Path(base) / ".github/merger-retry").is_file()
 
 
-def read_rows(path):
+def warn_bad_line(path, number, raw):
+    """One warning per distinct bad line, including across short-lived CLI calls."""
+    digest = hashlib.sha256(raw).hexdigest()
+    marker = Path(path).parent / (".retry-bad-" + digest)
     try:
-        lines = Path(path).read_text().splitlines()
-    except FileNotFoundError:
-        return {}
-    rows = {}
-    for line in lines:
-        r = json.loads(line)
-        if r.get("discovery") is True:
-            assert re.fullmatch(r"[1-9][0-9]*", r["run"]) and isinstance(r["observed"], int) and r["observed"] > 0
-            assert r["key"] == f"discover:{r['run']}.{r['observed']}" and r["key"] not in rows
-            rows[r["key"]] = r
-            continue
-        assert isinstance(r, dict) and isinstance(r["pr"], int) and r["pr"] > 0
-        assert HEAD.fullmatch(r["head"]) and FILE.fullmatch(r["file"])
-        assert isinstance(r["attempts"], int) and r["attempts"] >= 0
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+    except FileExistsError:
+        return
+    except OSError:
+        # Diagnostics must never turn corrupt optional state into an outage.
+        pass
+    print(f"merger retry: skipped bad line {number} in {path}", file=sys.stderr)
+
+
+def valid_row(r):
+    assert isinstance(r, dict)
+    assert isinstance(r["run"], str) and re.fullmatch(r"[1-9][0-9]*", r["run"])
+    assert isinstance(r["head"], str)
+    for name in ("observed", "due", "failures"):
+        assert type(r[name]) is int and r[name] >= 0
+    for name in ("poll_after", "watch_after", "pending_at", "completed_at", "queued_at",
+                 "read_failures", "watch_ready", "awaiting_result"):
+        if name in r:
+            assert type(r[name]) is int and r[name] >= 0
+    assert isinstance(r["status"], str)
+    if r.get("discovery") is True:
+        assert r["observed"] > 0
+        assert r["key"] == f"discover:{r['run']}.{r['observed']}"
+        assert r["status"] in {"discovery", "discovered", "human"}
+        if "seed_pr" in r:
+            assert type(r["seed_pr"]) is int and r["seed_pr"] > 0 and HEAD.fullmatch(r["head"])
+    else:
+        assert type(r["pr"]) is int and r["pr"] > 0
+        assert HEAD.fullmatch(r["head"]) and isinstance(r["file"], str) and FILE.fullmatch(r["file"])
+        assert type(r["attempts"]) is int and r["attempts"] >= 0
         assert r["key"] == target(r["pr"], r["head"], r["file"])
-        assert r["key"] not in rows
+        assert r["status"] in TERMINAL | {"waiting", "batch_wait", "pending", "result_wait"}
+        for name in ("links", "seen"):
+            assert isinstance(r[name], list) and all(isinstance(x, str) for x in r[name])
+
+
+def quarantine_lines(path, rejected=()):
+    """Keep rejected raw lines before any ledger rewrite, including duplicates.
+
+    A separate short lock serializes readers that find corruption concurrently.
+    Failure to preserve evidence must fail closed, not return a partial ledger.
+    """
+    path = Path(path).parent / QUARANTINE
+    if not rejected:
+        return path.read_bytes().splitlines(keepends=True) if path.exists() else []
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lines = path.read_bytes().splitlines(keepends=True) if path.exists() else []
+        for line in rejected:
+            if not line.endswith(b"\n"):
+                line += b"\n"
+            if line not in lines:
+                lines.append(line)
+        atomic(path, b"".join(line if line.endswith(b"\n") else line + b"\n" for line in lines))
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return lines
+
+
+def quarantine_matches(lines, *, run=None, head=None, pr=None):
+    for raw in lines:
+        try:
+            row = json.loads(raw)
+        except (ValueError, RecursionError):
+            row = None
+        if not isinstance(row, dict):
+            return True  # Unknown identity: never assume the caller is unrelated.
+        saved_run = str(row.get("run", ""))
+        saved_head = row.get("head")
+        saved_pr = row.get("pr", row.get("seed_pr"))
+        known_run = re.fullmatch(r"[1-9][0-9]*", saved_run)
+        known_head = isinstance(saved_head, str) and HEAD.fullmatch(saved_head)
+        known_pr = type(saved_pr) is int and saved_pr > 0
+        if not (known_run or known_head or known_pr):
+            return True
+        if ((run is not None and known_run and str(run) == saved_run)
+                or (head is not None and known_head and head == saved_head)
+                or (pr is not None and known_pr and pr == saved_pr and not known_head)):
+            return True
+        # The caller cannot exclude a record identified only by PR.
+        if pr is None and not (known_run or known_head):
+            return True
+    return False
+
+
+def read_rows(path):
+    rows = {}
+    rejected = []
+    try:
+        lines = Path(path).read_bytes().splitlines(keepends=True)
+    except FileNotFoundError:
+        lines = []
+    for number, line in enumerate(lines, 1):
+        try:
+            r = json.loads(line)
+            valid_row(r)
+            assert r["key"] not in rows
+        except (ValueError, KeyError, TypeError, AssertionError, RecursionError):
+            warn_bad_line(path, number, line)
+            rejected.append(line)
+            continue
         rows[r["key"]] = r
+    quarantine = quarantine_lines(path, rejected)
+    for r in rows.values():
+        if quarantine_matches(quarantine, run=r["run"], head=r["head"], pr=r.get("pr")):
+            r["needs_reconciliation"] = True
+            if r.get("discovery") and r["status"] == "discovered" and not any(
+                    not t.get("discovery") and t["run"] == r["run"] for t in rows.values()):
+                # A completed marker must not hide a lost active target.
+                r.update(status="discovery", due=0)
+                r.pop("poll_after", None)
     return rows
 
 
@@ -65,7 +174,7 @@ def atomic(path, value):
     path = Path(path)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".retry-")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "wb" if isinstance(value, bytes) else "w") as f:
             f.write(value)
             f.flush()
             os.fsync(f.fileno())
@@ -83,6 +192,10 @@ class APIError(Exception):
     pass
 
 
+class BudgetExpired(APIError):
+    pass
+
+
 class Retry:
     def __init__(self, root, now=None):
         self.root = Path(root)
@@ -90,14 +203,18 @@ class Retry:
         self.path = self.root / "merger-retry.jsonl"
         self.now = int(time.time()) if now is None else now
         self.rows = {}
-        self.deadline = time.monotonic() + 55
+        self.deadline = min(time.monotonic() + COMMAND_BUDGET,
+                            float(os.environ.get("OMA_RETRY_DEADLINE", "inf")))
         self.original = None
         self.lock_depth = 0
 
     @contextlib.contextmanager
     def locked(self):
         with (self.root / "merger-retry.lock").open("a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise APIError("retry ledger busy; retry next tick") from error
             self.rows = read_rows(self.path)
             before = encoded(self.rows)
             self.lock_depth += 1
@@ -130,7 +247,8 @@ class Retry:
         return applied
 
     def managed(self, run_id, head):
-        return any(not r.get("discovery") and r["run"] == str(run_id) and r["head"] == head
+        return quarantine_matches(quarantine_lines(self.path), run=run_id, head=head) or any(
+                   not r.get("discovery") and r["run"] == str(run_id) and r["head"] == head
                    for r in self.rows.values())
 
     def api(self, endpoint, method="GET", body=None):
@@ -150,14 +268,26 @@ class Retry:
             cmd = [env.get("BASH", "bash"), "-c", 'gh "$@"', "_", *args]
         try:
             remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                raise APIError("retry tick read deadline")
-            p = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=min(90, remaining))
+            if remaining <= 0 or (method == "POST" and remaining < POST_MIN_BUDGET):
+                raise BudgetExpired("retry tick budget; retry next tick")
+            # Kill the wrapper AND its gh children: killing only the shell can
+            # leave captured pipes open and defeat communicate's timeout.
+            with subprocess.Popen(cmd, env=env, text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, start_new_session=True) as p:
+                try:
+                    stdout, stderr = p.communicate(timeout=min(API_TIMEOUT, remaining))
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(p.pid, signal.SIGKILL)
+                    p.communicate()
+                    raise
         except subprocess.TimeoutExpired as e:
+            if method == "GET":
+                raise BudgetExpired("retry read timed out; retry next tick") from e
             raise APIError("ambiguous timeout") from e
         if p.returncode:
-            raise APIError(p.stderr[-500:])
-        return json.loads(p.stdout) if p.stdout.strip() else None
+            raise APIError(stderr[-500:])
+        return json.loads(stdout) if stdout.strip() else None
 
     def paged(self, endpoint, field=None):
         rows = []
@@ -181,6 +311,9 @@ class Retry:
             r = dict(key=key, pr=int(pr), head=head, file=file, run=str(run), observed=0,
                      attempts=0, due=self.now, status="waiting", failures=0, links=[], seen=[])
             self.rows[key] = r
+        if quarantine_matches(quarantine_lines(self.path), run=run, head=head, pr=int(pr)):
+            r.update(needs_reconciliation=True, status="human", note="quarantined retry requires reconciliation")
+            return r
         # A delivery timeout stops submissions, but must not discard the result
         # of the exact execution we were waiting for. Other human holds stay put.
         awaiting = r.get("awaiting_result")
@@ -229,7 +362,7 @@ class Retry:
         r.pop("completed_at", None)
         r.pop("awaiting_result", None)
         r["note"] = reason[:500]
-        if int(pr) == 335767 or MEMORY.search(reason):
+        if MEMORY.search(reason):
             r["status"] = "memory-held"
         elif r["attempts"] >= 3:
             r["status"] = "exhausted"
@@ -257,16 +390,15 @@ class Retry:
                 kept.append(line)
         return "".join(kept)
 
-    def discover(self, run_id, head="", attempt=None, seed=False):
+    def discover(self, run_id, head="", attempt=None, seed_pr=None):
         run = self.api(f"actions/runs/{run_id}")
         if run.get("path") != ".github/workflows/check-proof.yml" or run.get("conclusion") != "startup_failure":
             return
         if attempt is not None and int(run.get("run_attempt", 0)) != int(attempt):
             return
         prs = {p["number"] for p in run.get("pull_requests", []) if p.get("number")}
-        if seed:
-            prs = {SEED[0]}
-            head = SEED[1]
+        if seed_pr is not None:
+            prs = {seed_pr}
         if not prs:
             for row in (self.root / "open_all.jsonl").read_text().splitlines() if (self.root / "open_all.jsonl").exists() else []:
                 p = json.loads(row)
@@ -278,7 +410,7 @@ class Retry:
         p = self.api(f"pulls/{pr}")
         associated = next((x.get("head", {}).get("sha", "") for x in run.get("pull_requests", [])
                            if x.get("number") == pr), "")
-        expected = SEED[1] if seed else associated or head or run.get("head_sha", "")
+        expected = head if seed_pr is not None else associated or head or run.get("head_sha", "")
         if p.get("state") != "open" or p.get("head", {}).get("sha") != expected:
             return
         files = self.paged(f"pulls/{pr}/files")
@@ -287,6 +419,8 @@ class Retry:
         self.add(pr, expected, files[0]["filename"], run_id, run["run_attempt"], "startup", "check never started; queued for batch checker")
 
     def artifact(self, run_id, attempt, head):
+        if quarantine_matches(quarantine_lines(self.path), run=run_id, head=head):
+            raise APIError("quarantined retry requires reconciliation before artifact consumption")
         if not self.managed(run_id, head):
             return
         run = self.api(f"actions/runs/{run_id}")
@@ -334,6 +468,8 @@ class Retry:
             raise
 
     def _guard(self, r):
+        if r.get("needs_reconciliation"):
+            return False
         if (self.root / "done" / f"pr.{r['pr']}.{r['head']}").exists():
             r["status"] = "settled"
             return False
@@ -373,12 +509,42 @@ class Retry:
         if re.search(r"HTTP (?:401|403)", str(error)) and not re.search(r"rate.limit", str(error), re.I):
             r["status"] = "human"
 
+    def seed(self):
+        # Optional whitespace-separated PR HEAD RUN rows; absent means no seeds.
+        path = self.base / ".github/merger-retry-seed"
+        try:
+            lines = path.read_bytes().splitlines()
+        except FileNotFoundError:
+            return
+        for number, line in enumerate(lines, 1):
+            raw = line.split(b"#", 1)[0].strip()
+            if not raw:
+                continue
+            try:
+                pr, head, run = raw.decode().split()
+                assert re.fullmatch(r"[1-9][0-9]*", pr) and HEAD.fullmatch(head)
+                assert re.fullmatch(r"[1-9][0-9]*", run)
+            except (ValueError, AssertionError):
+                warn_bad_line(path, number, line)
+                continue
+            if any(r.get("pr") == int(pr) and r["head"] == head for r in self.rows.values()):
+                continue
+            key = f"discover:{run}.1"
+            self.rows.setdefault(key, dict(key=key, discovery=True, seed_pr=int(pr), run=run, head=head,
+                                          observed=1, status="discovery", due=self.now, failures=0))
+
     def prepare(self):
         for r in [r for r in self.rows.values() if r.get("discovery") and r["status"] == "discovery"
                   and max(r["due"], r.get("poll_after", 0)) <= self.now][:4]:
+            before = copy.deepcopy(r)
             try:
-                self.discover(r["run"], r["head"], None if r.get("seed") else r["observed"], seed=r.get("seed", False))
+                self.discover(r["run"], r["head"], None if r.get("seed_pr") else r["observed"],
+                              seed_pr=r.get("seed_pr"))
                 r["status"] = "discovered"
+            except BudgetExpired as error:
+                r.clear(); r.update(before)
+                r.update(poll_after=self.now + POLL, note=str(error))
+                return ""
             except APIError as error:
                 self.read_failed(r, error)
         for r in list(self.rows.values()):
@@ -386,13 +552,21 @@ class Retry:
                 continue
             if (self.root / "done" / f"pr.{r['pr']}.{r['head']}").exists():
                 r["status"] = "settled"
-            if r["status"] in TERMINAL - {"exhausted"} or self.now < r.get("poll_after", 0):
+            if (r.get("needs_reconciliation") or r["status"] in TERMINAL - {"exhausted"}
+                    or self.now < r.get("poll_after", 0)):
                 continue
+            if time.monotonic() >= self.deadline:
+                break
+            before = copy.deepcopy(r)
             try:
                 key = self.prepare_row(r)
                 r["read_failures"] = 0
                 if key:
                     return key
+            except BudgetExpired as error:
+                r.clear(); r.update(before)
+                r.update(poll_after=self.now + POLL, note=str(error))
+                break
             except APIError as error:
                 self.read_failed(r, error)
         return ""
@@ -476,7 +650,8 @@ class Retry:
     def claim(self, r):
         # Persist the one-shot claim only after network guards, then release the
         # lock before POST. A concurrent result or settlement invalidates it.
-        if self.held(r) or (self.root / "done" / f"pr.{r['pr']}.{r['head']}").exists():
+        if (self.deadline - time.monotonic() < POST_MIN_BUDGET or r.get("needs_reconciliation")
+                or self.held(r) or (self.root / "done" / f"pr.{r['pr']}.{r['head']}").exists()):
             self.unposted(r)
             return False
         r.pop("intent", None)
@@ -507,6 +682,9 @@ class Retry:
                 try:
                     self.api(f"issues/{r['pr']}/comments", "POST", body)
                     r["comment"] = "sent"
+                except BudgetExpired:
+                    r.pop("comment", None)
+                    r["poll_after"] = self.now + 60
                 except APIError:
                     r["comment"] = "uncertain"
                 return
@@ -523,11 +701,19 @@ class Retry:
             # No POST was attempted: a hold or read refusal cannot strand an
             # unsubmitted request in the ambiguous-request state.
             self.unposted(r)
-            self.read_failed(r, error)
+            if isinstance(error, BudgetExpired):
+                r["poll_after"] = self.now + 60
+            else:
+                self.read_failed(r, error)
             return
         gate = Path(os.environ.get("OMA_RERUN_GATE", "/tmp/oma-rerun-gate"))
         with Path(str(gate) + ".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.unposted(r)
+                r["poll_after"] = self.now + 60
+                return
             try:
                 last = int(gate.read_text())
             except (FileNotFoundError, ValueError):
@@ -542,6 +728,10 @@ class Retry:
             atomic(gate, str(self.now))
         try:
             self.api(f"actions/runs/{r['run']}/rerun", "POST")
+        except BudgetExpired:
+            # No subprocess was started, so this is safe to retry.
+            r.update(status="waiting", poll_after=self.now + 60)
+            r.pop("pending_at", None)
         except APIError as error:
             r["failures"] += 1
             r["note"] = str(error)
@@ -571,7 +761,8 @@ def matching_batch_result(r, verdict):
     if not isinstance(verdict, dict):
         return False
     payload = verdict.get("retry") or {}
-    return (r is not None and r.get("status") == "batch_wait" and isinstance(payload, dict)
+    return (r is not None and not r.get("needs_reconciliation")
+            and r.get("status") == "batch_wait" and isinstance(payload, dict)
             and payload.get("parent") == r["key"] and verdict.get("pr") == r["pr"]
             and verdict.get("head") == r["head"] and payload.get("attempt") == r["attempts"] + 1
             and re.fullmatch(r"[1-9][0-9]*", str(payload.get("run", ""))) is not None)
@@ -598,7 +789,7 @@ def reserve_batch(out, base, selected, jobs, now, run):
     for index, (pr, head, _, file) in enumerate(selected):
         key = target(int(pr), head, file)
         r = ledger.get(key)
-        if r and r["status"] == "batch_wait":
+        if r and not r.get("needs_reconciliation") and r["status"] == "batch_wait":
             reservations[key] = dict(key=key, run=run, shard=index % jobs, at=now,
                                      attempt=r["attempts"] + 1)
     atomic(Path(out) / "retry-batches.jsonl", encoded(reservations))
@@ -723,7 +914,7 @@ def reconcile_batches(q, out, previous):
         atomic(verdicts, "".join(json.dumps(v, ensure_ascii=False) + "\n" for v in published))
 
 
-def batch_candidates(out, base, now):
+def batch_candidates(out, base, now, candidates=()):
     """Exact-head priorities plus managed heads to exclude from the normal backlog.
     Live owners and unconsumed results reserve a head; tried.tsv alone does not.
     """
@@ -737,12 +928,14 @@ def batch_candidates(out, base, now):
     for l in tried_path.read_text().splitlines() if tried_path.exists() else []:
         p, h, _, t = l.split()
         tried[p, h] = int(t)
-    first, blocked = {}, set()
+    quarantine = quarantine_lines(Path(out) / "merger-retry.jsonl")
+    first, blocked = {}, {key for key in candidates
+                          if quarantine_matches(quarantine, pr=int(key[0]), head=key[1])}
     for r in rows.values():
         if r.get("discovery"):
             continue
         key = str(r["pr"]), r["head"]
-        if r.get("status") != "batch_wait":
+        if r.get("needs_reconciliation") or r.get("status") != "batch_wait":
             blocked.add(key)
             continue
         hold_file = Path(base) / "tools/merger_hold.txt"
@@ -766,7 +959,11 @@ def batch_candidates(out, base, now):
 
 
 def batch_row(out, pr, head):
-    for r in read_rows(Path(out) / "merger-retry.jsonl").values():
+    path = Path(out) / "merger-retry.jsonl"
+    rows = read_rows(path)
+    if quarantine_matches(quarantine_lines(path), pr=int(pr), head=head):
+        raise APIError("quarantined retry requires reconciliation")
+    for r in rows.values():
         if r.get("pr") == int(pr) and r["head"] == head:
             return r
     return None
@@ -808,7 +1005,11 @@ def main():
             kept = q.ingest(args[0])
         atomic(args[0], kept)
     elif cmd == "restore":
+        if len(args) > 1:
+            quarantine_lines(q.path, Path(args[1]).read_bytes().splitlines(keepends=True))
+        quarantine_lines(q.path, quarantine_lines(args[0]))
         restored = read_rows(args[0])
+        quarantine_lines(q.path, quarantine_lines(args[0]))
         with q.locked():
             q.rows = restored
     elif cmd in {"cancel", "watch"}:
@@ -820,8 +1021,11 @@ def main():
     else:
         q.load()
         if cmd == "snapshot":
+            atomic(Path(args[0]) / QUARANTINE, b"".join(quarantine_lines(q.path)))
             atomic(Path(args[0]) / q.path.name, encoded(q.rows))
         elif cmd == "run-managed":
+            if quarantine_matches(quarantine_lines(q.path), run=args[0], head=args[1]):
+                raise APIError("quarantined retry requires reconciliation")
             return 0 if q.managed(*args) else 1
         elif cmd == "batch-pending":
             # A cold row has no artifact/payload yet. Its exact head and check
@@ -837,10 +1041,7 @@ def main():
             q.discover(*args)
             q.commit()
         elif cmd == "prepare":
-            if not any(r.get("pr") == SEED[0] and r["head"] == SEED[1] for r in q.rows.values()) and not (root / "retry-seeded").exists():
-                key = f"discover:{SEED[2]}.1"
-                q.rows.setdefault(key, dict(key=key, discovery=True, seed=True, run=SEED[2], head=SEED[1],
-                                            observed=1, status="discovery", due=q.now, failures=0))
+            q.seed()
             key = q.prepare()
             committed = q.commit()
             print(key if key in committed else "")
