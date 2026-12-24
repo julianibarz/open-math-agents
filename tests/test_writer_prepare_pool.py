@@ -67,6 +67,32 @@ def sleeping_child(ready_path):
         child.wait()
 
 
+def orphaned_grandchild(ready_path):
+    ready = Path(ready_path)
+    with subprocess.Popen([sys.executable, '-c',
+                           'import os, pathlib, sys, time\n'
+                           'pid = os.fork()\n'
+                           'if pid == 0:\n'
+                           '    time.sleep(60)\n'
+                           'else:\n'
+                           '    pathlib.Path(sys.argv[1]).write_text(str(pid))\n', ready_path]) as leader:
+        leader.wait(timeout=5)
+        assert leader.poll() == 0  # Reap before shutdown, with a live group member.
+    pgid, killpg = leader.pid, os.killpg
+
+    def delayed_group_exit(group, sig):
+        if group == pgid and sig == 0 and ready.with_suffix('.killed').exists() \
+                and not ready.with_suffix('.release').exists():
+            return  # Deterministically model a group still disappearing after SIGKILL.
+        result = killpg(group, sig)
+        if group == pgid and sig == signal.SIGKILL:
+            ready.with_suffix('.killed').touch()
+        return result
+
+    os.killpg = delayed_group_exit
+    return pgid, int(ready.read_text())
+
+
 def serial_reset_until_killed(config_path, ready_path):
     config = json.loads(Path(config_path).read_text())
     pool = writer.PreparePool(config['repo'], 0)
@@ -251,6 +277,48 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         process.join(timeout=5)
         self.assertFalse(process.is_alive())
 
+    def test_reaped_leaders_grandchild_is_killed_and_claim_waits_for_empty_group(self):
+        pool = self.pool(1)
+        self.assertEqual(pool.check(self.main, self.rows[:1]), [True])
+        process, = pool.executor._processes.values()
+        ready = self.root / 'grandchild'
+        pgid, pid = pool.executor.submit(orphaned_grandchild, str(ready)).result(timeout=10)
+        try:
+            self.assertEqual(os.getpgid(pid), pgid)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pgid, 0)  # The leader is already reaped, not merely exited.
+            pool.close()
+            self.until(lambda: ready.with_suffix('.killed').exists(), 5)
+            with (self.root / 'prepare-pool/w0/claim.lock').open('a') as claim:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertTrue(process.is_alive())
+                ready.with_suffix('.release').touch()
+
+                def released():
+                    try:
+                        fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return False
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(pgid, 0)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                    return True
+
+                self.until(released, 5)
+            process.join(timeout=5)
+            self.assertFalse(process.is_alive())
+        finally:
+            ready.with_suffix('.release').touch()
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=5)
+
     def test_serial_slot_claim_is_respected_and_mirror_zero_workers_is_isolated(self):
         pool = self.pool(0)
         slot = self.root / 'prepare-pool/serial/base'
@@ -301,6 +369,36 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         self.assertIsNone(pool.serial_claim)
         self.assertIsNone(pool.serial_slot)
         self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+
+    def test_locked_or_missing_pool_slots_are_repaired_once_and_used(self):
+        for checkout in ('present', 'missing', 'incomplete'):
+            with self.subTest(checkout=checkout):
+                slots = [writer.prepare_worktree(self.repo, self.root / f'prepare-pool/w{i}/base', self.main)
+                         for i in range(2)]
+                for slot in slots:
+                    self.git('worktree', 'lock', '--reason', 'initializing', str(slot))
+                    if checkout == 'missing':
+                        shutil.rmtree(slot)
+                    elif checkout == 'incomplete':
+                        (slot / '.git').unlink()
+                pool, output = self.pool(), io.StringIO()
+                with redirect_stdout(output), patch.object(writer, 'git', wraps=writer.git) as command, \
+                        patch.object(pool, 'serial_check', side_effect=AssertionError('pool must be used')):
+                    self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+                    self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+                operations = [call.args[1:3] for call in command.call_args_list]
+                self.assertEqual(operations.count(('worktree', 'unlock')), 2)
+                self.assertEqual(operations.count(('worktree', 'remove')), 2)
+                self.assertEqual(operations.count(('worktree', 'add')), 2)
+                self.assertEqual(pool.workers, 2)
+                self.assertIsNotNone(pool.executor)
+                self.assertNotIn('checking serially', output.getvalue())
+                for slot in slots:
+                    self.assertIn(str(slot), output.getvalue())
+                    self.assertTrue((slot / '.git').exists())
+                self.assertNotIn('locked', self.git('worktree', 'list', '--porcelain'))
+                pool.close()
+                self.until(self.slots_free, 5)
 
     def test_sigkill_during_serial_reset_keeps_claim_until_git_exits(self):
         config, ready = self.root / 'reset.json', self.root / 'reset-ready'
@@ -453,18 +551,21 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         self.assertIs(pool.serial_claim, claim)
         self.assertFalse(claim.closed)
 
-    def test_owner_eof_never_signals_reaped_child(self):
+    def test_owner_eof_forgets_group_once_observed_gone(self):
         with (self.root / 'claim.lock').open('a') as claim:
             with writer._prepare_processes(claim) as processes:
                 with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
                     child.wait(timeout=5)
-                    with patch.object(os, 'killpg') as kill_group, \
+                    with patch.object(os, 'killpg', wraps=os.killpg) as kill_group, \
                             patch.object(child, 'wait', wraps=child.wait) as reap, \
                             patch.object(os, '_exit', side_effect=SystemExit):
                         with self.assertRaises(SystemExit):
                             writer._pool_watch(Mock(recv_bytes=Mock(side_effect=EOFError)), processes)
-                        kill_group.assert_not_called()
+                        kill_group.assert_called_once_with(child.pid, signal.SIGKILL)
                         reap.assert_called_once_with()
+                        child.kill()
+                        self.assertFalse(child.group_exists())
+                        self.assertEqual(kill_group.call_count, 1)
 
     def test_owner_eof_reaps_and_exits_when_killpg_reports_gone_child(self):
         killpg = os.killpg

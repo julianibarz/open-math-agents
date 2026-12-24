@@ -70,7 +70,7 @@ _PREPARE_GIT = threading.local()
 
 
 def _prepare_git_options():
-    # Only Git in the serial preparation thread inherits its slot claim. A
+    # Only Git in the thread preparing a claimed slot inherits its claim. A
     # concurrent heartbeat/psql child must never keep this flock alive.
     claim = getattr(_PREPARE_GIT, 'claim', None)
     return {'pass_fds': (claim.fileno(),)} if claim is not None else {}
@@ -1831,15 +1831,19 @@ def prepare_worktree(repo, path, main):
     return path
 
 
-def rebuild_prepare_worktree(repo, path, main):
-    """Rebuild once, only while holding this serial slot's claim (including in Git)."""
-    for record in git(repo, 'worktree', 'list', '--porcelain', '-z').split('\0\0'):
-        fields = record.split('\0')
-        if fields[0] != f'worktree {path.resolve()}':
-            continue
-        if any(field == 'locked' or field.startswith('locked ') for field in fields):
-            print(f'durable writer: repairing locked prepare worktree {path}', flush=True)
-            git(repo, 'worktree', 'unlock', str(path), timeout=60)
+def rebuild_prepare_worktree(repo, path, main, *, repair_only=False):
+    """Rebuild once, only while holding this slot's claim (including in Git)."""
+    fields = next((record.split('\0') for record in git(repo, 'worktree', 'list', '--porcelain', '-z').split('\0\0')
+                   if record.split('\0', 1)[0] == f'worktree {path.resolve()}'), [])
+    locked = any(field == 'locked' or field.startswith('locked ') for field in fields)
+    if repair_only and (path / '.git').exists() and not locked:
+        return path
+    if locked or not (path / '.git').exists() and (fields or path.exists()):
+        reason = 'locked' if locked else 'incomplete' if path.exists() else 'missing'
+        print(f'durable writer: repairing {reason} prepare worktree {path}', flush=True)
+    if locked:
+        git(repo, 'worktree', 'unlock', str(path), timeout=60)
+    if fields:
         # prune alone skips locks left by an interrupted worktree add. Remove
         # the exact registration even when its checkout has already vanished.
         # Discard the owned directory first: --force still rejects a partial
@@ -1847,10 +1851,22 @@ def rebuild_prepare_worktree(repo, path, main):
         if path.exists():
             shutil.rmtree(path)
         git(repo, 'worktree', 'remove', '--force', str(path), timeout=60)
-        break
     if path.exists():
         shutil.rmtree(path)
     return prepare_worktree(repo, path, main)
+
+
+def prepare_pool_worktree(repo, path, main):
+    """Repair a pool slot before spawning workers, without touching another owner's slot."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with (path.parent / 'claim.lock').open('a') as claim:
+        fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        previous_claim = getattr(_PREPARE_GIT, 'claim', None)
+        try:
+            _PREPARE_GIT.claim = claim
+            return rebuild_prepare_worktree(repo, path, main, repair_only=True)
+        finally:
+            _PREPARE_GIT.claim = previous_claim
 
 
 def sync_worktree(path, main):
@@ -1908,22 +1924,36 @@ def _prepare_processes(claim):
                 kwargs['pass_fds'] = tuple(set(kwargs.get('pass_fds', ())) | {claim.fileno()})
                 kwargs['start_new_session'] = True
                 super().__init__(*args, **kwargs)
+                self.pgid = self.pid  # start_new_session makes the child its group leader.
                 children.add(self)
 
         def kill(self):
-            if self.poll() is not None:
-                return  # A reaped leader's PID may already belong to another group.
+            if self.pgid is None:
+                return
+            # Reaping the leader does not free its PGID while any group member
+            # survives, so the saved group ID still guards against PID reuse.
             try:
-                os.killpg(self.pid, signal.SIGKILL)
+                os.killpg(self.pgid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
-                pass
+                self.pgid = None
+
+        def group_exists(self):
+            if self.pgid is None:
+                return False
+            try:
+                os.killpg(self.pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                self.pgid = None  # Never signal an ID again after observing it gone.
+                return False
+            return True
 
         def __exit__(self, *args):
             try:
                 return super().__exit__(*args)
             finally:
                 with gate:
-                    children.discard(self)
+                    if not self.group_exists():
+                        children.discard(self)
 
     subprocess.Popen = OwnedProcess
     try:
@@ -1946,6 +1976,8 @@ def _pool_watch(owner, processes):
             child.kill()
         for child in children:
             child.wait()
+        while any(child.group_exists() for child in children):
+            time.sleep(.05)  # A reaped leader alone does not release the slot claim.
         os._exit(0)  # Only now release the claim, even if the main thread is stuck.
 
 
@@ -1962,7 +1994,9 @@ def _pool_init(slots, owner=None):
         if owner is not None:
             _WORKTREE_PROCESSES = _prepare_processes(claim)
             processes = _WORKTREE_PROCESSES.__enter__()
-            threading.Thread(target=_pool_watch, args=(owner, processes), daemon=True).start()
+            # Normal executor shutdown must also wait for group cleanup before
+            # the worker exits and drops its claim, even after its task returned.
+            threading.Thread(target=_pool_watch, args=(owner, processes), daemon=False).start()
         return
     raise RuntimeError('no free prepare worktree')
 
@@ -1984,7 +2018,8 @@ class PreparePool:
 
     def start(self, main):
         base = self.repo.parent / 'prepare-pool'
-        slots = [prepare_worktree(self.repo, base / f'w{i}' / 'base', main) for i in range(self.workers)]
+        prepare = prepare_pool_worktree if self.recover else prepare_worktree
+        slots = [prepare(self.repo, base / f'w{i}' / 'base', main) for i in range(self.workers)]
         # spawn, not fork: the admission thread may hold locks at fork time.
         context = multiprocessing.get_context('spawn')
         if self.recover:
