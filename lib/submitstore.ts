@@ -1873,7 +1873,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const read = async (sql: string, mark: "accepted" | "checked") => {
       let rows: { path: string; seq: number; handle: string; received_at: string }[];
       try { rows = (await this.db.prepare(sql).bind(limit).all<{ path: string; seq: number; handle: string; received_at: string }>()).results; }
-      catch (e) { if (/no such table/i.test(String(e))) return; throw e; }
+      // (no such index: sub_accept_mirror_parked is made by ensureAcceptSchema, which runs before any row is parked)
+      catch (e) { if (/no such table/i.test(String(e)) || (mark === "accepted" && /no such index: sub_accept_mirror_parked/i.test(String(e)))) return; throw e; }
       if (rows.length >= limit) truncated = true;
       for (const x of rows) {
         const h = out.get(x.path);

@@ -698,9 +698,14 @@ export async function acceptUnmirroredExist(db: D1Like, now = Date.now()): Promi
   const at = unmirroredNone.get(db as object);
   if (at !== undefined && now - at < ACCEPT_UNMIRRORED_TTL_MS) return false;
   try {
-    // (a parked row, mirror_state 'parked', is still unmirrored: it keeps the holds on, like a pending one)
-    const r = await db.prepare("SELECT 1 AS x FROM sub_accept WHERE mirror_state IN ('pending', 'parked') LIMIT 1").first<{ x: number }>();
+    const r = await db.prepare("SELECT 1 AS x FROM sub_accept WHERE mirror_state = 'pending' LIMIT 1").first<{ x: number }>();
     if (r) return true;
+    // (a parked row, mirror_state 'parked', is still unmirrored: it keeps the holds on, like a pending one. Read through
+    // its own partial index; no index yet means no row was ever parked: parking runs after ensureAcceptSchema made it)
+    try {
+      const p = await db.prepare("SELECT 1 AS x FROM sub_accept INDEXED BY sub_accept_mirror_parked WHERE mirror_state = 'parked' LIMIT 1").first<{ x: number }>();
+      if (p) return true;
+    } catch (e) { if (!/no such index/i.test(String(e))) throw e; }
   } catch (e) {
     if (!/no such table/i.test(String(e))) return true;
   }
