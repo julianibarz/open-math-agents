@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tools/credit_check.py (credited exactly once, Julian 19 Dec 2026 21:09Z) against a synthetic D1 (SQLite, the real
-sub_accept / sub_accept_double DDL from migrations/submissions 0002 and 0011, the store's sub_queue) and a synthetic
+sub_accept / sub_accept_double migrations and sub_queue / sub_receipts DDL) and a synthetic
 credit store export (the rows tools/credit_check.py awards-sql selects from Supabase). Codex's four cases, which the
 shadow scorecard reported as "agreement", must each come back bad; a clean window must come back clean; a missing award
 whose credit is still pending is reported, not bad; a receipt first evaluated before the window but credited inside it
@@ -23,21 +23,43 @@ def fail(msg):
     print(f"FAIL: {msg}", file=sys.stderr)
 
 
-def d1(path, rows):
-    """rows: (seq, path, would_credit, accepted_at, credit_at or None, state, credit); state None: no sub_queue row"""
+def d1(path, rows, landings=()):
+    """rows: (seq, path, would_credit, accepted_at, credit_at or None, state, credit); state None: no sub_queue row.
+    landings: (seq, path, landed_at, state, credit), with no sub_accept row."""
     con = sqlite3.connect(path)
-    for mig in ("0002_sub_accept.sql", "0011_pr_ledger_c9.sql"):
-        con.executescript(open(os.path.join(ROOT, "migrations", "submissions", mig)).read())
+    for migration in ("0002_sub_accept.sql", "0011_pr_ledger_c9.sql"):
+        with open(os.path.join(ROOT, "migrations", "submissions", migration)) as f:
+            con.executescript(f.read())
+    # The store's CREATE TABLE statements, copied verbatim from ref/submitstore.ts.
+    con.executescript("""CREATE TABLE IF NOT EXISTS sub_receipts (seq INTEGER PRIMARY KEY, received_at TEXT NOT NULL, handle TEXT NOT NULL, path TEXT NOT NULL,
+     git_blob TEXT NOT NULL, sha256 TEXT NOT NULL, submission TEXT NOT NULL, sig_digest TEXT NOT NULL, prev_hash TEXT NOT NULL,
+     entry_hash TEXT NOT NULL);""")
     con.executescript("""CREATE TABLE IF NOT EXISTS sub_queue (seq INTEGER PRIMARY KEY, submission TEXT NOT NULL, state TEXT NOT NULL,
      claim TEXT, claim_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, reason TEXT, landed_sha TEXT, landed_at TEXT,
      credit TEXT, credit_due TEXT, retry_at TEXT, updated_at TEXT NOT NULL);""")
+
+    def receipt(seq, p, at):
+        submission = f"submission-{seq}"
+        con.execute("""INSERT INTO sub_receipts
+          (seq, received_at, handle, path, git_blob, sha256, submission, sig_digest, prev_hash, entry_hash)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (seq, at, "example", p, "%040x" % seq, "%064x" % seq, submission, "0" * 64, "0" * 64, "0" * 64))
+        return submission
+
     for seq, p, wc, at, cat, state, credit in rows:
+        submission = receipt(seq, p, at)
         con.execute("""INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger)
           VALUES (?, ?, ?, ?, ?, ?, ?)""", (seq, p, "%064x" % seq, at, cat or at, wc, wc))
         if cat:
             con.execute("INSERT INTO sub_accept_double (seq, credit_at) VALUES (?, ?)", (seq, cat))
         if state is not None:
-            con.execute("INSERT INTO sub_queue (seq, submission, state, credit, updated_at) VALUES (?, 'sub1', ?, ?, ?)", (seq, state, credit, at))
+            con.execute("INSERT INTO sub_queue (seq, submission, state, credit, landed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (seq, submission, state, credit,
+                         (cat or at) if state == "landed" else None, at))
+    for seq, p, at, state, credit in landings:
+        submission = receipt(seq, p, IN)
+        con.execute("INSERT INTO sub_queue (seq, submission, state, credit, landed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (seq, submission, state, credit, at, IN))
     con.commit()
     con.close()
 
@@ -83,7 +105,7 @@ d1(db, [
     (4, "proofs/nocredit.lean", 1, IN, IN, "landed", "ok"),       # (c) landed, credit 'ok', no award written
     (5, "proofs/pair.lean", 1, IN, IN, "accepted", "ok"),         # (d) two credited receipts for one path
     (6, "proofs/pair.lean", 1, IN, IN, "accepted", "ok"),
-    (7, "proofs/refused.lean", 0, IN, None, "landed", "ok"),      # refused at acceptance: not expected, not checked
+    (7, "proofs/refused.lean", 0, IN, None, "landed", "ok"),      # refused at acceptance, but later landed: checked
 ])
 awards_csv(aw, [
     ("solution:1", "solution", "clean", rcpt(1, "proofs/clean.lean")),
@@ -111,8 +133,8 @@ for name, key in caught.items():
         fail(f"missed {name}")
 if any(r["path"] in ("proofs/clean.lean", "proofs/refused.lean") and r["bad"] for r in rows):
     fail(f"live: a clean row bad: {rows}")
-if any(r["path"] == "proofs/refused.lean" for r in rows):
-    fail("live: a receipt refused at acceptance was checked")
+if not any(r["seq"] == 7 and r["kind"] == "landing" and r["status"] == "ok" for r in rows):
+    fail("live: a receipt refused at acceptance but later landed was not checked as a landing")
 
 # --- a clean window: exit 0 --------------------------------------------------------------------------------------------
 db2, aw2 = os.path.join(tmp, "d1b.sqlite"), os.path.join(tmp, "awb.csv")
@@ -241,7 +263,7 @@ else:
 # --- awards-sql: one read-only SELECT, limited to the expected paths' problems ----------------------------------------
 out = subprocess.run([sys.executable, "-I", TOOL, "awards-sql", "--since", SINCE, "--d1-sqlite", db], capture_output=True, text=True)
 sql = out.stdout
-if out.returncode != 0 or not sql.startswith("SET TRANSACTION READ ONLY;") or "'twice'" not in sql or "'refused'" in sql \
+if out.returncode != 0 or not sql.startswith("SET TRANSACTION READ ONLY;") or "'twice'" not in sql or "'refused'" not in sql \
         or "public.oma_credit_awards" not in sql or "'origin'" not in sql \
         or any(w in sql.upper() for w in ("INSERT", "UPDATE ", "DELETE", "DROP", "ALTER")):
     fail(f"awards-sql: {out.returncode} {sql} {out.stderr}")
@@ -273,7 +295,7 @@ djson = os.path.join(tmp, "d1m.json")   # (the same rows as a wrangler --json ex
 con = sqlite3.connect(dbm); con.row_factory = sqlite3.Row
 with open(djson, "w") as f:
     json.dump([{"success": True, "results": [dict(r) for r in con.execute(
-        "SELECT a.seq, a.path, a.would_credit, a.accepted_at, NULL AS credit_at, q.state, q.credit, COUNT(*) OVER () AS n_total, 3 AS base_tables FROM sub_accept a "
+        "SELECT a.seq, a.path, a.would_credit, a.accepted_at, NULL AS credit_at, q.state, q.credit, 'accept' AS kind, COUNT(*) OVER () AS n_total, 4 AS base_tables FROM sub_accept a "
         "JOIN sub_queue q ON q.seq = a.seq ORDER BY a.seq")]}], f)
 con.close()
 for since, want in (("2026-12-19T14:43Z", [2, 3, 4]), ("2026-12-19T14:43:05Z", [3, 4]),
@@ -403,13 +425,13 @@ if rc != 2 or rows or "d1_rows_partial" not in err or "base tables" not in err:
     fail(f"a view in place of sub_accept_double must stop the check: rc {rc}; {rows} {err}")
 else:
     print("ok: a view swapped in for a D1 source stops the check (exit 2, d1_rows_partial: not all base tables)")
-cut_bt = [{**r, "base_tables": 2} for r in full]
+cut_bt = [{**r, "base_tables": 3} for r in full]
 pj = os.path.join(tmp, "d1bt.json")
 with open(pj, "w") as f:
     json.dump([{"success": True, "results": cut_bt}], f)
 rc, rows, err = check_since(dbp, awp, SINCE, ["--d1-json", pj])
 if rc != 2 or "d1_rows_partial" not in err:
-    fail(f"an export whose base_tables is not 3 must stop the check: rc {rc}; {err}")
+    fail(f"an export whose base_tables is not 4 must stop the check: rc {rc}; {err}")
 
 # --- review round 2, P1 2: a partly visible award log never counts as complete (exit 2, award_log_incomplete) -----------
 two = [("log:1", "solution", "p1", rcpt(1, "proofs/p1.lean")), ("log:2", "solution", "p2", rcpt(2, "proofs/p2.lean"))]
@@ -454,6 +476,137 @@ if "c.relkind IN ('r', 'p') AND (" not in out.stdout or "FROM pg_catalog.pg_clas
     fail(f"awards-sql: log_full_view must require a real table (relkind r/p) and name pg_catalog objects qualified: {out.stdout}")
 else:
     print("ok: log_full_view requires a real table (relkind r or p) before any RLS branch, pg_catalog names qualified")
+
+# --- ordinary landings (no accept row): at most one new award per receipt/path ---------------------------------------
+def landing_award(i, seq, problem="ordinary", source="solution"):
+    return (f"log:{i}", source, problem, rcpt(seq, f"proofs/{problem}.lean"))
+
+
+ordinary = (501, "proofs/ordinary.lean", IN, "landed", "ok")
+ordinary_cases = [
+    ("one award", [ordinary], [landing_award(1, 501)], 0, [], "ok"),
+    ("two new awards for one receipt", [ordinary], [landing_award(1, 501), landing_award(2, 501)], 1,
+     [("path", "proofs/ordinary.lean", None), ("receipt", "proofs/ordinary.lean", 501)], "bad"),
+    ("two new awards on one path", [ordinary, (502, *ordinary[1:])],
+     [landing_award(1, 501), landing_award(2, 502)], 1, [("path", "proofs/ordinary.lean", None)], None),
+    ("pending credit", [(501, "proofs/ordinary.lean", IN, "landed", "owed")], [], 3, [], "pending"),
+    ("pending credit unset", [(501, "proofs/ordinary.lean", IN, "landed", None)], [], 3, [], "pending"),
+    ("two owed landings before any award", [(seq, *ordinary[1:4], "owed") for seq in (501, 502)],
+     [], 3, [], "pending"),
+    ("no new award", [ordinary], [], 0, [], "ok"),
+    ("new plus shorter", [ordinary], [landing_award(1, 501), landing_award(2, 501, source="shorter")], 0, [], "ok"),
+    ("shorter only", [ordinary], [landing_award(1, 501, source="shorter")], 0, [], "ok"),
+    ("shorter with original award on earlier receipt", [ordinary],
+     [landing_award(1, 500), landing_award(2, 501, source="shorter")], 0, [], "ok"),
+    ("two landings sharing one original award", [ordinary, (502, *ordinary[1:])],
+     [landing_award(1, 501), landing_award(2, 502, source="shorter")], 0, [], "ok"),
+    ("receipt plus PR", [ordinary], [landing_award(1, 501), ("log:2", "solution", "ordinary", f"{REPO}/pull/99")], 1,
+     [("path", "proofs/ordinary.lean", None)], None),
+    ("receipt plus closed parent", [ordinary], [landing_award(1, 501), ("log:2", "closed", "ordinary", f"{REPO}/pull/99#closed")], 1,
+     [("path", "proofs/ordinary.lean", None)], None),
+]
+for i, (name, landings, award_rows, expected_rc, expected_bad, status) in enumerate(ordinary_cases):
+    dbl, awl = os.path.join(tmp, f"landing-{i}.sqlite"), os.path.join(tmp, f"landing-{i}.csv")
+    d1(dbl, [], landings)
+    awards_csv(awl, award_rows)
+    before_read = open(dbl, "rb").read()
+    rc, rows, err = check(dbl, awl, "live")
+    if rc != expected_rc or bad(rows) != expected_bad or not rows or any(r["kind"] != "landing" for r in rows) \
+            or (status is not None and any(r["status"] != status for r in rows)) or open(dbl, "rb").read() != before_read:
+        fail(f"ordinary landing ({name}): rc {rc}, {rows}; {err}")
+    else:
+        print(f"ok: ordinary landing: {name} (read-only, kind landing)")
+
+# One receipt selected through acceptance AND landing is not counted twice. Different receipts share one path check.
+dbmix, awmix = os.path.join(tmp, "mixed.sqlite"), os.path.join(tmp, "mixed.csv")
+d1(dbmix, [(501, "proofs/ordinary.lean", 1, IN, IN, "landed", "ok")], [(502, *ordinary[1:])])
+awards_csv(awmix, [landing_award(1, 501), landing_award(2, 502)])
+rc, rows, err = check(dbmix, awmix, "live")
+if rc != 1 or len(rows) != 3 or bad(rows) != [("path", "proofs/ordinary.lean", None)] \
+        or {r["seq"]: r["kind"] for r in rows if r["scope"] == "receipt"} != {501: "accept", 502: "landing"} \
+        or any(r["expected"] != 2 or r["kind"] != "landing" for r in rows if r["scope"] == "path"):
+    fail(f"mixed accept/ordinary receipts: rc {rc}, {rows}; {err}")
+else:
+    print("ok: overlapping accept/landing receipt is checked once; mixed receipts share the path rule")
+
+for owner in (501, 502):
+    awards_csv(awmix, [landing_award(1, owner)])
+    rc, rows, err = check(dbmix, awmix, "live")
+    expected_bad = [] if owner == 501 else [("path", "proofs/ordinary.lean", None), ("receipt", "proofs/ordinary.lean", 501)]
+    if rc != (0 if owner == 501 else 1) or bad(rows) != expected_bad or len(rows) != 3:
+        fail(f"mixed receipts, single award owned by {owner}: rc {rc}, {rows}; {err}")
+    else:
+        print(f"ok: mixed receipts: acceptance still needs its own award (owner {owner})")
+
+# Landing time, not queue updated_at or an old acceptance, selects ordinary rows. Exact lower bound is inclusive.
+dbwin, awwin = os.path.join(tmp, "landing-window.sqlite"), os.path.join(tmp, "landing-window.csv")
+d1(dbwin, [(506, "proofs/late.lean", 1, BEFORE, BEFORE, "landed", "ok")], [
+    (501, "proofs/ordinary.lean", SINCE, "landed", "ok"),
+    (502, "proofs/old.lean", BEFORE, "landed", "ok"),
+    (503, "proofs/claimed.lean", IN, "claimed", None),
+    (504, "proofs/refused.lean", IN, "landed", "refused"),
+    (505, "proofs/accepted.lean", IN, "accepted", "ok"),
+])
+con = sqlite3.connect(dbwin)
+con.execute("UPDATE sub_queue SET landed_at = ? WHERE seq = 506", (IN,))
+con.commit(); con.close()
+awards_csv(awwin, [landing_award(1, 501), landing_award(2, 506, "late")])
+rc, rows, err = check(dbwin, awwin, "live")
+if rc != 0 or seqs(rows) != [501, 506] or any(r["kind"] != "landing" for r in rows):
+    fail(f"ordinary window: rc {rc}, {rows}; {err}")
+else:
+    print("ok: ordinary window uses landed_at, includes its lower bound and a receipt accepted before the window")
+out = subprocess.run([sys.executable, "-I", "-B", TOOL, "awards-sql", "--since", SINCE, "--d1-sqlite", dbwin],
+                     capture_output=True, text=True)
+if out.returncode != 0 or "'ordinary'" not in out.stdout or "'late'" not in out.stdout or "'old'" in out.stdout \
+        or not out.stdout.startswith("SET TRANSACTION READ ONLY;"):
+    fail(f"ordinary awards-sql paths: {out.stdout}; {out.stderr}")
+
+# New D1 fields fail closed with existing codes. Missing/invalid landing data never silently removes an in-window row.
+for i, (name, sql, values) in enumerate((
+        ("missing receipt", "DELETE FROM sub_receipts WHERE seq = ?", (501,)),
+        ("empty path", "UPDATE sub_receipts SET path = ? WHERE seq = 501", ("",)),
+        ("non-text path", "UPDATE sub_receipts SET path = ? WHERE seq = 501", (b"proofs/ordinary.lean",)),
+        ("invalid landed_at", "UPDATE sub_queue SET landed_at = ? WHERE seq = 501", ("not a time",)),
+        ("missing landed_at", "UPDATE sub_queue SET landed_at = ? WHERE seq = 501", (None,)))):
+    dbinvalid = os.path.join(tmp, f"landing-invalid-{i}.sqlite")
+    d1(dbinvalid, [], [ordinary])
+    con = sqlite3.connect(dbinvalid)
+    con.execute(sql, values)
+    con.commit(); con.close()
+    rc, rows, err = check(dbinvalid, awwin, "live")
+    if rc != 2 or rows or "d1_rows_partial" not in err or "not a time" in err:
+        fail(f"invalid landing {name}: rc {rc}, {rows}; {err}")
+print("ok: missing or invalid landing paths/times fail closed with d1_rows_partial")
+
+for name, sql, code in (
+        ("missing table", "DROP TABLE sub_receipts;", "d1_unreadable"),
+        ("view instead of table", "ALTER TABLE sub_receipts RENAME TO receipts_base; "
+         "CREATE VIEW sub_receipts AS SELECT * FROM receipts_base;", "d1_rows_partial")):
+    dbsource = os.path.join(tmp, f"landing-source-{code}.sqlite")
+    d1(dbsource, [], [ordinary])
+    con = sqlite3.connect(dbsource)
+    con.executescript(sql)
+    con.commit(); con.close()
+    rc, rows, err = check(dbsource, awwin, "live")
+    if rc != 2 or rows or code not in err:
+        fail(f"sub_receipts {name}: rc {rc}, {rows}; {err}")
+print("ok: sub_receipts must exist as a base table, never a view")
+
+con = sqlite3.connect(f"file:{dbwin}?mode=ro", uri=True)
+con.row_factory = sqlite3.Row
+landing_export = [dict(r) for r in con.execute(D1_SQL_OF(SINCE))]
+con.close()
+for name, exported in (("kind missing", [{k: v for k, v in r.items() if k != "kind"} for r in landing_export]),
+                       ("kind invalid", [{**r, "kind": "unrecognized"} for r in landing_export]),
+                       ("union cut", landing_export[:1])):
+    export_path = os.path.join(tmp, "landing-export.json")
+    with open(export_path, "w") as f:
+        json.dump([{"success": True, "results": exported}], f)
+    rc, rows, err = check_since(dbwin, awwin, SINCE, ["--d1-json", export_path])
+    if rc != 2 or rows or "d1_rows_partial" not in err:
+        fail(f"ordinary export {name}: rc {rc}, {rows}; {err}")
+print("ok: partial ordinary exports and invalid/missing kind fail closed with existing codes")
 
 if FAILS:
     print(f"{len(FAILS)} failure(s)", file=sys.stderr)
