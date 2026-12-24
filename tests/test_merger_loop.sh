@@ -159,3 +159,96 @@ for switch in unset 0 1; do
   checkpoint_fixture
 done
 echo 'publisher finalization checkpoint: 3 cases passed'
+
+# Exercise state_save's actual local Git writes under the retry deadline. No
+# repository or service is contacted: the slow Git child must be killed before
+# it can finish its write, push a checkpoint, or permit the dependent POST.
+python3 - "$repo" "$ROOT" <<'PY'
+import json, os, pathlib, signal, subprocess, sys, time
+repo, parent = map(pathlib.Path, sys.argv[1:])
+root = parent / 'retry-save'
+for directory in ('bin', 'base/.github', 'base/tools', 'done', 'remerge', 'review-rows'):
+    (root / directory).mkdir(parents=True, exist_ok=True)
+for name in ('merger_retry.py', 'merger_retry.sh', 'credit_retries.py', 'merger_turn.py'):
+    (root / 'base/tools' / name).write_bytes((repo / 'tools' / name).read_bytes())
+for name in ('queue.tsv', 'publications.tsv', 'vlog.txt', 'merger_out.txt', 'credit_retry.txt'):
+    (root / name).touch()
+switch = root / 'base/.github/merger-retry'
+switch.touch()
+git = root / 'bin/git'
+git.write_text('''#!/usr/bin/env python3
+import os, pathlib, subprocess, sys
+root = pathlib.Path(os.environ['ROOT'])
+args = sys.argv[1:]
+op = next(x for x in args if x in ('hash-object', 'mktree', 'commit-tree', 'push'))
+with (root / 'git.log').open('a') as f: f.write(op + '\\n')
+if op == os.environ.get('SLOW_GIT'):
+    subprocess.run(['sleep', '30'])
+    (root / 'late-write').touch()
+if op == 'mktree': sys.stdin.read()
+if op != 'push':
+    count = len(args) - args.index('-w') - 1 if op == 'hash-object' else 1
+    if '--' in args: count -= 1
+    print(('a' * 40 + '\\n') * count, end='')
+''')
+git.chmod(0o755)
+gh = root / 'bin/gh'
+gh.write_text('#!/bin/sh\necho "$*" >> "$ROOT/api-calls"\nexit 99\n')
+gh.chmod(0o755)
+source = (repo / 'tools/merger_loop.sh').read_text()
+start = source.index('\nstate_save() {') + 1
+save = source[start:source.index('\n}', start) + 2]
+prefix = 'set -euo pipefail\nrestart_log() { echo "$*"; }\n' + save + '\n'
+env = dict(os.environ, ROOT=str(root), OMA_RETRY_ROOT=str(root),
+           ORDER_ROWS=str(root / 'review-rows'), CREDIT_RETRY_FILE=str(root / 'credit_retry.txt'),
+           PATH=str(root / 'bin') + ':' + os.environ['PATH'])
+env.pop('OMA_RETRY_DEADLINE', None)
+
+def run(script, **changes):
+    (root / 'git.log').write_text('')
+    began = time.monotonic()
+    with subprocess.Popen(['bash', '-c', prefix + script], env=dict(env, **changes),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as p:
+        try:
+            out, err = p.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+            raise AssertionError('local checkpoint Git writes exceeded the retry deadline')
+    assert time.monotonic() - began < 2.5, (out, err)
+    return p.returncode, (root / 'git.log').read_text().splitlines(), out + err
+
+for op in ('hash-object', 'mktree', 'commit-tree'):
+    code, calls, output = run('state_save && touch "$ROOT/post"', SLOW_GIT=op,
+                              OMA_RETRY_DEADLINE=str(time.monotonic() + 0.7))
+    assert code != 0 and op in calls and 'push' not in calls, (op, code, calls, output)
+    assert not (root / 'post').exists() and not (root / 'late-write').exists()
+
+code, calls, output = run('state_save', OMA_RETRY_DEADLINE=str(time.monotonic() - 1))
+assert code != 0 and calls == [], (code, calls, output)
+# With no tick deadline, and also with retry disabled, retain the original path.
+for retry_on in (True, False):
+    if not retry_on: switch.unlink()
+    kwargs = {} if retry_on else {'OMA_RETRY_DEADLINE': str(time.monotonic() - 1)}
+    code, calls, output = run('state_save', **kwargs)
+    assert code == 0 and calls[-1] == 'push' and calls.count('hash-object') == (19 if retry_on else 17), (calls, output)
+switch.touch()
+# A real tick may not advance to submit when the local checkpoint times out.
+sys.path.insert(0, str(root / 'base/tools'))
+import merger_retry as retry
+q = retry.Retry(root)
+r = q.add(12, 'a' * 40, 'proofs/example.lean', '91', 1, 'fault', 'download HTTP 503')
+r.update(status='pending', intent='rerun', pending_at=q.now, due=0, poll_after=0)
+q.path.write_text(retry.encoded(q.rows))
+tick = (root / 'base/tools/merger_retry.sh').read_text().replace('time.monotonic() + 8', 'time.monotonic() + 0.7')
+script = tick + '''
+merger_retry_tick
+'''
+code, calls, output = run(script, SLOW_GIT='hash-object')
+assert code != 0 and 'hash-object' in calls and 'push' not in calls, (code, calls, output)
+saved = retry.read_rows(q.path)[r['key']]
+assert saved['intent'] == 'rerun' and not saved.get('checkpointed'), saved
+assert saved['attempts'] == 1 and not (root / 'late-write').exists()
+assert not (root / 'api-calls').exists()
+print('retry checkpoint deadline: slow blob/tree/commit writes, expired deadline, ordinary saves, real tick passed')
+PY

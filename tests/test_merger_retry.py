@@ -456,6 +456,7 @@ with (root / 'merger-retry.lock').open('a') as lock:
 a = sys.argv[1:]; ep = a[1]
 if '-X' in a:
     assert os.environ['GH_TOKEN'] == 'base-token'
+    assert os.environ['START'] == '1800000200' and os.environ['FLOOR'] == '1799989400'
     rows = [json.loads(l) for l in (root / 'remote/merger-retry.jsonl').read_text().splitlines()]
     assert rows[0]['intent'] == 'rerun'
     with (root / 'posts').open('a') as f: f.write(ep + '\\n')
@@ -474,6 +475,7 @@ merger_retry_cmd() {
   python3 -I "$ROOT/base/tools/merger_retry.py" "$@"
 }
 state_save() { merger_retry_cmd snapshot "$ROOT/remote"; }
+START=1800000200  # deliberately not exported, like merger_loop.sh
 merger_retry_tick
 merger_retry_tick
 '''
@@ -503,7 +505,8 @@ merger_retry_tick
         (self.root / 'merger-retry.jsonl').write_bytes(b'not json\x00\n')
         before = {p.name: p.read_bytes() for p in self.root.iterdir() if p.is_file()}
         for command in ('prepare', 'watch', 'fault', 'discover', 'snapshot', 'restore', 'submit', 'cancel',
-                        'artifact', 'ingest', 'batch-pending', 'checkpoint-needed', 'checkpointed', 'checkpoint-push'):
+                        'artifact', 'ingest', 'batch-pending', 'checkpoint-needed', 'checkpointed', 'checkpoint-push',
+                        'checkpoint-commit', 'save-failed', 'saved'):
             p = subprocess.run([sys.executable, '-I', str(REPO / 'tools/merger_retry.py'), command], capture_output=True)
             self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'', b''))
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir() if p.is_file()})
@@ -1460,6 +1463,7 @@ gh() {
 
     def test_fix1_unfinished_intent_rotates_and_stops(self):
         r = self.add(); self.due(); key = self.q.prepare()
+        r['checkpointed'] = True
         other = self.q.add(13, HEAD, FILE, '91', 1, 'fault', REASON)
         other['due'] = self.q.now
         with patch.object(self.q, 'api', side_effect=retry.BudgetExpired('slow listing')):
@@ -1478,6 +1482,289 @@ gh() {
         self.assertTrue(r.get('needs_reconciliation'))
         self.assertNotIn('intent', r)
         self.assertEqual(r['attempts'], 1)
+
+    def test_save_failures_recover_and_never_reserve_batch_heads(self):
+        r = self.add(); self.due(); self.q.prepare()
+        r['poll_after'] = 0
+        self.q.path.write_text(retry.encoded(self.q.rows))
+        script = '''set -euo pipefail
+source "$ROOT/base/tools/merger_retry.sh"
+state_save() { echo save >> "$ROOT/saves"; return 1; }
+merger_retry_tick
+'''
+        env = dict(os.environ, ROOT=str(self.root))
+        for tick in range(6):
+            (self.root / 'merger-retry-tick').unlink(missing_ok=True)
+            result = subprocess.run([BASH, '-c', script], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, (tick, result.stderr))
+            saved = retry.read_rows(self.q.path)[r['key']]
+            self.assertNotEqual(saved['status'], 'human')
+            self.assertFalse(saved.get('needs_reconciliation'))
+            first, blocked = retry.batch_candidates(self.root, self.q.base, self.q.now)
+            self.assertNotIn(('12', HEAD), blocked)
+            self.assertEqual(first, {})  # ordinary backlog may select the head
+        self.assertEqual((self.root / 'saves').read_text().splitlines(), ['save'] * 6)
+        self.assertEqual(saved['save_failures'], 6)
+        self.assertFalse(self.gate.exists())
+        # A later periodic checkpoint clears the failure mark even before this
+        # target is selected again; a successful retry checkpoint can then POST.
+        result = subprocess.run([sys.executable, '-I', str(self.q.base / 'tools/merger_retry.py'), 'saved'],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.q.load(); saved = self.q.rows[r['key']]
+        self.assertNotIn('save_failed_at', saved)
+        self.assertNotIn('save_failures', saved)
+        self.assertEqual(self.q.prepare(), r['key'])
+        self.q.submit(r['key'])
+        self.assertEqual(len(self.q.posts()), 1)
+        self.assertEqual(saved['attempts'], 1)
+
+    def test_save_failure_timeout_and_other_batch_blocks(self):
+        r = self.add(); self.due(); self.q.prepare()
+        r.update(save_failures=4, save_failed_at=self.q.now, resumes=retry.MAX_RESUMES)
+        self.q.now += 3601
+        self.assertEqual(self.q.prepare(), r['key'])
+        self.assertNotIn('save_failed_at', r)
+        self.assertNotIn('save_failures', r)
+        self.q.path.write_text(retry.encoded(self.q.rows))
+        self.assertNotIn(('12', HEAD), retry.batch_candidates(self.root, self.q.base, self.q.now)[1])
+        for barrier in ({'needs_reconciliation': True}, {'held': True}, {'attempts': 3}, {'checkpointed': True}):
+            with self.subTest(barrier=barrier):
+                blocked = dict(r, **barrier)
+                self.q.path.write_text(retry.encoded({r['key']: blocked}))
+                self.assertIn(('12', HEAD), retry.batch_candidates(self.root, self.q.base, self.q.now)[1])
+
+    def local_verdict(self, source, head=HEAD, pr=12, processed=False):
+        vid = f'b{pr}-{head[:12]}' + ('-r1800000000' if source.startswith('hz1') else '')
+        row = f'{vid}\t{head}\t3\thttps://github.com/o/r/actions/runs/99#pr-{pr}-{head[:12]}\t2026-12-23T00:00:00Z\tsuccess\tbatch #{pr}\tbatch\n'
+        if source in {'queue.tsv', 'restored-queue.tsv', 'spool/c.test', 'spool/.c.test', 'review-rows'}:
+            path = self.root / (f'review-rows/{vid}.3' if source == 'review-rows' else source)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(row)
+        elif source == 'artifact':
+            path = self.root / 'batchv/art/77.jsonl'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(dict(pr=pr, head=head, t=1800000000, verdict='rejected')) + '\n')
+            (self.root / 'batchv/cur.bv-0').write_text('77\thttps://github.com/o/r/actions/runs/99\n')
+        elif source in {'hz1-result', 'hz1-shadow', 'hz1-fault'}:
+            path = self.root / 'hz1/results.jsonl'
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps(dict(pr=pr, head=head, t=1800000000,
+                                           hz1='fault' if source == 'hz1-fault' else 'accepted',
+                                           mode='shadow' if source == 'hz1-shadow' else 'hz1', emit=True)) + '\n')
+        else:
+            path = self.root / 'batch' / vid
+            path.mkdir(parents=True, exist_ok=True)
+            (path / 'pr.txt').write_text(f'{pr}\n')
+            verdict = dict(verdict='accepted', problem='example', checker='remote' if source.startswith('hz1') else None)
+            (path / 'verdict.json').write_text(json.dumps(verdict))
+            (path / 'order.json').write_text(json.dumps(dict(verdict, batch=dict(id=vid, pr=pr, head=head))))
+            if source == 'hz1-publisher':
+                (self.root / 'writer-turns').mkdir(exist_ok=True)
+                (self.root / f'writer-turns/{vid}.3').write_text(f'{pr}\t{FILE}\n')
+        if processed:
+            (self.root / f'done/{vid}.3').touch()
+        return vid
+
+    def test_unprocessed_local_verdicts_skip_both_posts_after_cached_validation(self):
+        sources = ('queue.tsv', 'restored-queue.tsv', 'spool/c.test', 'spool/.c.test',
+                   'review-rows', 'artifact', 'batch-files', 'hz1-files', 'hz1-publisher', 'hz1-result')
+        for comment in (False, True):
+            for source in sources:
+                with self.subTest(comment=comment, source=source):
+                    for directory in ('batch', 'batchv', 'hz1', 'spool', 'review-rows', 'writer-turns', 'done'):
+                        shutil.rmtree(self.root / directory, ignore_errors=True)
+                    (self.root / 'done').mkdir()
+                    for name in ('queue.tsv', 'restored-queue.tsv'): (self.root / name).unlink(missing_ok=True)
+                    self.gate.unlink(missing_ok=True)
+                    self.q = Fixture(self.root)
+                    (self.q.base / '.github/merger-retry-comment').touch()
+                    r = self.add(3 if comment else 1); self.due(); key = self.q.prepare()
+                    self.q.deadline = time.monotonic() + 1
+                    self.q.submit(key)
+                    self.assertIn('validated_at', r)
+                    self.q.now += 60
+                    self.q.deadline = time.monotonic() + retry.COMMAND_BUDGET
+                    self.q.calls.clear()
+                    self.local_verdict(source, processed=source in {'review-rows', 'hz1-publisher'})
+                    self.q.submit(key)
+                    self.assertEqual(self.q.posts(), [])
+                    self.assertNotIn('intent', r)
+                    self.assertFalse(self.gate.exists())
+                    self.assertEqual(sum(c[1] == 'GET' for c in self.q.calls), 0 if comment else 1)
+
+    def test_local_verdict_identity_consumption_and_shadow_do_not_suppress_posts(self):
+        for case in ('other head', 'other pr', 'processed', 'hz1-shadow', 'hz1-fault'):
+            with self.subTest(case=case):
+                for directory in ('batch', 'hz1', 'done'):
+                    shutil.rmtree(self.root / directory, ignore_errors=True)
+                (self.root / 'done').mkdir()
+                self.gate.unlink(missing_ok=True)
+                self.q = Fixture(self.root)
+                r = self.add(); self.due(); key = self.q.prepare()
+                # Share the short prefix: identity still requires the full head.
+                self.local_verdict(case if case.startswith('hz1-') else 'batch-files',
+                                   head=HEAD[:12] + 'b' * 28 if case == 'other head' else HEAD,
+                                   pr=13 if case == 'other pr' else 12, processed=case == 'processed')
+                self.q.submit(key)
+                self.assertEqual(len(self.q.posts()), 1)
+
+    def test_recorded_only_hz1_accepts_cannot_loop_either_post(self):
+        for comment in (False, True):
+            for emitted in (False, None):  # old observations have no delivery flag
+                with self.subTest(comment=comment, emitted=emitted):
+                    self.gate.unlink(missing_ok=True)
+                    self.q = Fixture(self.root)
+                    (self.q.base / '.github/merger-retry-comment').touch()
+                    r = self.add(3 if comment else 1); self.due()
+                    self.local_verdict('hz1-result')
+                    path = self.root / 'hz1/results.jsonl'
+                    v = json.loads(path.read_text())
+                    if emitted is None: v.pop('emit')
+                    else: v['emit'] = emitted
+                    path.write_text(json.dumps(v) + '\n')
+                    for _ in range(4):
+                        key = self.q.prepare()
+                        if key: self.q.submit(key)
+                        self.q.now += retry.POLL
+                    self.assertEqual(len(self.q.posts()), 1)
+                    self.assertNotIn('verdict_wait_since', r)
+
+    def test_batch_artifact_eligibility_matches_real_producer(self):
+        source = (REPO / 'tools/batch_verdicts.sh').read_text()
+        body = source[source.index("<<'PY'\n") + len("<<'PY'\n"):source.rindex('\nPY')]
+        # FLOOR and START boundaries, missing merge refs, no-head fallback,
+        # changed heads and the exact retry replay exception to FLOOR.
+        cases = ((99, 'merge', False, False), (100, 'merge', False, True),
+                 (199, 'head', False, False), (200, 'head', False, True),
+                 (100, 'empty', False, True), (200, 'other', False, False),
+                 (99, 'merge', True, True), (199, 'head', True, False),
+                 ('200', 'head', False, True))
+        for checked, refs_kind, replay, expected in cases:
+            for rechecked in (False, True):
+                with self.subTest(checked=checked, refs=refs_kind, replay=replay, rechecked=rechecked):
+                    shutil.rmtree(self.root / 'batch', ignore_errors=True)
+                    self.q = Fixture(self.root)
+                    r = self.add(kind='startup' if replay else 'fault')
+                    self.q.path.write_text(retry.encoded(self.q.rows))
+                    self.local_verdict('artifact')
+                    d = self.root / 'batchv'
+                    refs = '' if refs_kind == 'empty' else f'{HEAD if refs_kind != "other" else "b" * 40}\trefs/pull/12/head\n'
+                    if refs_kind == 'merge': refs += f'{HEAD}\trefs/pull/12/merge\n'
+                    (d / 'refs.txt').write_text(refs)
+                    v = dict(pr=12, head=HEAD, t=checked, verdict='rejected', rechecked=rechecked)
+                    if replay: v['retry'] = dict(parent=r['key'], run='99', attempt=r['attempts'] + 1)
+                    (d / 'art/77.jsonl').write_text(json.dumps(v) + '\n')
+                    with patch.dict(os.environ, FLOOR='100', START='200'):
+                        pending = self.q.local_verdict_pending(r)
+                    produced = subprocess.run([sys.executable, '-I', '-', str(d), str(self.root),
+                                               '100', '200', str(d / 'refs.txt')],
+                                              input=body, text=True, capture_output=True)
+                    self.assertEqual(produced.returncode, 0, produced.stderr)
+                    self.assertEqual(bool(produced.stdout), expected)
+                    self.assertEqual(pending, bool(produced.stdout))
+
+    def test_ineligible_batch_artifacts_cannot_loop_either_post(self):
+        for comment in (False, True):
+            for checked, merge in ((99, True), (199, False)):
+                with self.subTest(comment=comment, checked=checked, merge=merge):
+                    self.gate.unlink(missing_ok=True)
+                    self.q = Fixture(self.root)
+                    (self.q.base / '.github/merger-retry-comment').touch()
+                    r = self.add(3 if comment else 1); self.due()
+                    self.local_verdict('artifact')
+                    d = self.root / 'batchv'
+                    refs = f'{HEAD}\trefs/pull/12/head\n'
+                    if merge: refs += f'{HEAD}\trefs/pull/12/merge\n'
+                    (d / 'refs.txt').write_text(refs)
+                    (d / 'art/77.jsonl').write_text(json.dumps(dict(pr=12, head=HEAD, t=checked, verdict='fault')) + '\n')
+                    with patch.dict(os.environ, FLOOR='100', START='200'):
+                        for _ in range(4):
+                            key = self.q.prepare()
+                            if key: self.q.submit(key)
+                            self.q.now += retry.POLL
+                    self.assertEqual(len(self.q.posts()), 1)
+                    self.assertNotIn('verdict_wait_since', r)
+
+    def test_local_verdict_hold_expires_across_restarts_and_new_results(self):
+        for comment in (False, True):
+            with self.subTest(comment=comment):
+                self.gate.unlink(missing_ok=True)
+                self.q = Fixture(self.root)
+                (self.q.base / '.github/merger-retry-comment').touch()
+                r = self.add(3 if comment else 1); self.due()
+                key, start = r['key'], self.q.now
+                self.local_verdict('hz1-result')
+                for offset in (0, 300, 600, 900, 1200, 1500, 1799, 1800):
+                    self.q.now = start + offset
+                    r['poll_after'] = 0
+                    self.q.submit(self.q.prepare())
+                    self.assertEqual(len(self.q.posts()), int(offset == 1800))
+                    # A newer result must not grant another 30-minute hold.
+                    if offset == 300 and not comment:
+                        self.q.add(12, HEAD, FILE, '91', 2, 'fault', REASON)
+                    self.q.path.write_text(retry.encoded(self.q.rows))
+                    if offset < 1800:
+                        self.q = Fixture(self.root); self.q.load()
+                        r = self.q.rows[key]
+                        self.q.run['run_attempt'] = r['observed']
+                self.assertEqual(r['verdict_wait_since'], start)
+                self.assertFalse(r.get('verdict_waiting'))
+
+    def test_local_verdict_hold_logs_expiry_and_never_reserves_batch_rounds(self):
+        r = self.add(); self.due(); self.local_verdict('artifact')
+        self.q.submit(self.q.prepare())
+        for checkpointed in (False, True):
+            if checkpointed:
+                self.q.now += retry.POLL
+                self.q.prepare()
+                r['checkpointed'] = True
+            self.q.path.write_text(retry.encoded(self.q.rows))
+            self.assertNotIn(('12', HEAD), retry.batch_candidates(self.root, self.q.base, self.q.now)[1])
+        self.q.now = r['verdict_wait_since'] + 1800
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log): self.q.submit(r['key'])
+        self.assertEqual(len(self.q.posts()), 1)
+        self.assertIn('local verdict hold expired', log.getvalue())
+        self.assertIn(HEAD, log.getvalue())
+        # Once the POST is claimed, its normal in-flight reservation still applies.
+        self.q.path.write_text(retry.encoded(self.q.rows))
+        self.assertIn(('12', HEAD), retry.batch_candidates(self.root, self.q.base, self.q.now)[1])
+
+    def test_verdict_arriving_during_validation_skips_comment_with_four_reads(self):
+        (self.q.base / '.github/merger-retry-comment').touch()
+        r = self.add(3); self.due(); key = self.q.prepare()
+        self.q.calls.clear()
+        original = self.q.api
+        def api(endpoint, method='GET', body=None):
+            result = original(endpoint, method, body)
+            if endpoint.startswith('issues/') and method == 'GET':
+                self.local_verdict('hz1-result')
+            return result
+        with patch.object(self.q, 'api', side_effect=api): self.q.submit(key)
+        self.assertEqual(self.q.posts(), [])
+        self.assertEqual(sum(c[1] == 'GET' for c in self.q.calls), 4)
+
+    def test_unreadable_or_expired_local_verdict_scan_is_also_bounded(self):
+        for comment in (False, True):
+            for expired in (False, True):
+                with self.subTest(comment=comment, expired=expired):
+                    self.q = Fixture(self.root)
+                    (self.q.base / '.github/merger-retry-comment').touch()
+                    r = self.add(3 if comment else 1); self.due(); key = self.q.prepare()
+                    error = retry.BudgetExpired('local deadline') if expired else retry.APIError('unreadable local state')
+                    with patch.object(self.q, 'local_verdict_pending', side_effect=error): self.q.submit(key)
+                    self.assertEqual(self.q.posts(), [])
+                    self.assertNotIn('intent', r)
+                    self.assertEqual(r['verdict_wait_since'], self.q.now)
+                    self.assertGreater(r['poll_after'], self.q.now)
+                    self.assertFalse(self.gate.exists())
+                    self.q.now += 1800
+                    with patch.object(self.q, 'local_verdict_pending', side_effect=error) as scan:
+                        self.q.submit(self.q.prepare())
+                    scan.assert_not_called()
+                    self.assertEqual(len(self.q.posts()), 1)
+                    self.gate.unlink(missing_ok=True)
 
     def test_prepared_submission_expires_and_respects_local_holds(self):
         for change in ('hold', 'settled', 'expired', 'concurrent result'):
@@ -1589,7 +1876,7 @@ merger_retry_cmd() {
                 self.assertLess(elapsed, 2)
                 self.assertNotEqual(process.returncode, 0, (stdout, stderr))
                 self.assertEqual((self.root / 'commands').read_text().splitlines(),
-                                 ['prepare', 'checkpoint-needed'])
+                     ['prepare', 'checkpoint-needed', 'save-failed'])
                 saved = retry.read_rows(self.q.path)[r['key']]
                 self.assertEqual(saved['intent'], 'rerun')
                 self.assertFalse(saved.get('checkpointed'))

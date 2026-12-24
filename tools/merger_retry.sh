@@ -6,6 +6,9 @@ merger_retry_cmd() {
 }
 merger_retry_tick() (
   merger_retry_on || exit 0
+  # Match the batch_verdicts.sh invocation in merger_loop.sh. START is a shell
+  # variable in the dispatcher, so explicitly pass its window to retry scans.
+  export START=${START:-0} FLOOR=$(( ${START:-0} - 10800 ))
   # One dispatcher; worker enqueues and snapshots use a separate short lock.
   exec 8> "$ROOT/merger-retry-dispatch.lock"
   flock -n 8 || exit 0
@@ -16,7 +19,7 @@ merger_retry_tick() (
   (( now - last >= 60 )) || exit 0
   echo "$now" > "$ROOT/merger-retry-tick"
   # All CLI invocations share this monotonic budget, not a fresh network
-  # allowance per command. This also bounds state_save's network push. A local
+  # allowance per command. This also bounds state_save's Git writes and push. A local
   # unclaimed intent can finish validation or POST on a subsequent tick.
   export OMA_RETRY_DEADLINE
   OMA_RETRY_DEADLINE=$(python3 -I -c 'import time; print(time.monotonic() + 8)')
@@ -30,7 +33,10 @@ merger_retry_tick() (
     if merger_retry_cmd checkpoint-needed "$key"; then
       # A failed/expired save made no POST. Keep the intent so next tick can
       # checkpoint with its full budget instead of repeating preparation.
-      state_save || exit 1
+      if ! state_save; then
+        merger_retry_cmd save-failed "$key" || :
+        exit 1
+      fi
       merger_retry_cmd checkpointed "$key" || exit 1
     else
       [[ $? == 1 ]] || exit 1
