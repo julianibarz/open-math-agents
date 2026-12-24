@@ -11,6 +11,7 @@ import json
 import locale
 import math
 import multiprocessing
+from multiprocessing.util import Finalize
 import os
 from pathlib import Path
 import random
@@ -1591,6 +1592,8 @@ ADMISSION_INTERVAL = 60   # ... set at most once a minute (migration 035).
 FRONTIER_LIMIT = 1500     # publisher_limits.stage_members (036; 500 under 035 alone: the store's own value caps it)
 MIN_GAP = 30              # A malformed or zero push gap never means back-to-back pushes.
 PREPARE_TIMEOUT = 600
+PREPARE_TERM_GRACE = .5   # Mirror worker cleanup: allow cooperative group shutdown first.
+PREPARE_GROUP_WAIT = 30   # Shared post-SIGKILL deadline, even for zombie-held groups.
 LEGACY_MEMBERS = 500      # The members of a plan up to CHAIN_WIDTH (035's stage_members): as before C1e.
 PUSH_KILL_MAX = 300       # Legacy width ceiling, before mirror-only byte scaling.
 TURN_BYTES = 40_000_000   # C1e default per-turn cap on new blob bytes with the mirror off (as at c90ff80).
@@ -1916,7 +1919,7 @@ _WORKTREE_PROCESSES = None
 @contextmanager
 def _prepare_processes(claim):
     """In a spawned pool worker only, keep claims in children and fence shutdown."""
-    original, gate, children = subprocess.Popen, threading.Lock(), set()
+    original, gate, children = subprocess.Popen, threading.RLock(), set()
 
     class OwnedProcess(original):
         def __init__(self, *args, **kwargs):
@@ -1927,25 +1930,31 @@ def _prepare_processes(claim):
                 self.pgid = self.pid  # start_new_session makes the child its group leader.
                 children.add(self)
 
-        def kill(self):
-            if self.pgid is None:
-                return
-            # Reaping the leader does not free its PGID while any group member
-            # survives, so the saved group ID still guards against PID reuse.
-            try:
-                os.killpg(self.pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                self.pgid = None
+        def send_signal(self, sig):
+            with gate:
+                if not self.group_exists():
+                    return
+                try:
+                    os.killpg(self.pgid, sig)
+                except ProcessLookupError:
+                    self.pgid = None
 
         def group_exists(self):
-            if self.pgid is None:
-                return False
-            try:
-                os.killpg(self.pgid, 0)
-            except (ProcessLookupError, PermissionError):
-                self.pgid = None  # Never signal an ID again after observing it gone.
-                return False
-            return True
+            with gate:
+                # A PGID is valid only while its group is non-empty: the kernel
+                # cannot reuse an ID still used as a PGID. Poll in the watcher
+                # and before every signal; the first ESRCH permanently forgets
+                # the ID, so a later reuse can never revive this handle.
+                if self.pgid is None:
+                    return False
+                try:
+                    os.killpg(self.pgid, 0)
+                except ProcessLookupError:
+                    self.pgid = None
+                    return False
+                except PermissionError:
+                    pass  # EPERM is not evidence that the group disappeared.
+                return True
 
         def __exit__(self, *args):
             try:
@@ -1966,19 +1975,46 @@ def _pool_watch(owner, processes):
     # Only the publisher owns the write end. EOF also covers SIGKILL before
     # initialization finishes, and close() stopping a stuck check. spawn keeps
     # the write end out of workers; no Linux-only parent-death signal is needed.
+    gate, children = processes
+
+    def poll_groups():
+        for child in tuple(children):
+            child.poll()  # Reap leaders without an unbounded wait().
+            if not child.group_exists():
+                children.discard(child)
+
     try:
-        owner.recv_bytes()
+        while True:
+            with gate:
+                poll_groups()
+            if owner.poll(.05):
+                owner.recv_bytes()
+                break
     except (EOFError, OSError):
         pass
-    gate, children = processes
     with gate:  # No new child can race shutdown or the claim's release.
-        for child in children:
-            child.kill()
-        for child in children:
-            child.wait()
-        while any(child.group_exists() for child in children):
-            time.sleep(.05)  # A reaped leader alone does not release the slot claim.
-        os._exit(0)  # Only now release the claim, even if the main thread is stuck.
+        for sig, seconds in ((signal.SIGTERM, PREPARE_TERM_GRACE), (signal.SIGKILL, PREPARE_GROUP_WAIT)):
+            for child in children:
+                child.send_signal(sig)
+            deadline = time.monotonic() + seconds
+            while children:
+                poll_groups()
+                remaining = deadline - time.monotonic()
+                if not children or remaining <= 0:
+                    break
+                time.sleep(min(.05, remaining))
+            if not children:
+                break
+        if children:
+            # SIGKILL has left only dead/zombie members; orphan zombies can keep
+            # killpg(..., 0) succeeding forever. Do not retain their slot forever.
+            print(f'durable writer: ERROR: prepare groups {[child.pgid for child in children]} '
+                  f'still observable {PREPARE_GROUP_WAIT}s after SIGKILL; '
+                  'forgetting PGIDs and releasing claim', file=sys.stderr, flush=True)
+            for child in children:
+                child.pgid = None
+            children.clear()
+        os._exit(0)  # Release the claim, even if the main thread is stuck.
 
 
 def _pool_init(slots, owner=None):
@@ -1994,9 +2030,22 @@ def _pool_init(slots, owner=None):
         if owner is not None:
             _WORKTREE_PROCESSES = _prepare_processes(claim)
             processes = _WORKTREE_PROCESSES.__enter__()
-            # Normal executor shutdown must also wait for group cleanup before
-            # the worker exits and drops its claim, even after its task returned.
-            threading.Thread(target=_pool_watch, args=(owner, processes), daemon=False).start()
+            # A still-open owner pipe must never block interpreter shutdown.
+            watcher = threading.Thread(target=_pool_watch, args=(owner, processes), daemon=True)
+            watcher.start()
+
+            def finish_requested_cleanup():
+                # close() requests cleanup before executor shutdown. An idle
+                # worker must give that cleanup its bounded window, but must
+                # never wait for an owner that has not requested shutdown.
+                try:
+                    stopping = owner.poll(0)
+                except (EOFError, OSError):
+                    stopping = True
+                if stopping:
+                    watcher.join(PREPARE_TERM_GRACE + PREPARE_GROUP_WAIT + 1)
+
+            Finalize(None, finish_requested_cleanup, exitpriority=10)
         return
     raise RuntimeError('no free prepare worktree')
 
@@ -2109,6 +2158,9 @@ class PreparePool:
 
     def close(self):
         try:
+            # Wake cleanup before an idle worker can consume its shutdown sentinel.
+            if self.owner_write is not None:
+                self.owner_write.close()
             if self.executor is not None:
                 self.executor.shutdown(wait=False, cancel_futures=True)
                 self.executor = None

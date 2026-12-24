@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -70,7 +70,8 @@ def sleeping_child(ready_path):
 def orphaned_grandchild(ready_path):
     ready = Path(ready_path)
     with subprocess.Popen([sys.executable, '-c',
-                           'import os, pathlib, sys, time\n'
+                           'import os, pathlib, signal, sys, time\n'
+                           'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
                            'pid = os.fork()\n'
                            'if pid == 0:\n'
                            '    time.sleep(60)\n'
@@ -91,6 +92,38 @@ def orphaned_grandchild(ready_path):
 
     os.killpg = delayed_group_exit
     return pgid, int(ready.read_text())
+
+
+def watcher_exit_fixture(slot, ready_path, zombie=False):
+    ready = Path(ready_path)
+    # Keep the owner open forever unless the test explicitly asks for shutdown.
+    owner = Mock(poll=lambda interval: time.sleep(interval) or ready.with_suffix('.stop').exists(),
+                 recv_bytes=Mock(side_effect=EOFError))
+    if zombie:
+        writer.PREPARE_TERM_GRACE, writer.PREPARE_GROUP_WAIT = .1, .2
+        signals = []
+
+        def zombie_group(pgid, sig):
+            if sig:
+                signals.append(sig)
+                ready.with_suffix('.signals').write_text(json.dumps(signals))
+            # Model an unreapable orphan zombie without creating one on the host.
+
+        os.killpg = zombie_group
+    writer._pool_init([slot], owner)
+    if zombie:
+        with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
+            child.wait(timeout=5)
+        exit_process = os._exit
+
+        def exit_after_forgetting(code):
+            assert child.pgid is None
+            exit_process(code)
+
+        os._exit = exit_after_forgetting
+    ready.touch()
+    if zombie:
+        time.sleep(60)  # Only the bounded watcher can release this worker's claim.
 
 
 def serial_reset_until_killed(config_path, ready_path):
@@ -557,33 +590,143 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                 with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
                     child.wait(timeout=5)
                     with patch.object(os, 'killpg', wraps=os.killpg) as kill_group, \
-                            patch.object(child, 'wait', wraps=child.wait) as reap, \
+                            patch.object(child, 'poll', wraps=child.poll) as reap, \
                             patch.object(os, '_exit', side_effect=SystemExit):
                         with self.assertRaises(SystemExit):
                             writer._pool_watch(Mock(recv_bytes=Mock(side_effect=EOFError)), processes)
-                        kill_group.assert_called_once_with(child.pid, signal.SIGKILL)
+                        kill_group.assert_called_once_with(child.pid, 0)
                         reap.assert_called_once_with()
                         child.kill()
                         self.assertFalse(child.group_exists())
                         self.assertEqual(kill_group.call_count, 1)
 
-    def test_owner_eof_reaps_and_exits_when_killpg_reports_gone_child(self):
-        killpg = os.killpg
-        for error in (ProcessLookupError, PermissionError):
-            with self.subTest(error=error), (self.root / 'claim.lock').open('a') as claim:
+    def test_watcher_forgets_empty_group_before_owner_eof_and_id_reuse(self):
+        with (self.root / 'claim.lock').open('a') as claim:
+            with writer._prepare_processes(claim) as processes:
+                state = 'alive'
+
+                def group_status(pgid, sig):
+                    self.assertEqual(sig, 0, 'a reused group must never receive a signal')
+                    if state == 'empty':
+                        raise ProcessLookupError
+
+                with patch.object(os, 'killpg', side_effect=group_status) as kill_group:
+                    with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
+                        child.wait(timeout=5)
+                    self.assertIn(child, processes[1])  # Reaped leader, surviving group.
+
+                    def poll_owner(interval):
+                        nonlocal state
+                        if state == 'alive':
+                            state = 'empty'
+                            return False
+                        self.assertIsNone(child.pgid)
+                        self.assertNotIn(child, processes[1])
+                        state = 'reused'
+                        return True
+
+                    owner = Mock(poll=poll_owner, recv_bytes=Mock(side_effect=EOFError))
+                    with patch.object(os, '_exit', side_effect=SystemExit):
+                        with self.assertRaises(SystemExit):
+                            writer._pool_watch(owner, processes)
+                    probes = kill_group.call_count
+                    child.terminate()
+                    child.kill()
+                    child.send_signal(signal.SIGINT)
+                    self.assertFalse(child.group_exists())
+                    self.assertEqual(kill_group.call_count, probes)
+                    self.assertEqual(state, 'reused')
+
+    def test_every_signal_checks_group_and_never_revives_forgotten_id(self):
+        for sig in (signal.SIGTERM, signal.SIGKILL, signal.SIGINT):
+            with self.subTest(sig=sig), (self.root / 'claim.lock').open('a') as claim:
                 with writer._prepare_processes(claim) as processes:
-                    with subprocess.Popen(['sleep', '60']) as child:
-                        def gone(pid, sig):
-                            killpg(pid, sig)
-                            raise error
-                        with patch.object(os, 'killpg', side_effect=gone) as kill_group, \
-                                patch.object(child, 'wait', wraps=child.wait) as reap, \
-                                patch.object(os, '_exit', side_effect=SystemExit) as exit_process:
-                            with self.assertRaises(SystemExit):
-                                writer._pool_watch(Mock(recv_bytes=Mock(side_effect=EOFError)), processes)
-                            kill_group.assert_called_once_with(child.pid, signal.SIGKILL)
-                            reap.assert_called_once_with()
-                            exit_process.assert_called_once_with(0)
+                    with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
+                        child.wait(timeout=5)
+                        with patch.object(os, 'killpg', side_effect=[ProcessLookupError(), None]) as kill_group:
+                            child.send_signal(sig)
+                            self.assertIsNone(child.pgid)
+                            child.send_signal(sig)  # The OS would now report the reused ID as live.
+                            kill_group.assert_called_once_with(child.pid, 0)
+
+    def test_permission_denied_does_not_forget_group(self):
+        with (self.root / 'claim.lock').open('a') as claim:
+            with writer._prepare_processes(claim):
+                with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
+                    child.wait(timeout=5)
+                    with patch.object(os, 'killpg', side_effect=PermissionError):
+                        self.assertTrue(child.group_exists())
+                        with self.assertRaises(PermissionError):
+                            child.kill()
+                        self.assertEqual(child.pgid, child.pid)
+
+    def test_zombie_held_group_releases_claim_within_shared_bound(self):
+        self.check_watcher_exit(zombie=True)
+
+    def test_group_timeout_is_one_deadline_for_all_children(self):
+        elapsed, signals = 0, []
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        children = [Mock(pgid=pgid, group_exists=Mock(return_value=True)) for pgid in (101, 102)]
+        for child in children:
+            child.send_signal.side_effect = lambda sig, child=child: signals.append((child.pgid, sig, elapsed))
+        tracked = set(children)
+        owner = Mock(poll=Mock(return_value=True), recv_bytes=Mock(side_effect=EOFError))
+        output = io.StringIO()
+        with patch.object(writer.time, 'monotonic', side_effect=lambda: elapsed), \
+                patch.object(writer.time, 'sleep', side_effect=sleep), \
+                patch.object(os, '_exit', side_effect=SystemExit), redirect_stderr(output):
+            with self.assertRaises(SystemExit):
+                writer._pool_watch(owner, (threading.RLock(), tracked))
+        self.assertAlmostEqual(elapsed, writer.PREPARE_TERM_GRACE + writer.PREPARE_GROUP_WAIT)
+        self.assertCountEqual(signals, [(pgid, sig, when) for pgid in (101, 102)
+                                       for sig, when in ((signal.SIGTERM, 0),
+                                                         (signal.SIGKILL, writer.PREPARE_TERM_GRACE))])
+        self.assertFalse(tracked)
+        for child in children:
+            self.assertIsNone(child.pgid)
+            child.wait.assert_not_called()
+        self.assertIn('releasing claim', output.getvalue())
+
+    def test_open_owner_watcher_does_not_block_interpreter_exit(self):
+        self.check_watcher_exit(zombie=False)
+
+    def check_watcher_exit(self, zombie):
+        slot, ready = self.root / 'watcher/base', self.root / 'watcher-ready'
+        slot.parent.mkdir()
+        with (self.root / 'watcher.log').open('w+') as log:
+            child = subprocess.Popen([sys.executable, '-B', '-I', __file__,
+                                      '--zombie-watch' if zombie else '--watch-exit', str(slot), str(ready)],
+                                     stdout=log, stderr=log)
+            try:
+                self.until(lambda: ready.exists() or child.poll() is not None, 5)
+                self.assertTrue(ready.exists())
+                with (slot.parent / 'claim.lock').open('a') as claim:
+                    if zombie:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    started = time.monotonic()
+                    if zombie:
+                        ready.with_suffix('.stop').touch()
+                    child.wait(timeout=3)
+                    self.assertLess(time.monotonic() - started, 3)
+                    fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                log.seek(0)
+                output = log.read()
+                self.assertEqual(child.returncode, 0, output)
+                if zombie:
+                    self.assertEqual(json.loads(ready.with_suffix('.signals').read_text()),
+                                     [signal.SIGTERM, signal.SIGKILL])
+                    self.assertIn('ERROR: prepare groups', output)
+                    self.assertIn('0.2s after SIGKILL', output)
+                    self.assertIn('forgetting PGIDs and releasing claim', output)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
 
     def test_timed_out_running_worker_exits_and_releases_its_claim(self):
         pool = self.pool(1)
@@ -872,5 +1015,7 @@ if __name__ == '__main__':
         serial_check_until_killed(*sys.argv[2:])
     elif sys.argv[1:2] == ['--serial-reset']:
         serial_reset_until_killed(*sys.argv[2:])
+    elif sys.argv[1:2] in (['--zombie-watch'], ['--watch-exit']):
+        watcher_exit_fixture(*sys.argv[2:], zombie=sys.argv[1] == '--zombie-watch')
     else:
         unittest.main()
