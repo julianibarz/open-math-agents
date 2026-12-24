@@ -3366,31 +3366,48 @@ land_coalesce_on() {
   [[ $row == $'100644 blob b3d86404ab540b6e27a80c1e6db0d9c0113e2ddd\t.github/site-land-coalesce' ||
      $row == $'100644 blob e8fd903040e47074997a7e14b6fcb3e41f6606d6\t.github/site-land-coalesce' ]]
 }
-# Wait once per landing for already claimed files' checks to become ready. Polling stays live; no new claim is
-# acquired here. The run, wave, remote-check and landing bounds, and the known lease less its margin, all apply.
-COALESCE_END=0
+# Only coalesce when polling can do all the pending work. R_TODO predates r_submit, and r_syncnext predates
+# r_poll: inspect the live per-file state instead. An unsent file, a sync retry (RSTATE cleared by r_sync_retry,
+# whether due yet or not), or a prerequisite hold (r_depwait) needs the main loop. So does a local check.
+land_coalesce_poll_only() {
+  local k
+  for (( k = 0; k < N; k++ )); do
+    [[ -z ${VERDICT[$k]} && -z ${WAIT[$k]:-} ]] || continue
+    [[ ${RSTATE[$k]:-} == sent && -z ${LOCAL[$k]:-} ]] || return 1
+  done
+  return 0
+}
+# Wait once for the current checks, even across landings or retries of a wave. Only a newly in-flight file or
+# a resend in a different remote batch earns another wait; completing checks never does. Record all the checks
+# present when polling starts, not only the ones left at the end. No new claim is acquired here.
+# The run, wave, remote-check and landing bounds, and the known lease less its margin, all apply.
+declare -A COALESCE_WAITED=()
 land_coalesce_wait() {
   land_coalesce_on "$MAIN_REF" || return 0
   (( ${REMOTE:-0} && ! LAND_FINAL )) || return 0
-  (( $(r_inflight) > 0 )) || return 0
+  land_coalesce_poll_only || return 0
   local min=${SITE_COALESCE_MIN_FILES:-8} mins=${SITE_COALESCE_WAIT_MIN:-10} margin=${SITE_LEASE_MARGIN:-120}
-  local now end bound count k announced=0
+  local now end bound count k fresh=0 announced=0
+  for (( k = 0; k < N; k++ )); do
+    [[ ${RSTATE[$k]:-} == sent && -z ${VERDICT[$k]} ]] || continue
+    [[ -n ${COALESCE_WAITED[$k]+x} && ${COALESCE_WAITED[$k]} == "${RBAT[$k]:-}" ]] || fresh=1
+  done
+  (( fresh )) || return 0
   [[ $min =~ ^[0-9]{1,6}$ ]] || min=8
   [[ $mins =~ ^[0-9]{1,4}$ ]] || mins=10
   [[ $margin =~ ^[0-9]{1,5}$ ]] || margin=120
   min=$(( 10#$min )); mins=$(( 10#$mins * 60 )); margin=$(( 10#$margin ))
   (( margin >= 120 )) || margin=120
-  now=$(date +%s); end=${COALESCE_END:-0}; (( end > 0 )) || end=$(( now + mins ))
+  now=$(date +%s); end=$(( now + mins ))
   (( mins > 0 )) || return 0
-  (( now < end )) || return 0   # a wave cut after its wait never starts another wait for the same files
   for bound in "$deadline" "$land_until" "${r_until:-0}"; do
     (( bound == 0 || end + margin <= bound )) || return 0
   done
   land_wait_reaches "$(( mins + margin ))" && return 0
   bound=$(lease_until)
   (( bound > 0 && end + margin <= bound )) && [[ ! -e $BC/lease.gone ]] || return 0
-  COALESCE_END=$end
   while (( ! lapsed )) && [[ -z $stop && ! -e $BC/lease.gone ]]; do
+    land_coalesce_poll_only || break   # a poll may expose work that only the main loop can advance
     count=0
     for (( k = 0; k < N; k++ )); do
       [[ ${VERDICT[$k]} == accepted && -z ${LANDED_AT[$k]:-} ]] && count=$(( count + 1 ))
@@ -3400,7 +3417,12 @@ land_coalesce_wait() {
     (( now < end && now + margin < bound )) || break
     (( $(r_inflight) > 0 && r_silent <= r_lost )) || break
     (( r_until == 0 || now < r_until )) && time_left "$(( r_tail + 1 ))" || break
-    if (( ! announced )); then log "coalesce: $count ready files (< $min): waiting up to ${mins}s"; announced=1; fi
+    if (( ! announced )); then
+      for (( k = 0; k < N; k++ )); do
+        [[ ${RSTATE[$k]:-} == sent && -z ${VERDICT[$k]} ]] && COALESCE_WAITED[$k]=${RBAT[$k]:-}
+      done
+      log "coalesce: $count ready files (< $min): waiting up to ${mins}s"; announced=1
+    fi
     bound=$(( bound - margin )); (( end >= bound )) || bound=$end
     r_poll "" "$bound"
   done
@@ -4108,7 +4130,6 @@ if (( has_accepted )); then
       drop_head; requeue_postponed
       [[ -z ${BATCH_PUSH_STAMP:-} ]] || date +%s > "$BATCH_PUSH_STAMP"
       log "landed ${#LANDED[@]} files in $C"
-      COALESCE_END=0
       gap_waits=0; yield_waits=0; yield_t0=0   # (the next landing waits its gap and turn again: past a cap, one push, never a burst)
       continue
     fi

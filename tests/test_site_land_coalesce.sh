@@ -124,16 +124,24 @@ run_case() (
     [[ $1 == events || ( $name == slow_reconcile && $1 == status ) ]] || return 94
     echo "$*" >> "$d/polls"
     local elapsed=${4:-0} events='[]' k result
-    [[ $name != leasegone && $name != growing* && $name != drain && $name != slow_* ]] || elapsed=5
+    [[ $name != leasegone && $name != growing* && $name != drain && $name != slow_* && $name != poll_sync && $name != rewave_* ]] || elapsed=5
     [[ $name != slow_compare ]] || elapsed=40
     if [[ $name == mismatch ]]; then
       [[ -s $(recheck_outbox_file) && -s $d/rechecks ]] || touch "$d/mismatch-late"
     fi
     sleep "$elapsed"
     if [[ $name == silent ]]; then printf '{"status":503}'; return; fi
-    if [[ $name == growing* || $name == drain || $name == slow_* || ( $name == sync && $(cat "$d/clock") -ge 100550 ) ]]; then
+    if [[ $name == growing* || $name == drain || $name == slow_* || $name == poll_sync || $name == rewave_* || ( $name == sync && $(cat "$d/clock") -ge 100550 ) ]]; then
       for (( k=1; k<N; k++ )); do
-        if [[ $name == sync ]]; then result='{"verdict":"fault","reason":"server: main checkout is behind oma_commit"}'
+        if [[ $name == poll_sync ]]; then (( k == 1 )) || continue; fi
+        if [[ $name == rewave_* ]]; then
+          if [[ ! -e $d/second-wave ]]; then
+            [[ $name != rewave_timeout && $name != rewave_new_batch ]] && (( k == 1 )) || continue
+          else
+            [[ $name == rewave_new_file || $name == rewave_new_batch ]] && (( k >= 3 )) || continue
+          fi
+        fi
+        if [[ $name == sync || $name == poll_sync ]]; then result='{"verdict":"fault","reason":"server: main checkout is behind oma_commit"}'
         else result=$(jq -nc --arg ec "${ENV_COMMIT:-$START}" '{verdict:"accepted",env_commit:$ec,env_pinned:true,parity:"reviewed",checks:["compile"]}'); fi
         events=$(jq -nc --argjson es "$events" --arg id "s$k" --argjson r "$result" '$es + [{type:"job.done",data:{id:$id,result:$r}}]')
       done
@@ -173,13 +181,28 @@ run_case() (
     silent) SITE_COALESCE_WAIT_MIN=10; r_lost=4 ;;
     sync) SITE_COALESCE_WAIT_MIN=10 ;;
     slow_*) SITE_COALESCE_WAIT_MIN=1; EXPIRY=100180; add_files 3 "" ;;
+    unsent|resend|depwait|poll_sync) SITE_COALESCE_WAIT_MIN=1; add_files 3 "" ;;
+    rewave_*) SITE_COALESCE_WAIT_MIN=1; SITE_COALESCE_MIN_FILES=2; add_files 4 "" ;;
     empty_remote) SITE_COALESCE_WAIT_MIN=1; REMOTE=1; LAND_FINAL=0 ;;
     no_remote) SITE_COALESCE_WAIT_MIN=1; LAND_FINAL=0 ;;
     final_remote) SITE_COALESCE_WAIT_MIN=1; REMOTE=1; add_files 2 "" ;;
   esac
   case $name in
-    decimal|exact_on|rewait|leasegone|defaults|deadline|lease|wavebound|remotebound|landbound|threshold|growing*|drain|mismatch|tail|silent|sync|slow_*|off_*)
+    decimal|exact_on|rewait|leasegone|defaults|deadline|lease|wavebound|remotebound|landbound|threshold|growing*|drain|mismatch|tail|silent|sync|slow_*|off_*|unsent|resend|depwait|poll_sync|rewave_*)
       REMOTE=1; LAND_FINAL=0; (( N > 1 )) || add_files 2 "" ;;
+  esac
+  case $name in
+    unsent|resend|depwait)
+      # One accept, one check still on hz1, and one file the poll-only wait cannot advance.
+      unset 'RSTATE[2]' 'RBAT[2]'
+      case $name in
+        unsent) R_TODO=(2); r_ready 2 || return 96 ;;
+        resend) R_TODO=(2); RSYNC[2]=1; RSYNCB[2]=$START; RSYNCAT[2]=100000; r_syncnext=100000 ;;
+        depwait)
+          PATHS[0]=statements/fresh.lean; KIND[0]=statements
+          PATHS[2]=proofs/fresh.lean; KIND[2]=proofs
+          [[ $(r_depwait) == 1 ]] || return 96 ;;
+      esac ;;
   esac
   if [[ $name == mismatch ]]; then
     add_files 3 ""; VERDICT[2]=defer; RSAMPLE[2]=1; RMIS[2]='Lean mismatch'
@@ -215,6 +238,25 @@ run_case() (
     [[ $name != slow_tree ]] || printf '%s %s\n' "${PASSED[1]:-0}" "${PASSED[2]:-0}" > "$d/passed"
   fi
   land_accepted > "$d/out" 2> "$d/log"
+  if [[ $name == depwait ]]; then r_ready 2 && echo ready > "$d/unblocked"; fi
+  if [[ $name == rewave_* ]]; then
+    cat "$d/clock" > "$d/first-wave-time"; touch "$d/second-wave"
+    # A result arriving between waves makes a new small landing, with old checks still in flight.
+    k=2; [[ $name != rewave_timeout && $name != rewave_new_batch ]] || k=1
+    r_result "$k" "$(jq -nc --arg ec "$START" '{verdict:"accepted",env_commit:$ec,env_pinned:true,parity:"reviewed",checks:["compile"]}' | base64)" 2>> "$d/log"
+    if [[ $name == rewave_new_file ]]; then
+      # Same remote batch, genuinely new file: a new check counts even without a new batch ID.
+      N=5; k=4; PATHS[$k]=statements/n4.lean; VERDICT[$k]=""; KIND[$k]=statements; STATUS[$k]=A
+      BLOB[$k]=${BLOB[0]}; SEQ[$k]=5; HANDLE[$k]=alice; ENTRY[$k]=entry5; CLAIMS[$k]=""; SLOW[$k]=0; RUNF[$k]=0
+      RSTATE[$k]=sent; RBAT[$k]=batch; RBASE[$k]=$START; BYID[s4]=$k
+    elif [[ $name == rewave_new_batch ]]; then
+      # Same file, new retry batch: it also earns a fresh wait after the old wait expired.
+      RBAT[3]=retry; RB+=(retry); RAFTER[retry]=0
+    fi
+    second_idx=$k
+    land_accepted >> "$d/out" 2>> "$d/log"
+    printf '%s\n' "${LANDED_AT[$second_idx]:-}" > "$d/second-landed"
+  fi
   [[ ! -e $d/spin ]] || return 93
   printf '%s\n' "${VERDICT[@]}" > "$d/verdicts"
   printf '%s\n' "${REASON[@]}" > "$d/reasons"
@@ -230,11 +272,12 @@ run_case() (
 check() {
   local name=$1 mode=$2 plans=$3 landed=$4 keep_switch=${5:-1}
   run_case "$name" "$mode" "$keep_switch" || { fail "$name: landing loop failed"; tail -4 "$fx/$name/log"; }
-  local d="$fx/$name" n
+  local d="$fx/$name" n f
   n=$(wc -l < "$d/plans" | tr -d ' ')
   [[ $n == "$plans" ]] || fail "$name: $n plans, expected $plans"
   if [[ $landed == yes ]]; then
-    [[ -s $d/tip && $(cat "$d/tip") == "$(cat "$d/landed")" ]] || fail "$name: not pushed/recorded"
+    f=landed; [[ $name != rewave_* ]] || f=second-landed
+    [[ -s $d/tip && $(cat "$d/tip") == "$(cat "$d/$f")" ]] || fail "$name: not pushed/recorded"
   else [[ -z $(cat "$d/landed") ]] || fail "$name: file unexpectedly landed"; fi
 }
 # With either setting of main's keep-plan switch, all non-exact coalescing switches are inert.
@@ -270,6 +313,26 @@ for name in decimal rewait exact_on; do
   mode=on; [[ $name != exact_on ]] || mode=bare
   check "$name" "$mode" 1 yes
   [[ $(cat "$fx/$name/clock") == 100060 ]] || fail "$name: not one minute total"
+done
+for name in unsent resend depwait; do
+  check "$name" on 1 yes
+  [[ $(cat "$fx/$name/clock") == 100000 && ! -e $fx/$name/polls && ! -e $fx/$name/sleeps ]] || fail "$name: pending main-loop work delayed the wave"
+  [[ $(wc -l < "$fx/$name/pushes") == 1 && $(cat "$fx/$name/plan-files") == 0 ]] || fail "$name: ready file did not land at once"
+done
+[[ $(cat "$fx/depwait/unblocked") == ready ]] || fail 'depwait: landing did not free the dependent for submission'
+check poll_sync on 1 yes
+[[ $(cat "$fx/poll_sync/clock") == 100005 && $(wc -l < "$fx/poll_sync/polls") == 1 ]] || fail 'poll sync: kept waiting after a poll exposed a resend'
+[[ $(cat "$fx/poll_sync/remote-state") == '1 100095 103000 0' ]] || fail 'poll sync: changed the retry state'
+for name in rewave_threshold rewave_timeout rewave_new_file rewave_new_batch; do
+  check "$name" on 2 yes
+  first=100005; end=100005; waits=1
+  case $name in
+    rewave_timeout) first=100060; end=100060 ;;
+    rewave_new_file) end=100010; waits=2 ;;
+    rewave_new_batch) first=100060; end=100070; waits=2 ;;
+  esac
+  [[ $(cat "$fx/$name/first-wave-time") == "$first" && $(cat "$fx/$name/clock") == "$end" ]] || fail "$name: wrong wait across landings"
+  [[ $(grep -c 'coalesce: .*waiting up to' "$fx/$name/log") == "$waits" && $(wc -l < "$fx/$name/pushes") == 2 ]] || fail "$name: repeated or missing wait/landing"
 done
 check threshold on 1 yes
 [[ ! -e $fx/threshold/sleeps ]] || fail 'configured threshold: waited with enough files'
