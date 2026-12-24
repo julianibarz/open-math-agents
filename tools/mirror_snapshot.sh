@@ -5,15 +5,20 @@ set +xv
 set -euo pipefail
 umask 077
 mode=${1:---incremental}
-[[ $mode == --base || $mode == --seed || $mode == --incremental ]] || { echo 'usage: mirror_snapshot.sh [--base|--seed|--incremental]' >&2; exit 2; }
+[[ $mode == --base || $mode == --seed || $mode == --incremental || $mode == --publish-dir ]] || { echo 'usage: mirror_snapshot.sh [--base|--seed|--incremental|--publish-dir DIR]' >&2; exit 2; }
+args=("$mode"); marker=${2:-}; artifact_dir=
+if [[ $mode == --publish-dir ]]; then
+  artifact_dir=${2:?--publish-dir requires an artifact directory}
+  args+=("$artifact_dir"); marker=${3:-}
+fi
 slot=10780; [[ $mode != --incremental ]] || slot=880
-if [[ ${2:-} != --within-slot ]]; then
-  exec timeout -k 5 "$(( slot + 10 ))" bash "$0" "$mode" --within-slot
+if [[ $marker != --within-slot ]]; then
+  exec timeout -k 5 "$(( slot + 10 ))" bash "$0" "${args[@]}" --within-slot
 fi
 start=$SECONDS
 here=$(cd "$(dirname "$0")" && pwd)
 config=${OMA_MIRROR_ENV_FILE:-/etc/oma-mirror/r2.env}
-if [[ -e $config ]]; then
+if [[ ${OMA_MIRROR_STORE:-r2} != dir && -e $config ]]; then
   owner=0
   [[ $config == /etc/oma-mirror/r2.env ]] || owner=$EUID
   [[ $(stat -c '%u:%a' "$config") == "$owner:600" || $(stat -c '%u:%a' "$config") == "$owner:400" ]] || {
@@ -22,10 +27,16 @@ if [[ -e $config ]]; then
   source "$config"
 fi
 : "${OMA_MIRROR_STATE:=/var/lib/oma-mirror}" "${OMA_MIRROR_STORE:=r2}"
+: "${OMA_MIRROR_EPHEMERAL_BASE:=0}"
+[[ $OMA_MIRROR_EPHEMERAL_BASE == 0 || ( $OMA_MIRROR_EPHEMERAL_BASE == 1 && $mode == --base && $OMA_MIRROR_STORE == dir ) ]] || {
+  echo 'ephemeral base requires the opt-in dir base build' >&2; exit 1;
+}
 : "${OMA_MIRROR_KEEP_PREVIOUS_SECONDS:=21600}"
 [[ $OMA_MIRROR_KEEP_PREVIOUS_SECONDS =~ ^(0|[1-9][0-9]{0,8})$ ]] || exit 1
 : "${OMA_MIRROR_WARN_AFTER:=3}" "${OMA_MIRROR_MAX_MB:=512}" "${OMA_MIRROR_MULTIPART_MB:=512}"
-case "$OMA_MIRROR_STORE" in r2|path) ;; *) exit 1;; esac
+case "$OMA_MIRROR_STORE" in r2|path|dir) ;; *) exit 1;; esac
+[[ $OMA_MIRROR_STORE != dir || $mode == --base ]] || { echo 'dir store requires --base' >&2; exit 1; }
+[[ $mode != --publish-dir || $OMA_MIRROR_STORE == r2 ]] || { echo '--publish-dir requires the r2 store' >&2; exit 1; }
 for n in "$OMA_MIRROR_WARN_AFTER" "$OMA_MIRROR_MAX_MB" "$OMA_MIRROR_MULTIPART_MB"; do
   [[ $n =~ ^[1-9][0-9]{0,5}$ ]] || exit 1
 done
@@ -48,7 +59,7 @@ if [[ $mode == --incremental ]]; then
   printf '\tpackedGitLimit = 256m\n\tdeltaBaseCacheLimit = 64m\n[pack]\n\tthreads = 1\n\twindowMemory = 64m\n' >> "$GIT_CONFIG_GLOBAL"
 fi
 chmod 600 "$GIT_CONFIG_GLOBAL"
-if [[ $mode != --seed ]]; then
+if [[ $mode != --seed && $mode != --publish-dir ]]; then
   token_file=${OMA_MIRROR_GITHUB_TOKEN_FILE:-/etc/lts/github-read.token}
   github_token=${OMA_MIRROR_GITHUB_TOKEN:-}
   unset OMA_MIRROR_GITHUB_TOKEN
@@ -88,15 +99,34 @@ if [[ $OMA_MIRROR_STORE == r2 ]]; then
   chmod 600 "$work/curlconfig"
   unset credentials OMA_MIRROR_R2_ACCESS_KEY_ID OMA_MIRROR_R2_SECRET_ACCESS_KEY
   endpoint="https://$OMA_MIRROR_R2_ACCOUNT_ID.r2.cloudflarestorage.com/$OMA_MIRROR_R2_BUCKET"
-else
+elif [[ $OMA_MIRROR_STORE == path ]]; then
   : "${OMA_MIRROR_PATH:?directory served over HTTPS}"
   mkdir -p "$OMA_MIRROR_PATH"
+else
+  : "${OMA_MIRROR_OUT:?empty artifact output directory}"
+  python3 -I - "$OMA_MIRROR_OUT" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if p.is_symlink() or (p.exists() and (not p.is_dir() or any(p.iterdir()))):
+    sys.exit('artifact output must be an empty directory (not a symlink)')
+p.mkdir(parents=True, exist_ok=True)
+PY
 fi
+validate_manifest() {
+  if [[ $OMA_MIRROR_STORE == dir || $mode == --publish-dir ]]; then
+    python3 -I "$here/mirror_artifact.py" manifest "$1"
+  else
+    python3 -I "$here/mirror_manifest.py" "$1"
+  fi
+}
 # Authenticated GETs also supply the manifest ETag for a conditional, cross-host publication.
 get() {
   local key=$1 dest=$2 limit=$3 status budget
   budget=$(remaining); (( budget > 5 )) || return 1
-  if [[ $OMA_MIRROR_STORE == path ]]; then
+  if [[ $OMA_MIRROR_STORE == dir ]]; then
+    # A fresh artifact has no remote state and never reads R2 credentials.
+    return 44
+  elif [[ $OMA_MIRROR_STORE == path ]]; then
     [[ -f $OMA_MIRROR_PATH/$key ]] || return 44
     cp "$OMA_MIRROR_PATH/$key" "$dest" || return 1
     [[ $(wc -c < "$dest") -le $limit ]] || return 1
@@ -132,7 +162,7 @@ s3_request() {
     "$@" "$endpoint/$resource"
 }
 verify_uploaded() {
-  local key=$1 digest=$2 size=$3 status
+  local key=$1 digest=$2 size=$3 status budget
   status=$(s3_request HEAD "$key" '' /dev/null "$work/upload-headers") || return 1
   [[ $status == 200 ]] || return 1
   python3 -I - "$work/upload-headers" "$size" <<'PY' || return 1
@@ -141,6 +171,22 @@ lengths = [line.split(':', 1)[1].strip() for line in pathlib.Path(sys.argv[1]).r
            if line.lower().startswith('content-length:')]
 assert lengths and lengths[-1] == sys.argv[2], 'uploaded object size mismatch'
 PY
+  if [[ $mode == --publish-dir ]]; then
+    # No multi-GB verification file. pipefail checks curl as well as the hash;
+    # HTTP failure/redirects cannot pass on a matching body alone.
+    budget=$(remaining); (( budget > 5 )) || return 1
+    curl -q --config "$work/curlconfig" --aws-sigv4 'aws:amz:auto:s3' \
+      --fail --silent --show-error --proto '=https' --connect-timeout 20 --max-time "$budget" \
+      --max-filesize "$size" --dump-header "$work/stream-headers" \
+      --output - "$endpoint/$key" | python3 -I "$here/mirror_artifact.py" hash-stream "$digest" "$size" || return 1
+    python3 -I - "$work/stream-headers" <<'PY' || return 1
+import pathlib, sys
+statuses = [line.split()[1] for line in pathlib.Path(sys.argv[1]).read_text().splitlines()
+            if line.startswith('HTTP/')]
+assert statuses and statuses[-1] == '200', 'uploaded object GET failed'
+PY
+    return 0
+  fi
   get "$key" "$work/upload-check.bundle" "$size" || return 1
   if [[ $(wc -c < "$work/upload-check.bundle") -ne $size || $(sha256sum "$work/upload-check.bundle" | cut -d ' ' -f1) != "$digest" ]]; then
     echo 'oma-mirror: uploaded object sha256/size mismatch' >&2
@@ -247,7 +293,13 @@ put() {
   local src=$1 key=$2 digest=$3 budget cache content status current rc=0
   local conditional=() retries=()
   budget=$(remaining); (( budget > 5 )) || return 1
-  if [[ $OMA_MIRROR_STORE == path ]]; then
+  if [[ $OMA_MIRROR_STORE == dir ]]; then
+    mkdir -p "$OMA_MIRROR_OUT/$(dirname "$key")" || return 1
+    # Same-filesystem rename in Actions; no second multi-GB staging copy.
+    mv "$src" "$OMA_MIRROR_OUT/$key" || return 1
+    # Keep the small manifest available for bookkeeping below.
+    [[ $key != manifest.json ]] || cp "$OMA_MIRROR_OUT/$key" "$src"
+  elif [[ $OMA_MIRROR_STORE == path ]]; then
     # Shared store lock + compare-and-swap for independent local producers.
     exec 8> "$OMA_MIRROR_PATH/.manifest.lock"
     flock 8 || return 1
@@ -343,7 +395,7 @@ remove_incremental() (
     flock 8 || return 1
   fi
   get manifest.json "$work/live.json" 16777216 || return 1
-  python3 -I "$here/mirror_manifest.py" "$work/live.json" > "$work/live-chain" || return 1
+  validate_manifest "$work/live.json" > "$work/live-chain" || return 1
   record_incrementals "$work/live-chain" || return 1
   if grep -Fq " $key" "$work/live-chain"; then return 2; fi
   if [[ $OMA_MIRROR_STORE == path ]]; then rm -f "$OMA_MIRROR_PATH/$key"
@@ -392,18 +444,83 @@ load_manifest() {
       expected=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$work/headers" | tail -1)
       [[ $expected =~ ^\"[a-zA-Z0-9-]+\"$ ]] || { echo 'missing/invalid manifest ETag' >&2; exit 1; }
     fi
-    python3 -I "$here/mirror_manifest.py" "$work/old.json" > "$work/chain"
+    validate_manifest "$work/old.json" > "$work/chain"
     record_incrementals "$work/chain"
     loaded=1
   elif (( rc != 44 )); then exit 1
-  elif [[ $mode != --base ]]; then echo 'publish a base with --base before starting the incremental timer' >&2; exit 1
+  elif [[ $mode != --base && $mode != --publish-dir ]]; then echo 'publish a base with --base before starting the incremental timer' >&2; exit 1
   fi
 }
+if [[ $mode == --publish-dir ]]; then
+  # Verify the entire closed set before any remote request or upload. Never execute artifact code.
+  python3 -I "$here/mirror_artifact.py" verify "$artifact_dir" > "$work/new-chain"
+  artifact_dir=$(cd "$artifact_dir" && pwd)
+  cp "$artifact_dir/manifest.json" "$work/manifest.json"
+  repo="$work/artifact.git"
+  git init -q --bare "$repo"
+  while read -r from to sha size key; do
+    GIT_NO_LAZY_FETCH=1 git -C "$repo" bundle verify "$artifact_dir/$key"
+    GIT_NO_LAZY_FETCH=1 git -C "$repo" -c gc.auto=0 -c maintenance.auto=false \
+      fetch -q --no-tags "$artifact_dir/$key" refs/heads/main:refs/heads/main
+    [[ $(git -C "$repo" rev-parse main) == "$to" ]]
+  done < "$work/new-chain"
+  base_tip=$(head -1 "$work/new-chain" | cut -d ' ' -f2)
+  new_tip=$(tail -1 "$work/new-chain" | cut -d ' ' -f2)
+  guard_artifact() {
+    # Same ancestry/watermark guards as --base, with no fetch, bridge, or rewrite.
+    if (( loaded )); then
+      for pair in "$(head -1 "$work/chain" | cut -d ' ' -f2) $base_tip" "$(tail -1 "$work/chain" | cut -d ' ' -f2) $new_tip"; do
+        read -r accepted candidate <<< "$pair"
+        GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$accepted" "$candidate" 2>/dev/null || {
+          echo 'oma-mirror: refusing an older or divergent artifact tip' >&2; return 1;
+        }
+      done
+      python3 -I "$here/mirror_artifact.py" advance "$work/manifest.json" "$work/old.json" || return 1
+    fi
+    if [[ -f $OMA_MIRROR_STATE/last-tip ]]; then
+      read -r accepted < "$OMA_MIRROR_STATE/last-tip"
+      [[ $accepted =~ ^[0-9a-f]{40}$ ]] || return 1
+      GIT_NO_LAZY_FETCH=1 git -C "$repo" merge-base --is-ancestor "$accepted" "$new_tip" 2>/dev/null || {
+        echo 'oma-mirror: refusing artifact behind local watermark' >&2; return 1;
+      }
+    fi
+  }
+  load_manifest
+  guard_artifact
+  while read -r from to sha size key; do
+    publish_rc=0
+    put "$artifact_dir/$key" "$key" "$sha" || publish_rc=$?
+    if (( publish_rc == 17 )); then
+      # An existing incremental must match exactly; rewriting the manifest is forbidden.
+      verify_uploaded "$key" "$sha" "$size"
+    else (( publish_rc == 0 )) || exit "$publish_rc"; fi
+  done < "$work/new-chain"
+  for publish_attempt in 1 2 3; do
+    load_manifest
+    guard_artifact
+    printf '%s\n' "$new_tip" > "$work/last-tip"; mv -f "$work/last-tip" "$OMA_MIRROR_STATE/last-tip"
+    record_incrementals "$work/new-chain"
+    publishing=1; publish_rc=0
+    put "$work/manifest.json" manifest.json "$(sha256sum "$work/manifest.json" | cut -d ' ' -f1)" || publish_rc=$?
+    (( publish_rc != 0 )) || break
+    [[ $publish_rc == 18 && $publish_attempt -lt 3 ]] || exit "$publish_rc"
+  done
+  record_incrementals "$work/new-chain" confirmed
+  printf '0\n' > "$work/failures"; mv -f "$work/failures" "$OMA_MIRROR_STATE/failures"
+  echo "oma-source=producer result=ok mode=$mode store=$OMA_MIRROR_STORE tip=$new_tip"
+  exit 0
+fi
 load_manifest
 url=https://github.com/lefttosolve2/open-math-agents
 if [[ $mode == --base ]]; then
-  : "${OMA_MIRROR_BASE_REPO:?--base requires a job-local clone, never hz1 oma.git}"
-  repo=$OMA_MIRROR_BASE_REPO
+  if [[ $OMA_MIRROR_EPHEMERAL_BASE == 1 ]]; then
+    # Only this private, script-created repo may be released before verification.
+    repo="$work/build.git"
+    git init -q --bare --initial-branch=main "$repo"
+  else
+    : "${OMA_MIRROR_BASE_REPO:?--base requires a job-local clone, never hz1 oma.git}"
+    repo=$OMA_MIRROR_BASE_REPO
+  fi
   [[ $(git -C "$repo" rev-parse --is-shallow-repository) == false ]]
 else
   repo="$OMA_MIRROR_STATE/incremental.git"
@@ -491,13 +608,18 @@ verify_bundle() {
   git -C "$work/verify.git" update-ref refs/heads/main "$new_tip"
   if [[ $bundle_kind == base ]]; then
     GIT_NO_LAZY_FETCH=1 git -C "$work/verify.git" fsck --full --no-dangling
-    rm -rf "$work/verify.git"
+    if [[ $OMA_MIRROR_EPHEMERAL_BASE == 1 ]]; then repo="$work/verify.git"
+    else rm -rf "$work/verify.git"; fi
   fi
   sha=$(sha256sum "$bundle" | cut -d ' ' -f1); size=$(wc -c < "$bundle" | tr -d '[:space:]')
 }
 make_bundle() {
   local rc=0 existing_from existing_to existing_sha existing_size existing_url
   GIT_NO_LAZY_FETCH=1 git -C "$repo" -c pack.threads=1 -c pack.windowMemory=64m bundle create "$work/new.bundle" "${revisions[@]}"
+  if [[ $OMA_MIRROR_EPHEMERAL_BASE == 1 ]]; then
+    [[ $repo == "$work/build.git" && $bundle_kind == base ]]
+    rm -rf -- "$work/build.git"
+  fi
   verify_bundle "$work/new.bundle"
   if [[ $bundle_kind == base ]]; then bundle_url="base/$sha.bundle"
   else bundle_url="inc/${bundle_from:0:12}-${new_tip:0:12}.bundle"; fi
@@ -600,7 +722,7 @@ else:
 m.update(created_at=now, fetched_at=now, failures=0)
 print(json.dumps(m))
 PY
-  python3 -I "$here/mirror_manifest.py" "$work/manifest.json" > "$work/new-chain"
+  validate_manifest "$work/manifest.json" > "$work/new-chain"
   printf '%s\n' "$new_tip" > "$work/last-tip"; mv -f "$work/last-tip" "$OMA_MIRROR_STATE/last-tip"
   record_incrementals "$work/new-chain"
   publishing=1

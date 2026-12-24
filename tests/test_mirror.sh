@@ -9,9 +9,10 @@ export OMA_MIRROR_GITHUB_TOKEN_FILE="$T/no-production-token"
 FAILS=0
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 # Trap interception makes this safe even if a test regresses past the failed mktemp.
-python3 - "$ROOT" <<'PYTEST' || fail 'mktemp failure did not exit before trap/fixtures'
+python3 - "$ROOT" "${1:-}" <<'PYTEST' || fail 'mktemp failure did not exit before trap/fixtures'
 import pathlib, subprocess, sys
-for name in ('test_mirror.sh', 'test_ws_cache_fetch.sh', 'test_batch_setup.sh'):
+names = ('test_mirror.sh',) if sys.argv[2] == '--artifact-only' else ('test_mirror.sh', 'test_ws_cache_fetch.sh', 'test_batch_setup.sh')
+for name in names:
     result = subprocess.run(['bash', '-c', '''
 mktemp() { return 1; }
 trap() { exit 99; }
@@ -35,6 +36,11 @@ for secret in "$FIXTURE_WRITE_SECRET" "$FIXTURE_READ_SECRET" "$FIXTURE_TOKEN" "$
   if [[ $* == *"$secret"* ]]; then echo 'git argv leaked credentials' >> "$FX/violations"; exit 99; fi
 done
 [[ $* != *" remote get-url "* ]] || exec "$REAL_GIT" "$@"
+if [[ ${CHECK_ARTIFACT_DISK:-0} == 1 && $* == *' bundle unbundle '* ]]; then
+  [[ $1 == -C && $2 == */verify.git && ! -e ${2%/*}/build.git ]] || {
+    echo 'artifact source clone overlaps verification import' >> "$FX/violations"; exit 99;
+  }
+fi
 if [[ ${TRUNCATE_BUNDLE:-0} == 1 && $* == *' bundle create '* ]]; then
   "$REAL_GIT" "$@" || exit
   while (( $# )); do
@@ -258,7 +264,13 @@ if upload:
     print('200', end='')
 else:
     record('download ' + name)
-    if producer:
+    streaming = arg('--output') == '-'
+    if producer and streaming:
+        check('--retry' not in args and '--fail' in args, 'stream GET cannot retry into the hash')
+        check('--write-out' not in args, 'stream hash contaminated by HTTP status')
+        check(not (pathlib.Path(arg('--dump-header')).parent / 'upload-check.bundle').exists(), 'verification download stored on disk')
+        record('stream ' + name)
+    elif producer:
         check(arg('--retry') == '2' and arg('--retry-delay') == '5', 'producer GET retry policy')
         check(arg('--retry-max-time') == arg('--max-time'), 'producer GET retry budget')
     elif name.endswith('.bundle'):
@@ -267,6 +279,10 @@ else:
     else: check(arg('--max-time') == '300', 'manifest GET limit')
     if os.environ.get('REDIRECT_READ') == name:
         # A 302 succeeds under curl --fail but yields no bundle/manifest; it must never be followed.
+        if streaming:
+            pathlib.Path(arg('--dump-header')).write_text('HTTP/2 302\r\n')
+            sys.stdout.buffer.write((p / 'store' / name).read_bytes())
+            sys.exit(0)
         pathlib.Path(arg('--output')).write_bytes(b''); sys.exit(0)
     if os.environ.get('CURL_FAIL_ONCE') == '1' and not (p / 'curl.failed').exists():
         (p / 'curl.failed').touch(); sys.exit(22)
@@ -280,6 +296,14 @@ else:
     if not src.exists():
         print('404', end=''); sys.exit(0 if producer else 22)
     if src.stat().st_size > int(arg('--max-filesize')): sys.exit(63)
+    if streaming:
+        body = src.read_bytes()
+        if os.environ.get('BAD_STREAM_HASH') == '1': body = bytes([body[0] ^ 1]) + body[1:]
+        if os.environ.get('SHORT_STREAM') == '1': body = body[:-1]
+        if os.environ.get('LONG_STREAM') == '1': body += b'!'
+        pathlib.Path(arg('--dump-header')).write_text('HTTP/2 200\r\n')
+        sys.stdout.buffer.write(body)
+        sys.exit(22 if os.environ.get('FAILED_STREAM') == '1' else 0)
     shutil.copyfile(src, arg('--output'))
     if producer:
         pathlib.Path(arg('--dump-header')).write_text('ETag: "' + hashlib.sha256(src.read_bytes()).hexdigest() + '"\r\n')
@@ -320,6 +344,12 @@ git -C "$T/seed" add -A; git -C "$T/seed" commit -qm initial
 git -C "$T/seed" tag ignore-tag
 git -C "$T/seed" branch ignore-branch
 git -C "$T/seed" push -q "$T/origin.git" main ignore-branch --tags
+python3 -I "$ROOT/tests/test_mirror_artifact.py" "$ROOT" "$T" || fail 'artifact build/publication regression'
+if [[ ${1:-} == --artifact-only ]]; then
+  (( FAILS == 0 )) || exit 1
+  echo 'test_mirror: artifact checks passed (legacy consumer suite not run)'
+  exit 0
+fi
 snapshot() {
   local state=state rc=0
   [[ ${1:-} != --base ]] || state=base-state
