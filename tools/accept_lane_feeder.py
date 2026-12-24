@@ -50,8 +50,9 @@ def settings(c, env, loop, state_dir):
         return result
 
     c.inflight = integer("OMA_ACCEPT_LANE_INFLIGHT", 4 if c.key_mode else 1, 1, 32, "ACCEPT_LANE_INFLIGHT")
-    c.idle_only = bool(integer("OMA_ACCEPT_LANE_IDLE_ONLY", 0 if c.key_mode else 1, 0, 1, "ACCEPT_LANE_IDLE_ONLY"))
-    order = env.get("OMA_ACCEPT_LANE_ORDER", "normal" if c.key_mode else "last")
+    c.max_held = integer("OMA_ACCEPT_LANE_MAX_HELD", 800, 1, 5000)
+    c.idle_only = bool(integer("OMA_ACCEPT_LANE_IDLE_ONLY", 1, 0, 1, "ACCEPT_LANE_IDLE_ONLY"))
+    order = env.get("OMA_ACCEPT_LANE_ORDER", "last")
     if order not in ("normal", "last"):
         raise ValueError("OMA_ACCEPT_LANE_ORDER: normal or last required")
     c.order_last = order == "last"
@@ -223,6 +224,11 @@ class Feeder:
             except FileNotFoundError:
                 pass
             self._validate()
+            restart = self.data["restart"]
+            if restart["active"]:
+                restart["failures"] = min(32, restart["failures"] + 1)
+                restart["until"] = time.time() + min(3600, 60 * 2 ** min(6, restart["failures"] - 1))
+            restart["active"] = True  # Durable before requests; SIGKILL cannot clear it.
             self._save()  # Refuse to start if durable scheduling cannot be written.
             self.heartbeat(force=True)
         except Exception:
@@ -230,9 +236,17 @@ class Feeder:
             raise
 
     def _validate(self):
-        if (not isinstance(self.data, dict) or set(self.data) != {"cooldowns", "pending"}
+        if isinstance(self.data, dict) and set(self.data) == {"cooldowns", "pending"}:
+            self.data["restart"] = {"active": bool(self.data["pending"]), "failures": 0, "until": 0}
+        if (not isinstance(self.data, dict) or set(self.data) != {"cooldowns", "pending", "restart"}
                 or not all(isinstance(v, dict) for v in self.data.values())):
             raise ValueError("invalid feeder state")
+        restart = self.data["restart"]
+        if (set(restart) != {"active", "failures", "until"} or type(restart["active"]) is not bool
+                or type(restart["failures"]) is not int or not 0 <= restart["failures"] <= 32
+                or type(restart["until"]) not in (int, float)
+                or not math.isfinite(restart["until"]) or restart["until"] < 0):
+            raise ValueError("invalid restart state")
         for source, v in self.data["cooldowns"].items():
             if (source not in ("site", "gateway") or not isinstance(v, dict) or set(v) != {"until", "delay"}
                     or type(v["until"]) not in (int, float) or not math.isfinite(v["until"]) or v["until"] < 0
@@ -243,9 +257,12 @@ class Feeder:
             if isinstance(v, dict) and set(v) == {"seqs", "mode"}:
                 v.update(intent_until=time.time() + SITE_TIMEOUT + SITE_LEASE if not v["seqs"] else 0,
                          lease_until=time.time() + SITE_TIMEOUT + SITE_LEASE, renew_until=None, batch=None)
+            if isinstance(v, dict) and set(v) == {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch"}:
+                v["reserved"] = 200 if v["intent_until"] else 0
             if (not re.fullmatch(r"c[0-9]{14}hzl[0-9a-f]{8,16}", claim) or not isinstance(v, dict)
-                    or set(v) != {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch"}
+                    or set(v) != {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch", "reserved"}
                     or v["mode"] not in ("live", "shadow")
+                    or type(v["reserved"]) is not int or not 0 <= v["reserved"] <= 200
                     or not isinstance(v["seqs"], list) or any(type(n) is not int for n in v["seqs"])):
                 raise ValueError("invalid pending claim")
             for key in ("intent_until", "lease_until", "renew_until"):
@@ -278,6 +295,20 @@ class Feeder:
 
     def close(self):
         self.owner.close()
+
+    def restart_left(self):
+        with self.lock:
+            return max(0, self.data["restart"]["until"] - time.time())
+
+    def finish(self, clean):
+        with self.lock:
+            if clean and not self.data["pending"] and not self.failed:
+                self.data["restart"] = {"active": False, "failures": 0, "until": 0}
+                self._save()
+
+    def held_count(self):
+        with self.lock:
+            return sum(max(len(row["seqs"]), row["reserved"]) for row in self.data["pending"].values())
 
     def stopping(self):
         if os.path.exists(self.cfg.stop_file) and not self.stop.is_set():
@@ -330,13 +361,14 @@ class Feeder:
             })
             self.last_beat = now
 
-    def remember(self, claim, mode, seqs, uncertain=False):
+    def remember(self, claim, mode, seqs, uncertain=False, reserved=200):
         with self.lock:
             row = self.data["pending"].setdefault(claim, {
                 "mode": mode, "seqs": [], "intent_until": 0,
                 "lease_until": time.time() + SITE_TIMEOUT + SITE_LEASE, "renew_until": None, "batch": None})
             row["seqs"] = list(seqs)
             row["intent_until"] = time.time() + SITE_TIMEOUT + SITE_LEASE if uncertain else 0
+            row["reserved"] = reserved if uncertain else 0
             self._save()
 
     def batch(self, claim, batch):

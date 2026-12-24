@@ -1,11 +1,12 @@
 # Accept-lane box feeder
 
-Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; round 4 fixes start at `aef8433eef0`.
+Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; batch B starts at `18d65759428`.
 Nothing is deployed or enabled upstream. The working branch was verified locally; it is not `claude/tenx-publisher-mirror`.
 
 Files changed: `tools/accept_lane.py` integrates the opt-in settings and runtime;
 `tools/accept_lane_feeder.py` supplies durable scheduling, heartbeat, stop handling and release recovery;
-`tests/test_accept_lane_feeder.py` exercises them without sockets; this file and `NOTES.md` document the change.
+`tests/test_accept_lane_feeder.py` exercises them without sockets; this file documents the change.
+Batch B changes only those four files; `NOTES.md` is untouched, following the batch-specific instruction.
 `tools/leanfast.py`, receipt verification, site authorization and all workflows are unchanged.
 
 The original script already repeats claims unless `ACCEPT_LANE_ONCE=1`. `--loop` opts into the new persistent
@@ -28,8 +29,9 @@ echoing them. Existing `ACCEPT_LANE_*` settings otherwise retain their legacy pa
 | `--loop` | Off | Durable feeder runtime; requires a writable state directory; conflicts with `ACCEPT_LANE_ONCE=1`. |
 | `OMA_ACCEPT_LANE_KEYS` **on the box** | `0` | Strict `0` or `1`; `1` selects key-mode scheduling defaults. Contains no key material. |
 | `OMA_ACCEPT_LANE_INFLIGHT` | `1`; key mode `4` | Integer `1..32`, maximum concurrent live claims. Shadow still uses one sampling slot. |
-| `OMA_ACCEPT_LANE_IDLE_ONLY` | `1`; key mode `0` | Strict `0` or `1`; require an empty checker queue and available slots when `1`. Signed capacity still caps every claim. |
-| `OMA_ACCEPT_LANE_ORDER` | `last`; key mode `normal` | Exactly `last` or `normal`. `last` sends `ORDER_LAST + position`; `normal` omits `order` so the gateway assigns it. |
+| `OMA_ACCEPT_LANE_MAX_HELD` | `800` | Integer `1..5000`; total files held across this lane's claims, including uncertain claim reservations. Each new claim shrinks to remaining room; zero room sends no claim. |
+| `OMA_ACCEPT_LANE_IDLE_ONLY` | `1`, including key mode | Strict `0` or `1`; require an empty checker queue and available slots when `1`. Signed capacity still caps every claim. |
+| `OMA_ACCEPT_LANE_ORDER` | `last`, including key mode | Exactly `last` or `normal`. `last` sends `ORDER_LAST + position`; `normal` omits `order` so the gateway assigns it. |
 | `OMA_ACCEPT_LANE_BACKOFF_BASE` | `5` seconds | Integer `1..3600`; initial ceiling for consecutive errors or empty/no-room cycles under `--loop`. |
 | `OMA_ACCEPT_LANE_BACKOFF_MAX` | `60` seconds | Integer from the base through `3600`; maximum exponential backoff ceiling. Base above 60 with max unset refuses startup. |
 | `ACCEPT_LANE_STATE_DIR` | First directory in `STATE_DIRECTORY` | Under `--loop`, must be an existing absolute directory writable by the service user. Holds `feeder.json`, `feeder.lock` and the existing check/sync counters. |
@@ -44,6 +46,18 @@ of one or idle-only mode is honored. If both names are supplied, they must agree
 the other. Heartbeat, STOP, cooldowns and release recovery require
 `--loop`; key mode alone changes scheduling defaults. Heartbeat/STOP paths cannot alias credentials, state,
 check counters or the status file, and cannot be symlinks.
+
+The held-file default is **800 = four default key-mode slots × 200 files per claim**: it preserves that maximum
+while preventing a larger inflight setting from silently taking more files before live credit. Checker batch
+acknowledgement frees checker-room reservations, **not** held-file room; only acknowledged credit/release or
+confirmed lease expiry frees ownership. Admission is serialized across slots, so concurrent claim requests cannot
+spend the same remaining room. Under `--loop`, the journal reserves the requested `n` before HTTP; an uncertain
+claim keeps that full reservation through partial renew/release replies and restarts. Old uncertain journals
+reserve 200 conservatively. Key mode without `--loop` keeps ownership in memory through release failures, including
+the longest possible renewal lease; it has no cross-process recovery guarantee. Use `--loop` for the box service.
+Explicit `OMA_ACCEPT_LANE_IDLE_ONLY=0` and `OMA_ACCEPT_LANE_ORDER=normal` still override the conservative defaults.
+All changed behavior requires the existing opt-ins (`--loop` or `OMA_ACCEPT_LANE_KEYS=1`); both remain off by default,
+as does the master `ACCEPT_LANE_ENABLED` switch. No service was enabled.
 
 For consecutive idle/error cycles numbered `k`, each slot waits a random duration uniformly between half and all
 of `min(max, base * 2^(k-1))`. Successful work resets that sequence. The existing shadow sampling interval and
@@ -123,6 +137,43 @@ status snapshots share a lock, and status writes use unique atomic temporary fil
 A server outage cannot guarantee immediate release. Configuration/state corruption or a competing process refuses
 startup with **2**. Secrets and submitted file contents are never stored in feeder state or heartbeat files.
 
+## Batch B: lapses and restart handling
+
+Site references below are from the read-only checkout `/Users/jibarz/lefttosolve/scratch/am-rebased-build`.
+`lib/submitstore.ts:1612` sweeps expired claimed rows transactionally: it seeds/preserves `sub_keeps.first_at`,
+increments each receipt's lapse count, refunds the claim's attempt, and quarantines the lapsed rows when the
+submission's maximum receipt lapse count reaches **2 + 2 = 4** (`lib/submitstore.ts:224`, `:1624`, `:1629`).
+That first swept lapse starts the **default 96-hour** backstop (`lib/submitstore.ts:260`, `:1616`, `:2205`),
+unless an earlier keep already started it; the site's deprioritization pause can extend the backstop (`:2207`).
+An ordinary release is `report/defer`, not the maintainer-only quarantine `release` action: it clears the claim and
+refunds its attempt without touching lapses or starting a keep (`lib/submitstore.ts:2131`; `lib/acceptlane.ts:55`).
+
+Yes, repeated lease-length outages/hard crashes can reach four lapses on the same file: selection can return to
+the same eligible old submission, with fairness/keep ordering and isolation after two lapses rather than a feeder
+cursor (`lib/submitstore.ts:1499`, `:1568`, `tools/accept_lane.py:826`).
+The claim reply has `refused`/`claims` but **no lapse count** (`lib/submitstore.ts:583`, `:1345`), so neither is treated
+as a lapse counter and no speculative prior-lapse filter was added; a timely acknowledged release avoids a new lapse.
+
+| Stop/failure | Claims and restart behavior |
+| --- | --- |
+| SIGTERM / SIGINT / STOP | Stop admissions; workers cancel batches before release, then a final journal recovery pass runs within the existing stop budget; successful cleanup exits 0. |
+| Unexpected Python worker or main exception | Stop admissions, join workers, and attempt the same final journal recovery; exit 3 keeps the failure marker even if release succeeds. |
+| SIGKILL / process abort / power loss | No cleanup can run; the already durable claim/batch intents and active-process marker survive for startup recovery. |
+| Exit 2 | Configuration/state/lock refusal cannot safely recover; an in-run 401 attempts cleanup but may be unable to authenticate. The example unit's `RestartPreventExitStatus=2` prevents automatic restart. |
+| Exit 3 | Unresolved claims remain journaled; `Restart=on-failure` restarts after `RestartSec=60`, then recovery precedes any new claim. |
+
+Startup already recovered journaled claims; batch B also guarantees the final recovery pass after worker/main
+exceptions (`tools/accept_lane.py:1546`, `:1588`). Recovery renews only within its persisted deadline, cancels known
+or reconciled batches, and reports held files as deferrals; it never accepts (`tools/accept_lane.py:1492`).
+If renewal discovers expiry, it cannot revive that claim (`lib/submitstore.ts:1682`); if release is still impossible,
+expiry can still count as a lapse. Once recovery finishes, a persisted crash streak delays **new admissions** by
+**60, 120, 240, 480, 960, 1920, then 3600 seconds**, capped there (`tools/accept_lane_feeder.py:225`,
+`tools/accept_lane.py:1552`), in addition to systemd's 60 seconds; recovery time can consume this delay.
+The active marker and deadline are saved before requests, so a crash during recovery or backoff increases the next
+delay. Only a clean exit with an empty journal resets the streak (`tools/accept_lane_feeder.py:303`).
+These measures mitigate crash loops; they cannot guarantee zero lapses through repeated hard kills or unavailable
+site/gateway services. Preserve the state directory and monitor pending claims before enabling live credit.
+
 ## Run on a box
 
 Use a dedicated Unix service user and Python 3.10+; only the standard library is required. Install the reviewed
@@ -137,6 +188,9 @@ Example `/etc/lts/accept-lane.env` contains only switches, URLs and paths:
 ACCEPT_LANE_ENABLED=1
 OMA_ACCEPT_LANE_KEYS=1
 OMA_ACCEPT_LANE_INFLIGHT=4
+OMA_ACCEPT_LANE_MAX_HELD=800
+OMA_ACCEPT_LANE_IDLE_ONLY=1
+OMA_ACCEPT_LANE_ORDER=last
 ACCEPT_LANE_SITE=https://lefttosolve.com
 ACCEPT_LANE_SITE_KEY_FILE=/etc/lts/site-lane.key
 LEANFAST_URL=https://YOUR-CHECKER-GATEWAY
@@ -192,7 +246,7 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
 
 ## Offline validation
 
-- `python3 -I tests/test_accept_lane_feeder.py`: **81 tests passed** (76 previous tests plus 5 round 4 regressions).
+- `python3 -I tests/test_accept_lane_feeder.py`: **94 tests passed** (81 previous tests plus 13 batch B regressions).
   Includes the byte-for-byte legacy comparison, late assignment/empty renewal, deadlines across restarts, uncertain
   batch recovery and cancellation, concurrent requests/cleanup, capacity reservation, probe clearing, strict config,
   bounded event retries with retained results, stats/status concurrency, SIGTERM/STOP and secret exclusion.
@@ -202,11 +256,17 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
   Round 4 adds malformed event-schema retry bounds, whole-page validation with preserved results/cursors and
   failure-streak reset, endpoint validation before probe success, idempotent malformed batch-ack retries, and
   four concurrent DELETEs during local probes (normal operation/shutdown, successful/rate-limited probe).
+  Batch B adds conservative key defaults/overrides and queued-checker gating, held-limit validation, concurrent
+  claim shrinking/no-claim-at-zero after checker acknowledgement, partial/failed release accounting, uncertain
+  reservations across restarts, growing/capped durable crash delays and clean reset, startup release before delay,
+  worker/main exception and 401 exit cleanup, corrupt restart-state refusal, actual SIGKILL/recovery, and
+  held-file deadlines covering every lost renewal retry in key mode without `--loop`.
 - `node --experimental-strip-types --no-warnings --test tests/acceptlane.test.mjs`: **20 passed**.
 - `python3 tests/test_leanfast_sign.py`: **4 check groups passed** (signing, event parsing, nonce, batch order).
-- Python syntax, `bash -n tests/test_accept_lane.sh`, `git diff --check`, and unchanged `leanfast.py`
-  / `.github/` / `lib/` / `app/` comparison with `dc3e425`: passed.
-- `bash tests/test_accept_lane.sh`: not run this round, per the request; the user will rerun its 23 cases.
+- Python syntax, `bash -n tests/test_accept_lane.sh`, and `git diff --check`: passed.
+  Only the four batch-authorized files differ from `18d65759428`; `NOTES.md` is unchanged.
+- `bash tests/test_accept_lane.sh`: its 23 cases were not run because they start local HTTP servers; this batch
+  requires no network. No TypeScript install/typecheck was run (no site edits; dependency installs prohibited).
   No network access, dependency install, commit or push was performed.
 
 Remaining review follow-up outside this round's requested scope: Neon P2 #6, conservative treatment of HTTP
