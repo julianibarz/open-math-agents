@@ -7,10 +7,10 @@ import { mainIndexUsable } from "@/lib/mainindex";
  * ledger's seed state and read gate, the accept switches, the last hour of accepts and two snapshots a GitHub job
  * writes, so reviewers can read them without an operator in the loop.
  *
- * READ ONLY: a few point SELECTs. The ledger state (the head, main_sync and the gate's answer) is ONE statement, so the
- * gate and the interval it vouches for come from the same snapshot (review round 2, P2: separate reads could tear and
+ * READ ONLY: point SELECTs and a schema read. The ledger state (head, main_sync and the gate's answer) is ONE statement,
+ * so the gate and the interval it vouches for come from the same snapshot (review round 2, P2: separate reads could tear and
  * say known: true beside a null or older interval); if it fails, ledger, main and the interval are null and
- * ledger_known reads {known: false, reason: "unreadable"} (fail closed). Each other part is its own read (a table or
+ * ledger_known reads {known: false, reason: "unreadable"} (fail closed). Each other part fails independently (a required table or
  * column missing, or any read error, makes THAT part null). It never runs a DDL (no ensure*Schema, CREATE, ALTER) and
  * never writes. acceptUnmirroredExist (the path reservation's own read) is read only too (its cache is in memory).
  *
@@ -242,15 +242,19 @@ async function pathReserveOf(db: D1Like, sw: LedgerStatusEnv): Promise<LedgerSta
 
 /**
  * The accepts of the last hour (sub_accept, by its index sub_accept_at): rows, would_credit (including retained credit),
- * and credited (mirror_state set or a durable acceptance-credit timestamp); plus the hour's would-double-credit alerts
+ * and credited (mirror_state set or credited_at when available); plus the hour's would-double-credit alerts
  * (sub_accept_alert, by sub_accept_alert_at; null when unreadable). null: sub_accept unreadable.
  */
 async function lastHourOf(db: D1Like, now: Date): Promise<LedgerStatus["would_credit_last_hour"]> {
   const since = new Date(now.getTime() - LAST_HOUR_MS).toISOString();
-  // Rechecks replace would_credit/refuse_reason, but never the fact that acceptance credited this row.
-  const credited = `(mirror_state IS NOT NULL OR credited_at IS NOT NULL)`;
   let r: { n?: unknown; w?: unknown; c?: unknown } | null;
   try {
+    // A kill row can prevent the credited_at upgrade from running. Inspect once per call, without DDL, so a later
+    // upgrade is visible too. Older schemas retain only mirror_state as acceptance-credit provenance.
+    const columns = await db.prepare("PRAGMA table_info(sub_accept)").all<{ name: string }>();
+    const credited = columns.results.some((c) => c.name === "credited_at")
+      ? `(mirror_state IS NOT NULL OR credited_at IS NOT NULL)` : `(mirror_state IS NOT NULL)`;
+    // Rechecks replace would_credit/refuse_reason, but never the fact that acceptance credited this row.
     r = await db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(would_credit = 1 OR ${credited}), 0) AS w,
       COALESCE(SUM(${credited}), 0) AS c
       FROM sub_accept INDEXED BY sub_accept_at WHERE accepted_at >= ?1`).bind(since).first();
