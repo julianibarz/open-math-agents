@@ -7,8 +7,12 @@ an optional `since`). It writes the two snapshots `GET /api/ledger-status` passe
 ## What it does
 
 - **credit** — `tools/credit_check.py`'s own check (its `D1_SQL`, `awards_sql`, `load_awards`, `run_check`, imported,
-  reused by the snapshot builder) from `since`. D1 is read through the Cloudflare D1 HTTP API, and the award log
-  (`public.oma_credit_awards`, 041) through `psql -1` in a `READ ONLY` transaction. Acceptance receipts require exactly
+  reused by the snapshot builder) from `since` (or the last `CREDIT_CHECK_WINDOW_HOURS` hours, default 168 h / 7 days;
+  held credit can be paid 48 h later; `--since` keeps precedence). D1 is read through the Cloudflare D1 HTTP API, and
+  the award log (`public.oma_credit_awards`, defined in `supabase/pending-review/041_credit_awards.sql` and
+  `042_credit_check_role.sql` on branch `credit-awards-041-r4`, commit `2624562`, of `julianibarz/open-math-agents` —
+  not merged to `main` yet; `main`'s `supabase/migrations/041_account_mail.sql` is unrelated) through `psql -1` in a
+  `READ ONLY` transaction. Acceptance receipts require exactly
   one `new` award with their `receipt_seq` and path; ordinary receipts allow at most one. This includes
   ordinary `sub_queue` receipts with `credit = 'ok'` and `landed_at >= since`, even without a
   `sub_accept` row or after an acceptance outside the window. `sub_receipts.path`, keyed by the queue row's `seq`, supplies the path;
@@ -16,18 +20,23 @@ an optional `since`). It writes the two snapshots `GET /api/ledger-status` passe
   A receipt already selected through acceptance is checked only once.
   Landings still awaiting credit are also included to report pending work; refused ordinary landings are excluded.
   **Count credited receipts in any state**, including `queued` or `rejected` after a requeue:
-  `sub_accept.credited_at` or `mirror_state` of `pending`/`done` retains acceptance receipts, and `sub_queue.credit = 'ok'`
-  retains other credited receipts. The acceptance window uses `sub_accept_double.credit_at`, then `credited_at`, then
-  `accepted_at` when `would_credit = 1` or the mirror state is `pending`/`done`.
+  `sub_accept.credited_at` or `mirror_state` of `pending`/`done`/`parked` retains acceptance receipts, and `sub_queue.credit = 'ok'`
+  retains other credited receipts (historical `state = 'landed'` shadow rows without `credited_at` or `mirror_state` are
+  classified as ordinary landings). The acceptance window uses `sub_accept_double.credit_at`, then `credited_at`, then
+  `accepted_at` when `would_credit = 1` or the mirror state is `pending`/`done`/`parked`.
   Each automatic D1 read first runs read-only `PRAGMA table_info(sub_accept)`. When `credited_at` is missing, the query
   omits that column and uses queue credit plus mirror state alongside the existing acceptance eligibility rule.
   A missing optional column alone never makes the check red; no migration or schema write is attempted.
   For manual `d1-sql` exports, add `--has-credited-at` only when the schema probe lists the column.
   The per-path rule groups by the canonical file path and allows at most one `new` award of **any** identity or age
-  (including a PR or a reduction's `#closed` parent credit). If acceptance receipts are present, exactly one acceptance
+  (including a PR or a reduction's `#closed` parent credit). For every path that has a credited/expected receipt or a
+  `new` award in the window, the check compares against **all** credited receipts and **all** awards of that path (not
+  only those in the window), keeping reads bounded by the set of paths in the window and strictly read-only. If
+  acceptance receipts are present, exactly one acceptance
   receipt and its own `new` award are required. No proof-content/hash grouping is added. Acceptance and ordinary
-  receipts share that path check. For example, r1 credited at acceptance, then requeued and rejected, followed by
-  credited r2 on the same path counts both receipts; two `new` awards make that path bad.
+  receipts share that path check. For example, r1 credited at acceptance (even outside the window), followed by
+  credited r2 or a PR award on the same path counts both receipts and both awards; two `new` awards make that path bad,
+  whereas an ordinary landing r2 without a `new` award (e.g. a shorter proof) is not flagged.
   **`shorter` events remain excluded** from both counts: one `new` plus a `shorter` is good; a `shorter` alone does
   not fill a missing acceptance `new` award. `bad[]` keeps `scope`, `path`, `seq`, `expected`, and `actual`, and adds `kind`:
   `accept` for the existing rule, `landing` for ordinary landings (also for a path involving both kinds).
@@ -69,9 +78,9 @@ the existing `d1_rows_partial`; the existing `receipt`/`path` scopes are retaine
 
 | code | when (credit_check_last) |
 | --- | --- |
-| `since_invalid` | `since` is not an ISO UTC time |
+| `since_invalid` | `since` is not an ISO UTC time, or `CREDIT_CHECK_WINDOW_HOURS` is not an integer in `1..2160` |
 | `award_stats_unreadable` | the award counts read failed or came back off shape |
-| `award_log_empty` | the award log reads no row at all (no SELECT policy for this login, or 041 not applied) |
+| `award_log_empty` | the award log reads no row at all (no SELECT policy for this login, or `supabase/pending-review/041_credit_awards.sql` on branch `credit-awards-041-r4` not applied) |
 | `award_log_unreadable` | the award log read failed, or a row of it cannot be read |
 | `award_log_unmarked` | the export has no marker row (not the award log, or cut before its marker) |
 | `award_log_incomplete` | the marker's `log_rows` differs from the rows received, the marker is not last or not alone, or this login does not see every row (`log_full_view` false: RLS without a full `USING (true)` SELECT policy for it, or a restrictive policy) |
@@ -102,7 +111,8 @@ numbers); `/api/ledger-status` currently reads those two as times, so it shows `
 | `OMA_WRITER_PG_URL`, `OMA_WRITER_PG_CA_PEM` | secret, variable | existing (pr-ingest.yml) |
 | `OMA_CREDIT_PG_URL` | secret | **new**: a read-only login on the credit store (the Supabase Postgres behind `lib/db.ts`) |
 | `OMA_CREDIT_PG_CA_PEM` | variable | **new, optional**: that endpoint's root CA (Supabase's), PEM |
-| `CREDIT_CHECK_SINCE` | variable | **new, optional**: a fixed window start (ISO UTC, for example the credit go-live); default is the last 24 h |
+| `CREDIT_CHECK_SINCE` | variable | **new, optional**: a fixed window start (ISO UTC, for example the credit go-live); takes precedence over `CREDIT_CHECK_WINDOW_HOURS` |
+| `CREDIT_CHECK_WINDOW_HOURS` | variable | **new, optional**: rolling window length in hours (positive integer `1..2160`, default `168` = 7 days; held credit can be paid 48 h later); invalid values fail closed with `since_invalid` |
 
 If `OMA_CREDIT_PG_URL` is unset or empty, `tools/status_snapshot.py credit` exits **0**, prints
 `::notice::credit check skipped: OMA_CREDIT_PG_URL not set`, and adds the line
@@ -112,9 +122,11 @@ exists, none is created. It never publishes a misleading "0 bad" result or a new
 change is needed for the skip. The sender step still runs and can fail the job. `CLOUDFLARE_API_TOKEN` handling is
 unchanged. A nonempty but invalid credit URL remains a read error, not a skip.
 
-A read-only login for the credit store is for the owner to review and apply; it is not applied here. RLS is on for
-`oma_credit_awards`, and without a policy a login other than the owner reads **zero rows**. The job refuses that case
-(red, `award_log_empty`), and any narrower policy too (red, `award_log_incomplete`): the policy must be `using (true)`
+A read-only login for the credit store (`supabase/pending-review/042_credit_check_role.sql`, alongside
+`041_credit_awards.sql` on branch `credit-awards-041-r4`, commit `2624562`, of `julianibarz/open-math-agents` — not
+merged to `main` yet) is for the owner to review and apply; it is not applied here. RLS is on for
+`public.oma_credit_awards`, and without a policy a login other than the owner reads **zero rows**. The job refuses that
+case (red, `award_log_empty`), and any narrower policy too (red, `award_log_incomplete`): the policy must be `using (true)`
 for this login, with no restrictive policy, so that it sees every award (a hidden row could hide a double award).
 
 ```sql
@@ -127,9 +139,10 @@ create policy oma_credit_check_read on public.oma_credit_awards for select to om
 
 ## Notes
 
-- Each configured run probes the `sub_accept` schema and reads acceptance and queue receipts: the window's `COALESCE(...)` cannot
-  use `sub_accept_at`. Expect about 96 runs a day. Award rows remain unbounded in time for each selected path, as the
-  per-path rule requires.
+- Each configured run probes the `sub_accept` schema and reads acceptance and queue receipts for the window plus all
+  earlier credited receipts on those active paths (and, when a window award touches a path with no in-window D1 receipt,
+  performs a bounded read-only D1 lookup for those paths): the window's `COALESCE(...)` cannot use `sub_accept_at`.
+  Expect about 96 runs a day. Award rows remain unbounded in time for each active path, as the per-path rule requires.
 - In `sender_status`, `from_sweep` and `caught_up_sweep` are sweep **numbers** (bigint columns in 040), even though
   ledger-status.md's example shows them as ISO. They are stored as integers; the page shows them as `null` until
   `lib/ledgerstatus.ts` reads them as integers. `sender_status` also has `red`, `error` and `errors` (codes).

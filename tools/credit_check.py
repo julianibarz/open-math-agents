@@ -21,7 +21,7 @@ The check (Julian's SQL, CHECK_SQL below; real_credits = those award rows, NOTHI
             credit: COALESCE(sub_accept_double.credit_at, sub_accept.accepted_at when would_credit = 1) >= --since. A
             receipt first evaluated before the window and credited inside it is in (credit_at); so is one eligible and
             later refused (credit_at is its FIRST eligible evaluation, never cleared).
-            Count credited receipts in any state: sub_accept.credited_at or mirror_state pending/done retains
+            Count credited receipts in any state: sub_accept.credited_at or mirror_state pending/done/parked retains
             acceptance receipts; sub_queue credit 'ok' retains other receipts after a requeue or rejection.
             The optional credited_at follows sub_accept_double.credit_at in the credit-time fallback; mirror_state
             uses accepted_at. Without credited_at, the read uses queue credit and mirror_state only.
@@ -30,6 +30,9 @@ The check (Julian's SQL, CHECK_SQL below; real_credits = those award rows, NOTHI
             supplies the time. Their path is sub_receipts.path, keyed by seq. A receipt
             already selected through acceptance is checked only once. Other landings have kind 'landing' (acceptance:
             'accept'); a path involving either kind of receipt is grouped ONCE, tagged 'landing' if any is a landing.
+            For every path that has a credited/expected receipt or a 'new' award in the window, ALL credited receipts
+            and ALL awards of that path (at any time, not only those in the window) are compared; reads stay bounded by
+            the set of paths in the window and strictly read-only.
   receipt   per acceptance receipt: exactly 1 'new' award with that receipt_seq and path; per ordinary landing: at most 1.
   path      per path of an expected receipt: at most 1 'new' award of ANY identity (receipt, pull request, a reduction's
             '#closed' parent credit, at any time). If acceptance receipts are present, exactly 1 acceptance receipt,
@@ -41,10 +44,11 @@ The check (Julian's SQL, CHECK_SQL below; real_credits = those award rows, NOTHI
   --mode shadow (OMA_ACCEPT_CREDIT "0": nothing is credited at acceptance) checks the same rows against the REAL awards
   only (the receipt landing the normal way gives the award it would have had at acceptance): a would-credit receipt
   that never got its award (rejected, refused later, still owed) can never pass.
-  The awards come from the award log (supabase/pending-review/041_credit_awards.sql: public.oma_credit_awards,
-  append-only, one row per award event, a skipped double included). Without it (awards-sql --from tables: the current
-  rows of oma_solutions, oma_reductions, oma_events) a double reduction and a withdrawn award cannot be seen, so the
-  result never passes (exit 3).
+  The awards come from the award log (public.oma_credit_awards, defined in supabase/pending-review/041_credit_awards.sql
+  (+ 042_credit_check_role.sql) on branch credit-awards-041-r4, commit 2624562, of julianibarz/open-math-agents — not
+  merged to main yet; main's supabase/migrations/041_account_mail.sql is unrelated; append-only, one row per award event,
+  a skipped double included). Without it (awards-sql --from tables: the current rows of oma_solutions, oma_reductions,
+  oma_events) a double reduction and a withdrawn award cannot be seen, so the result never passes (exit 3).
 
 Every row must come back ok before OMA_ACCEPT_CREDIT "1" (docs/accept-live-runbook.md). Exit 0: every row ok and the
 award log in use; 1: a bad or unknown row; 2: usage or input error; 3: no bad row, but a row still pending or no award
@@ -66,8 +70,10 @@ How to run (docs/accept-live-runbook.md, "Credited exactly once"):
 
 --since: compared as milliseconds since 1970 on both sides (D1's timestamps through julianday, the same expression in
 the in-memory check), never as text: '...T14:43Z' sorts after '...T14:43:05.000Z' as text, which dropped same-minute
-rows. A D1 row whose credit time does not parse is returned anyway and stops the check (exit 2, its seq printed); so
-does an award row credit_check cannot read (its award_id and the reason printed, nothing else of the row).
+rows. When --since is omitted, CREDIT_CHECK_WINDOW_HOURS (positive integer, 1..2160, default 168 h / 7 days; held credit
+can be paid 48 h later) sets the window start before now (--since keeps precedence when given; invalid values fail closed
+with since_invalid). A D1 row whose credit time does not parse is returned anyway and stops the check (exit 2, its seq
+printed); so does an award row credit_check cannot read (its award_id and the reason printed, nothing else of the row).
 
 Fail closed. Every stop carries a fixed code (CheckInputError.code, one of
 docs/ledger-status.md's CREDIT_CHECK_ERROR_CODES), so tools/status_snapshot.py publishes the code, never text.
@@ -83,9 +89,14 @@ docs/ledger-status.md's CREDIT_CHECK_ERROR_CODES), so tools/status_snapshot.py p
 import argparse, csv, datetime as dt, json, os, re, sqlite3, subprocess, sys
 
 ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$")
+PG_TS = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}(:?\d{2})?)$")
 RECEIPT_URL = re.compile(r"/r/(\d{1,18})#(.+)$")
 PR_URL = re.compile(r"^https://github\.com/[^/]+/[^/]+/pull/(\d+)(?:#(.+))?$")
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+WINDOW_HOURS_ENV = "CREDIT_CHECK_WINDOW_HOURS"
+DEFAULT_WINDOW_HOURS = 168   # 7 days (held credit can be paid 48 h later)
+MAX_WINDOW_HOURS = 2160      # 90 days
+D1_PATHS_CHUNK = 200
 # the columns of every D1_SQL row (n_total: how many rows the statement returned, COUNT(*) OVER ())
 # (base_tables: how many of the four sources are base tables in sqlite_master: a view swapped
 # in for one of them could hide rows; anything but 4 stops the check)
@@ -118,21 +129,26 @@ MS = "CAST(ROUND((julianday({x}) - 2440587.5) * 86400000) AS INTEGER)"
 # (lib/acceptshadow.ts; both created together); sub_queue and sub_receipts are the store's. {since_ms}: an integer
 # (since_ms()). A row
 # whose credit time is set but does not parse is returned too (fail closed: run_check stops on it, naming its seq).
-# Count credited receipts in any state. Acceptance credit uses credited_at when available, or mirror_state;
-# queue credit 'ok' also retains receipts after a requeue. The ordinary branch also keeps credit-pending landings.
+# Count credited receipts in any state. Acceptance credit uses credited_at when available, or mirror_state
+# (pending/done/parked); queue credit 'ok' retains non-landed acceptance rows (e.g. after a requeue) and ordinary
+# landings. The ordinary branch also keeps credit-pending landings.
 # credit_at for kind 'landing' is landed_at, falling back to accepted_at for an acceptance without a landing time
 # (never updated_at, which retries can change). An invalid/missing landing time
-# or receipt path must reach validation, never disappear. n_total counts the whole union in the same SELECT.
+# or receipt path must reach validation, never disappear. For every path with an in-window receipt (window_paths),
+# hist_accept and hist_landing drive lookups from sub_receipts_path (path, seq) and integer PKs to include all earlier
+# credited receipts on those paths (bounded by window_paths).
+# n_total counts the whole union in the same SELECT.
 D1_SQL = """WITH accept_rows AS (
 SELECT a.seq, a.path, a.would_credit, a.accepted_at,
-       COALESCE(d.credit_at, {credited_at}, CASE WHEN a.mirror_state IN ('pending', 'done') THEN a.accepted_at END) AS credit_at,
+       COALESCE(d.credit_at, {credited_at}, CASE WHEN a.mirror_state IN ('pending', 'done', 'parked') THEN a.accepted_at END) AS credit_at,
        q.state, q.credit, 'accept' AS kind
 FROM sub_accept a LEFT JOIN sub_accept_double d ON d.seq = a.seq LEFT JOIN sub_queue q ON q.seq = a.seq
 ), accept_window AS (
-SELECT * FROM accept_rows a
+SELECT seq, path, would_credit, accepted_at, credit_at, state, credit, kind
+FROM accept_rows a
 WHERE """ + MS.format(x=CREDIT_AT.format(d="a", a="a")) + """ >= {since_ms}
    OR (""" + CREDIT_AT.format(d="a", a="a") + """ IS NOT NULL AND julianday(""" + CREDIT_AT.format(d="a", a="a") + """) IS NULL)
-), expected AS (
+), window_expected AS MATERIALIZED (
 SELECT * FROM accept_window
 UNION ALL
 SELECT q.seq, (SELECT r.path FROM sub_receipts r WHERE r.seq = q.seq),
@@ -142,21 +158,85 @@ WHERE (q.credit = 'ok' OR (q.state = 'landed' AND COALESCE(q.credit, '') <> 'ref
   AND (""" + MS.format(x="COALESCE(q.landed_at, a.accepted_at)") + """ >= {since_ms}
        OR julianday(COALESCE(q.landed_at, a.accepted_at)) IS NULL)
   AND NOT EXISTS (SELECT 1 FROM accept_window a WHERE a.seq = q.seq)
+), window_paths AS (
+SELECT DISTINCT path FROM window_expected WHERE typeof(path) = 'text' AND path <> ''
+), hist_seqs AS MATERIALIZED (
+SELECT r.seq, r.path FROM window_paths wp CROSS JOIN sub_receipts r ON r.path = wp.path
+), hist_accept AS MATERIALIZED (
+SELECT a.seq, a.path, a.would_credit, a.accepted_at,
+       COALESCE(d.credit_at, {credited_at}, CASE WHEN a.mirror_state IN ('pending', 'done', 'parked') THEN a.accepted_at END) AS credit_at,
+       q.state, q.credit, 'accept' AS kind
+FROM hist_seqs hs CROSS JOIN sub_accept a ON a.seq = hs.seq
+LEFT JOIN sub_accept_double d ON d.seq = a.seq LEFT JOIN sub_queue q ON q.seq = a.seq
+WHERE ({credited_at} IS NOT NULL OR a.mirror_state IN ('pending', 'done', 'parked')
+       OR (q.credit = 'ok' AND COALESCE(q.state, '') <> 'landed'
+           AND (a.would_credit = 1 OR d.credit_at IS NOT NULL)))
+  AND NOT EXISTS (SELECT 1 FROM window_expected w WHERE w.seq = a.seq)
+), hist_landing AS (
+SELECT q.seq, hs.path, NULL, NULL, COALESCE(q.landed_at, a.accepted_at), q.state, q.credit, 'landing'
+FROM hist_seqs hs CROSS JOIN sub_queue q ON q.seq = hs.seq LEFT JOIN sub_accept a ON a.seq = hs.seq
+WHERE q.credit = 'ok'
+  AND NOT EXISTS (SELECT 1 FROM window_expected w WHERE w.seq = q.seq)
+  AND NOT EXISTS (SELECT 1 FROM hist_accept h WHERE h.seq = q.seq)
+), expected AS (
+SELECT * FROM window_expected
+UNION ALL
+SELECT * FROM hist_accept
+UNION ALL
+SELECT * FROM hist_landing
+)
+SELECT e.*, COUNT(*) OVER () AS n_total,
+       (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sub_accept', 'sub_accept_double', 'sub_queue', 'sub_receipts')) AS base_tables
+FROM expected e ORDER BY e.seq"""
+
+# Bounded read-only lookup of all credited receipts in D1 for paths discovered through window awards (e.g. a PR award
+# inside the window whose path has no in-window D1 receipt). Driven from sub_receipts_path (path, seq) plus PK lookups
+# so each chunk avoids scanning sub_accept or sub_queue_credit. Same columns and validation guarantees as D1_SQL.
+D1_PATHS_SQL = """WITH path_seqs AS MATERIALIZED (
+SELECT r.seq, r.path FROM sub_receipts r WHERE r.path IN ({paths})
+), accept_rows AS MATERIALIZED (
+SELECT a.seq, a.path, a.would_credit, a.accepted_at,
+       COALESCE(d.credit_at, {credited_at}, CASE WHEN a.mirror_state IN ('pending', 'done', 'parked') THEN a.accepted_at END) AS credit_at,
+       q.state, q.credit, 'accept' AS kind
+FROM path_seqs ps CROSS JOIN sub_accept a ON a.seq = ps.seq
+LEFT JOIN sub_accept_double d ON d.seq = a.seq LEFT JOIN sub_queue q ON q.seq = a.seq
+WHERE ({credited_at} IS NOT NULL OR a.mirror_state IN ('pending', 'done', 'parked')
+       OR (q.credit = 'ok' AND COALESCE(q.state, '') <> 'landed'
+           AND (a.would_credit = 1 OR d.credit_at IS NOT NULL)))
+), expected AS (
+SELECT * FROM accept_rows
+UNION ALL
+SELECT q.seq, ps.path, NULL, NULL, COALESCE(q.landed_at, a.accepted_at), q.state, q.credit, 'landing'
+FROM path_seqs ps CROSS JOIN sub_queue q ON q.seq = ps.seq LEFT JOIN sub_accept a ON a.seq = ps.seq
+WHERE q.credit = 'ok'
+  AND NOT EXISTS (SELECT 1 FROM accept_rows ar WHERE ar.seq = q.seq)
 )
 SELECT e.*, COUNT(*) OVER () AS n_total,
        (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sub_accept', 'sub_accept_double', 'sub_queue', 'sub_receipts')) AS base_tables
 FROM expected e ORDER BY e.seq"""
 
 # Julian's SQL (19 Dec 21:09Z) with real_credits bound to the award rows and each row's status (ok, bad, pending,
-# unknown). :since is a bound parameter. No award is synthesized: an acceptance receipt without its own award is never ok.
+# unknown). :since_ms is a bound parameter. For every active path (any path with an in-window D1 receipt or an in-window
+# 'new' award), all credited receipts and all 'new' awards of that path are compared. No award is synthesized: an
+# acceptance receipt without its own award is never ok.
 CHECK_SQL = """
-WITH expected AS (
-  SELECT a.seq, a.path, a.kind, x.state, x.credit, x.seq IS NULL AS unknown,
-         COALESCE(x.state IN ('queued', 'claimed') OR (x.state IN ('landed', 'accepted') AND COALESCE(x.credit, '') NOT IN ('ok', 'refused')), 0) AS pending
+WITH d1_all AS (
+  SELECT a.seq, a.path, a.kind, a.would_credit, a.accepted_at, d.credit_at,
+         x.state, x.credit, x.seq IS NULL AS unknown,
+         COALESCE(x.state IN ('queued', 'claimed') OR (x.state IN ('landed', 'accepted') AND COALESCE(x.credit, '') NOT IN ('ok', 'refused')), 0) AS pending,
+         """ + MS.format(x=CREDIT_AT.format(d="d", a="a")) + """ AS at_ms
   FROM exp_accept a LEFT JOIN exp_double d ON d.seq = a.seq LEFT JOIN exp_queue x ON x.seq = a.seq
-  WHERE """ + MS.format(x=CREDIT_AT.format(d="d", a="a")) + """ >= :since_ms
 ), credits AS (
-  SELECT award_id, receipt_seq, path FROM real_credits WHERE kind = 'new'
+  SELECT award_id, receipt_seq, path, created_at_ms FROM real_credits WHERE kind = 'new'
+), active_paths AS (
+  SELECT DISTINCT path FROM d1_all WHERE at_ms >= :since_ms
+  UNION
+  SELECT DISTINCT path FROM credits WHERE created_at_ms IS NOT NULL AND created_at_ms >= :since_ms
+), expected AS (
+  SELECT d.seq, d.path, d.kind, d.state, d.credit, d.unknown, d.pending
+  FROM d1_all d
+  WHERE d.path IN (SELECT path FROM active_paths)
+    AND (d.at_ms >= :since_ms OR d.credit = 'ok' OR (d.kind = 'accept' AND d.credit_at IS NOT NULL))
 ), per_receipt AS (
   SELECT receipt_seq, path, COUNT(*) AS n FROM credits WHERE receipt_seq IS NOT NULL GROUP BY receipt_seq, path
 ), per_path AS (
@@ -167,12 +247,12 @@ WITH expected AS (
               WHEN e.pending THEN 'pending' WHEN e.kind = 'landing' THEN 'ok' ELSE 'bad' END AS status
   FROM expected e LEFT JOIN per_receipt c ON c.receipt_seq = e.seq AND c.path = e.path
 ), paths AS (
-  SELECT r.path, CASE WHEN MAX(r.kind = 'landing') THEN 'landing' ELSE 'accept' END AS kind,
-         COUNT(*) AS n, MIN(r.pending) AS all_pending, MAX(r.unknown) AS any_unknown,
-         SUM(r.kind = 'accept') AS n_accept, SUM(r.kind = 'accept' AND r.status = 'ok') AS n_accept_ok,
-         SUM(r.kind = 'accept' AND r.status = 'pending') AS n_accept_pending,
-         SUM(r.status = 'pending') AS n_pending, COALESCE(MAX(c.n), 0) AS awards
-  FROM receipts r LEFT JOIN per_path c ON c.path = r.path GROUP BY r.path
+  SELECT ap.path, CASE WHEN COALESCE(MAX(r.kind = 'landing'), 1) THEN 'landing' ELSE 'accept' END AS kind,
+         COUNT(r.seq) AS n, COALESCE(MIN(r.pending), 0) AS all_pending, COALESCE(MAX(r.unknown), 0) AS any_unknown,
+         COALESCE(SUM(r.kind = 'accept'), 0) AS n_accept, COALESCE(SUM(r.kind = 'accept' AND r.status = 'ok'), 0) AS n_accept_ok,
+         COALESCE(SUM(r.kind = 'accept' AND r.status = 'pending'), 0) AS n_accept_pending,
+         COALESCE(SUM(r.status = 'pending'), 0) AS n_pending, COALESCE(MAX(c.n), 0) AS awards
+  FROM active_paths ap LEFT JOIN receipts r ON r.path = ap.path LEFT JOIN per_path c ON c.path = ap.path GROUP BY ap.path
 )
 SELECT 'receipt' AS scope, r.path, r.seq, 1 AS expected, r.n AS actual, r.pending AS pending, r.status,
        r.status IN ('bad', 'unknown') AS bad, r.kind
@@ -206,6 +286,63 @@ def ms_of(s):
     return (t - EPOCH) // dt.timedelta(milliseconds=1)
 
 
+def award_ms_of(v):
+    """An award row's created_at (ISO UTC or Postgres timestamptz) -> milliseconds since 1970, or None."""
+    if not isinstance(v, str) or not PG_TS.match(v):
+        return None
+    t = v.replace("Z", "+00:00").replace(" ", "T", 1)
+    if re.search(r"[+-]\d{2}$", t):
+        t += ":00"
+    elif re.search(r"[+-]\d{4}$", t):
+        t = t[:-2] + ":" + t[-2:]
+    frac = re.search(r"\.(\d+)", t)
+    if frac:
+        t = t.replace(frac.group(0), "." + (frac.group(1) + "000000")[:6], 1)
+    try:
+        d = dt.datetime.fromisoformat(t)
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        return None
+    return (d - EPOCH) // dt.timedelta(milliseconds=1)
+
+
+def iso_of_ms(ms):
+    t = EPOCH + dt.timedelta(milliseconds=ms)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
+
+
+def window_hours(raw=None):
+    """Validate CREDIT_CHECK_WINDOW_HOURS: a positive integer, at most MAX_WINDOW_HOURS (2160); default
+    DEFAULT_WINDOW_HOURS (168). Fails closed with CheckInputError('since_invalid', ...) using fixed text only."""
+    if raw is None:
+        raw = os.environ.get(WINDOW_HOURS_ENV)
+    if raw is None or raw == "":
+        return DEFAULT_WINDOW_HOURS
+    err = f"{WINDOW_HOURS_ENV} must be a positive integer (1..{MAX_WINDOW_HOURS})"
+    if isinstance(raw, bool):
+        raise CheckInputError("since_invalid", err)
+    if isinstance(raw, int):
+        n = raw
+    elif isinstance(raw, str) and re.fullmatch(r"[0-9]{1,5}", raw):
+        n = int(raw)
+    else:
+        raise CheckInputError("since_invalid", err)
+    if not (1 <= n <= MAX_WINDOW_HOURS):
+        raise CheckInputError("since_invalid", err)
+    return n
+
+
+def resolve_since(since=None, now=None, window_raw=None):
+    """Resolve --since (keeps precedence when provided) or compute now - CREDIT_CHECK_WINDOW_HOURS (default 168 h)."""
+    if since is not None:
+        since_ms(since)
+        return since
+    hours = window_hours(window_raw)
+    t = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(hours=hours)
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
+
+
 def since_ms(s):
     """--since as milliseconds since 1970 (an int passes through); not an ISO UTC time: CheckInputError since_invalid
     (exit 2, red)."""
@@ -222,14 +359,57 @@ def d1_sql(since, has_credited_at=False):
     return D1_SQL.format(since_ms=since_ms(since), credited_at="a.credited_at" if has_credited_at else "NULL")
 
 
-def read_d1_expected(query, since):
-    """Detect the optional credited_at column read-only, then read the expected receipts."""
-    since = since_ms(since)
+def d1_paths_sql(paths, has_credited_at=False):
+    """Bounded read-only SELECT of all credited D1 receipts on these canonical paths."""
+    clean = []
+    for p in sorted(set(paths)):
+        if not problem_of(p):
+            raise CheckInputError("input_off_shape", f"a path the credit store cannot key: {p!r}")
+        clean.append("'" + p.replace("'", "''") + "'")
+    lit = ", ".join(clean) or "NULL"
+    return D1_PATHS_SQL.format(paths=lit, credited_at="a.credited_at" if has_credited_at else "NULL")
+
+
+def d1_has_credited_at(query):
+    """Detect the optional sub_accept.credited_at column read-only."""
     columns = query(D1_ACCEPT_INFO_SQL)
     if not isinstance(columns, list) or not columns or any(
             not isinstance(c, dict) or not isinstance(c.get("name"), str) for c in columns):
         raise CheckInputError("d1_unreadable", "sub_accept schema read off shape")
-    return query(d1_sql(since, has_credited_at=any(c["name"] == "credited_at" for c in columns)))
+    return any(c["name"] == "credited_at" for c in columns)
+
+
+def read_d1_expected(query, since):
+    """Detect the optional credited_at column read-only, then read the expected receipts (plus historical credited
+    receipts on the same paths)."""
+    since = since_ms(since)
+    return query(d1_sql(since, has_credited_at=d1_has_credited_at(query)))
+
+
+def merge_d1_rows(base, extra):
+    """Combine validated D1 row sets by seq and refresh n_total for downstream check_d1_rows/run_check."""
+    by_seq = {}
+    for r in base:
+        by_seq[r["seq"]] = r
+    for r in extra:
+        by_seq.setdefault(r["seq"], r)
+    ordered = [by_seq[s] for s in sorted(by_seq)]
+    n = len(ordered)
+    return [{**r, "n_total": n} for r in ordered]
+
+
+def read_d1_paths(query, paths, has_credited_at=None):
+    """Bounded read-only lookup of all credited D1 receipts for `paths`, chunked to keep statements small."""
+    ordered = sorted(set(paths))
+    if not ordered:
+        return []
+    if has_credited_at is None:
+        has_credited_at = d1_has_credited_at(query)
+    out = []
+    for i in range(0, len(ordered), D1_PATHS_CHUNK):
+        chunk = check_d1_rows(query(d1_paths_sql(ordered[i:i + D1_PATHS_CHUNK], has_credited_at=has_credited_at)))
+        out = merge_d1_rows(out, chunk)
+    return out
 
 
 def since_arg(s):
@@ -282,6 +462,25 @@ def check_d1_rows(rows):
     return rows
 
 
+def _wrangler_query():
+    db = os.environ.get("OMA_SCORECARD_DB", "oma-submissions")
+    if db in ("oma-catalog", "lts-bio-desk", "lts-proposals"):
+        die(f"refused database {db}")
+
+    def query(sql):
+        out = subprocess.run(["npx", "--no-install", "wrangler", "d1", "execute", db, "--remote", "--json", "--command", sql],
+                             capture_output=True, text=True, timeout=300)
+        if out.returncode != 0:
+            raise CheckInputError("d1_unreadable", "D1 read failed")  # never echo wrangler's output (upstream text)
+        try:
+            data = json.loads(out.stdout)
+        except ValueError:
+            raise CheckInputError("d1_unreadable", "D1 read failed") from None
+        return d1_statement_rows(data)
+
+    return query
+
+
 def d1_rows(args):
     """The D1 export: rows of D1_SQL, from wrangler (--d1 remote), a saved wrangler --json file, or a SQLite file;
     checked whole (check_d1_rows) before anything reads it."""
@@ -298,23 +497,28 @@ def d1_rows(args):
         with open(args.d1_json) as f:
             data = json.load(f)
     elif args.d1 == "remote":
-        db = os.environ.get("OMA_SCORECARD_DB", "oma-submissions")
-        if db in ("oma-catalog", "lts-bio-desk", "lts-proposals"):
-            die(f"refused database {db}")
-        def query(sql):
-            out = subprocess.run(["npx", "--no-install", "wrangler", "d1", "execute", db, "--remote", "--json", "--command", sql],
-                                 capture_output=True, text=True, timeout=300)
-            if out.returncode != 0:
-                raise CheckInputError("d1_unreadable", "D1 read failed")  # never echo wrangler's output (upstream text)
-            try:
-                data = json.loads(out.stdout)
-            except ValueError:
-                raise CheckInputError("d1_unreadable", "D1 read failed") from None
-            return d1_statement_rows(data)
-        return check_d1_rows(read_d1_expected(query, args.since))
+        return check_d1_rows(read_d1_expected(_wrangler_query(), args.since))
     else:
         die("one of --d1 remote, --d1-json <file>, --d1-sqlite <file> is needed")
     return check_d1_rows(d1_statement_rows(data))
+
+
+def d1_path_rows(args, paths):
+    """Bounded read-only D1 lookup of all credited receipts for `paths` (for award-only window paths)."""
+    if not paths:
+        return []
+    if args.d1_sqlite:
+        con = sqlite3.connect(f"file:{args.d1_sqlite}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            return read_d1_paths(lambda sql: [dict(r) for r in con.execute(sql)], paths)
+        except sqlite3.Error:
+            raise CheckInputError("d1_unreadable", "D1 SQLite read failed") from None
+        finally:
+            con.close()
+    if args.d1 == "remote":
+        return read_d1_paths(_wrangler_query(), paths)
+    return []
 
 
 def _d1_codes(o):
@@ -379,30 +583,65 @@ AWARD_LOG_FULL_VIEW = f"""(SELECT c.relkind IN ('r', 'p') AND (
      WHERE c.oid = 'public.oma_credit_awards'::pg_catalog.regclass)"""
 
 
-def awards_sql(paths, source="log"):
-    """One read-only SELECT over the credit store's award rows, for the problems of these paths (Supabase Postgres).
-    source 'log': the award log (041_credit_awards.sql), every award event, a skipped double and a withdrawn award
-    included, plus one marker row (source 'origin', problem_id 'log') saying the export came from the log. 'tables': the
-    award tables' current rows (no marker: such a result never passes).
+def awards_sql(paths, source="log", since=None):
+    """One read-only SELECT over the credit store's award rows, for the problems of these paths (and, when `since` is
+    provided, every problem/reduction with a non-shorter award created at or after `since`) in Supabase Postgres.
+    source 'log': the award log (public.oma_credit_awards, defined in supabase/pending-review/041_credit_awards.sql
+    (+ 042_credit_check_role.sql) on branch credit-awards-041-r4, commit 2624562, of julianibarz/open-math-agents — not
+    merged to main yet; main's supabase/migrations/041_account_mail.sql is unrelated), every award event, a skipped
+    double and a withdrawn award included, plus one marker row (source 'origin', problem_id 'log') saying the export
+    came from the log. 'tables': the award tables' current rows (no marker: such a result never passes).
     The log's marker row is the LAST row (ordered last, whatever the collation) and carries log_rows (the award rows this
     very statement selected: one snapshot) and log_full_view (AWARD_LOG_FULL_VIEW), so load_awards can tell a cut or
     partly visible export from a complete one."""
-    probs, reds = set(), set()
+    proof_probs, stmt_probs, reds = set(), set(), set()
     for p in paths:
         k = problem_of(p)
         if not k:
             raise CheckInputError("input_off_shape", f"a path the credit store cannot key (no award could be looked up for it): {p!r}")
-        (reds if k[0] == "reductions" else probs).add(k[1])
+        if k[0] == "reductions":
+            reds.add(k[1])
+        elif k[0] == "statements":
+            stmt_probs.add(k[1])
+        else:
+            proof_probs.add(k[1])
+    probs = proof_probs | stmt_probs
     lit = lambda xs: ", ".join("'" + x.replace("'", "''") + "'" for x in sorted(xs)) or "NULL"
+    arr = lambda xs: "ARRAY[" + ", ".join("'" + x.replace("'", "''") + "'" for x in sorted(xs)) + "]::text[]"
+    since_iso = iso_of_ms(since_ms(since)) if since is not None else None
     if source == "log":
-        return f"""SET TRANSACTION READ ONLY;
--- tools/credit_check.py awards-sql: the award log's events of {len(probs)} problem(s) and {len(reds)} reduction(s); READ ONLY.
-WITH aw AS (
+        if since_iso is not None:
+            aw_cte = f"""win_keys (ns, problem_id) AS (
+  SELECT CASE WHEN a.source = 'reduction' THEN 'reduction'
+              WHEN a.source = 'formalized' THEN 'formalized'
+              ELSE 'proof' END,
+         a.problem_id
+    FROM public.oma_credit_awards a
+   WHERE a.source <> 'shorter' AND a.created_at >= '{since_iso}'::timestamptz
+  UNION
+  SELECT 'proof', t.problem_id FROM pg_catalog.unnest({arr(proof_probs)}) AS t(problem_id)
+  UNION
+  SELECT 'formalized', t.problem_id FROM pg_catalog.unnest({arr(stmt_probs)}) AS t(problem_id)
+  UNION
+  SELECT 'reduction', t.problem_id FROM pg_catalog.unnest({arr(reds)}) AS t(problem_id)
+), aw AS (
+  SELECT a.id, a.source, a.problem_id, a.link, a.created_at
+    FROM win_keys k
+    JOIN public.oma_credit_awards a ON a.problem_id = k.problem_id
+   WHERE (k.ns = 'proof' AND a.source IN ('solution', 'closed', 'shorter'))
+      OR (k.ns = 'formalized' AND a.source = 'formalized')
+      OR (k.ns = 'reduction' AND a.source = 'reduction')
+)"""
+        else:
+            aw_cte = f"""aw AS (
   SELECT a.id, a.source, a.problem_id, a.link, a.created_at
     FROM public.oma_credit_awards a
    WHERE (a.source IN ('solution', 'closed', 'formalized', 'shorter') AND a.problem_id IN ({lit(probs)}))
       OR (a.source = 'reduction' AND a.problem_id IN ({lit(reds)}))
-)
+)"""
+        return f"""SET TRANSACTION READ ONLY;
+-- tools/credit_check.py awards-sql: the award log's events of {len(probs)} problem(s) and {len(reds)} reduction(s); READ ONLY.
+WITH {aw_cte}
 SELECT u.* FROM (
   SELECT 'log:' || aw.id::text AS award_id, aw.source::text AS source, aw.problem_id::text AS problem_id, aw.link::text AS link,
          aw.created_at, NULL::bigint AS log_rows, NULL::boolean AS log_full_view
@@ -411,6 +650,27 @@ SELECT u.* FROM (
   SELECT 'origin:log', 'origin', 'log', NULL::text, now(), (SELECT count(*) FROM aw), {AWARD_LOG_FULL_VIEW}
 ) u
 ORDER BY u.log_rows IS NOT NULL, u.award_id;
+"""
+    if since_iso is not None:
+        return f"""SET TRANSACTION READ ONLY;
+-- tools/credit_check.py awards-sql --from tables: the award tables' CURRENT rows of {len(probs)} problem(s) and {len(reds)} reduction(s); READ ONLY.
+SELECT 'solution:' || s.id::text AS award_id, CASE WHEN s.pr_url LIKE '%#closed' THEN 'closed' ELSE 'solution' END AS source,
+       s.problem_id, s.pr_url AS link, s.created_at
+  FROM public.oma_solutions s WHERE s.verdict = 'accepted'
+   AND (s.problem_id IN ({lit(proof_probs)})
+        OR s.problem_id IN (SELECT s2.problem_id FROM public.oma_solutions s2 WHERE s2.verdict = 'accepted' AND s2.created_at >= '{since_iso}'::timestamptz))
+UNION ALL
+SELECT 'reduction:' || r.id, 'reduction', r.id, r.pr_url, r.created_at
+  FROM public.oma_reductions r
+ WHERE r.id IN ({lit(reds)}) OR r.created_at >= '{since_iso}'::timestamptz
+UNION ALL
+SELECT 'event:' || e.id::text, e.kind, e.problem_id, e.detail, e.created_at
+  FROM public.oma_events e WHERE e.kind IN ('formalized', 'shorter')
+   AND ((e.kind = 'formalized' AND (e.problem_id IN ({lit(stmt_probs)})
+         OR e.problem_id IN (SELECT e2.problem_id FROM public.oma_events e2 WHERE e2.kind = 'formalized' AND e2.created_at >= '{since_iso}'::timestamptz)))
+        OR (e.kind = 'shorter' AND (e.problem_id IN ({lit(proof_probs)})
+         OR e.problem_id IN (SELECT s2.problem_id FROM public.oma_solutions s2 WHERE s2.verdict = 'accepted' AND s2.created_at >= '{since_iso}'::timestamptz))))
+ORDER BY 1;
 """
     return f"""SET TRANSACTION READ ONLY;
 -- tools/credit_check.py awards-sql --from tables: the award tables' CURRENT rows of {len(probs)} problem(s) and {len(reds)} reduction(s); READ ONLY.
@@ -427,11 +687,11 @@ ORDER BY 1;
 """
 
 
-def award_row(r):
-    """A credit-store row -> (award_id, receipt_seq, path, kind, link). A reduction's closing credit of its parent
-    (source 'closed', or a link ending '#closed': oma_verdict2 writes <reduction's pr_url>#closed) is the parent's
-    first solve, proofs/<problem>.lean, from no receipt. Else the link decides receipt_seq and, when it names one, the
-    path; else the path is the award's own (its problem's file)."""
+def award_row(r, strict_time=False):
+    """A credit-store row -> (award_id, receipt_seq, path, kind, link, created_at_ms). A reduction's closing credit of
+    its parent (source 'closed', or a link ending '#closed': oma_verdict2 writes <reduction's pr_url>#closed) is the
+    parent's first solve, proofs/<problem>.lean, from no receipt. Else the link decides receipt_seq and, when it names
+    one, the path; else the path is the award's own (its problem's file)."""
     src, pid, link = str(r.get("source") or ""), str(r.get("problem_id") or ""), str(r.get("link") or "")
     if src == "solution" and link.endswith("#closed"):
         src = "closed"
@@ -450,7 +710,17 @@ def award_row(r):
                 path = m.group(2)
     if not problem_of(path):
         raise ValueError("its link names no file the store credits")
-    return (str(r["award_id"]), seq, path, "shorter" if src == "shorter" else "new", link)
+    raw_at = r.get("created_at")
+    created_ms = None if raw_at in (None, "") else award_ms_of(raw_at)
+    if strict_time and raw_at not in (None, "") and created_ms is None:
+        raise ValueError("created_at is not a timestamp")
+    return (str(r["award_id"]), seq, path, "shorter" if src == "shorter" else "new", link, created_ms)
+
+
+def award_window_paths(awards, since):
+    """Paths that have a 'new' award with created_at >= since."""
+    ms = since_ms(since)
+    return {a[2] for a in awards if a[3] == "new" and len(a) > 5 and a[5] is not None and a[5] >= ms}
 
 
 def _count(v):
@@ -507,7 +777,7 @@ def load_awards(path):
         try:
             if r.get("award_id") in (None, ""):
                 raise ValueError("no award_id")
-            out.append(award_row(r))
+            out.append(award_row(r, strict_time=from_log))
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             raise CheckInputError("award_log_unreadable", f"award row {rid!r}: {e}") from None
     return out, from_log
@@ -527,7 +797,7 @@ def run_check(d1, awards, since):
       CREATE TABLE exp_accept (seq INTEGER PRIMARY KEY, path TEXT NOT NULL, would_credit INTEGER, accepted_at TEXT, kind TEXT NOT NULL);
       CREATE TABLE exp_double (seq INTEGER PRIMARY KEY, credit_at TEXT);
       CREATE TABLE exp_queue (seq INTEGER PRIMARY KEY, state TEXT, credit TEXT);
-      CREATE TABLE real_credits (award_id TEXT PRIMARY KEY, receipt_seq INTEGER, path TEXT NOT NULL, kind TEXT NOT NULL, link TEXT);
+      CREATE TABLE real_credits (award_id TEXT PRIMARY KEY, receipt_seq INTEGER, path TEXT NOT NULL, kind TEXT NOT NULL, link TEXT, created_at_ms INTEGER);
     """)
     for r in d1:
         con.execute("INSERT INTO exp_accept VALUES (?, ?, ?, ?, ?)",
@@ -538,8 +808,9 @@ def run_check(d1, awards, since):
         if r.get("state") is not None:
             con.execute("INSERT INTO exp_queue VALUES (?, ?, ?)", (int(r["seq"]), r["state"], r.get("credit")))
     # (award_id is unique: a duplicate id in the export is an input error, never silently one award)
+    norm_awards = [a if len(a) == 6 else (*a, None) for a in awards]
     try:
-        con.executemany("INSERT INTO real_credits VALUES (?, ?, ?, ?, ?)", awards)
+        con.executemany("INSERT INTO real_credits VALUES (?, ?, ?, ?, ?, ?)", norm_awards)
     except sqlite3.IntegrityError:
         raise CheckInputError("input_off_shape", "the awards export repeats an award_id") from None
     con.row_factory = sqlite3.Row
@@ -551,7 +822,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("d1-sql", "awards-sql", "check"):
         p = sub.add_parser(name)
-        p.add_argument("--since", required=True, type=since_arg)
+        p.add_argument("--since", default=None, type=since_arg,
+                       help=f"window start, ISO UTC (default: {WINDOW_HOURS_ENV} hours before now, default {DEFAULT_WINDOW_HOURS} h)")
         if name == "d1-sql":
             p.add_argument("--has-credited-at", action="store_true",
                            help="include sub_accept.credited_at after confirming it with PRAGMA table_info(sub_accept)")
@@ -561,16 +833,17 @@ def main(argv=None):
             p.add_argument("--d1-sqlite")
         if name == "awards-sql":
             p.add_argument("--from", dest="source", choices=["log", "tables"], default="log",
-                           help="log: the award log (041_credit_awards.sql); tables: the award tables (never passes)")
+                           help="log: the award log (public.oma_credit_awards, branch credit-awards-041-r4, not on main yet); tables: the award tables (never passes)")
         if name == "check":
             p.add_argument("--mode", choices=["live", "shadow"], required=True)
             p.add_argument("--awards", required=True, help="the awards-sql result: CSV with a header, or a JSON array")
             p.add_argument("--json", action="store_true", help="print the rows as JSON lines")
     a = ap.parse_args(argv)
-    if a.cmd == "d1-sql":
-        print(d1_sql(a.since, has_credited_at=a.has_credited_at) + ";")
-        return 0
     try:
+        a.since = resolve_since(a.since)
+        if a.cmd == "d1-sql":
+            print(d1_sql(a.since, has_credited_at=a.has_credited_at) + ";")
+            return 0
         return _run(a)
     except CheckInputError as e:
         die(f"{e.code}: {e}")
@@ -579,7 +852,7 @@ def main(argv=None):
 def _run(a):
     d1 = d1_rows(a)
     if a.cmd == "awards-sql":
-        print(awards_sql({r["path"] for r in d1}, a.source), end="")
+        print(awards_sql({r["path"] for r in d1}, a.source, since=a.since), end="")
         return 0
     try:
         awards, from_log = load_awards(a.awards)
@@ -587,6 +860,9 @@ def _run(a):
         raise
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as e:
         die(f"--awards: {type(e).__name__}")
+    extra_paths = award_window_paths(awards, a.since) - {r["path"] for r in d1}
+    if extra_paths and (a.d1_sqlite or a.d1 == "remote"):
+        d1 = merge_d1_rows(d1, d1_path_rows(a, extra_paths))
     rows = run_check(d1, awards, a.since)
     bad = [r for r in rows if r["bad"]]
     pend = [r for r in rows if r["status"] == "pending"]
@@ -601,7 +877,7 @@ def _run(a):
     n_p = len(rows) - n_r
     empty = n_r == 0
     verdict = ("NOT credited exactly once" if bad else "NOT settled: pending rows (run again later)" if pend
-               else "NOT proven: the awards are not from the award log (041_credit_awards.sql)" if not from_log
+               else "NOT proven: the awards are not from the award log (public.oma_credit_awards, branch credit-awards-041-r4)" if not from_log
                else "NOT proven: no expected receipt in the window" if empty else "clean")
     print(f"credit_check ({a.mode}, since {a.since}): {n_r} receipt rows, {n_p} path rows, {len(bad)} bad, {len(pend)} pending,"
           f" award log {'yes' if from_log else 'NO'}: {verdict}", file=sys.stderr)

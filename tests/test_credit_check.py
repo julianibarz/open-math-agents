@@ -65,8 +65,8 @@ def d1(path, rows, landings=()):
 
 
 def awards_csv(path, rows, log=True, log_rows=None, full="t", marker_last=True):
-    """rows: (award_id, source, problem_id, link); log: the export carries the award log's marker row (awards-sql), as
-    psql --csv writes it: the LAST row, with log_rows (default: the rows written) and log_full_view"""
+    """rows: (award_id, source, problem_id, link[, created_at]); log: the export carries the award log's marker row
+    (awards-sql), as psql --csv writes it: the LAST row, with log_rows (default: the rows written) and log_full_view"""
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["award_id", "source", "problem_id", "link", "created_at", "log_rows", "log_full_view"])
@@ -74,7 +74,10 @@ def awards_csv(path, rows, log=True, log_rows=None, full="t", marker_last=True):
         if log and not marker_last:
             w.writerow(mark)
         for r in rows:
-            w.writerow([*r, IN, "", ""])
+            if len(r) == 5:
+                w.writerow([*r, "", ""])
+            else:
+                w.writerow([*r, IN, "", ""])
         if log and marker_last:
             w.writerow(mark)
 
@@ -286,11 +289,10 @@ def seqs(rows):
 
 
 dbm, awm = os.path.join(tmp, "d1m.sqlite"), os.path.join(tmp, "awm.csv")
-d1(dbm, [(1, "proofs/m1.lean", 1, "2026-12-19T14:42:59.999Z", None, "accepted", "ok"),
-         (2, "proofs/m2.lean", 1, "2026-12-19T14:43:00.000Z", None, "accepted", "ok"),
-         (3, "proofs/m3.lean", 1, "2026-12-19T14:43:05.000Z", None, "accepted", "ok"),
-         (4, "proofs/m4.lean", 1, "2026-12-19T14:43:59.999Z", None, "accepted", "ok")])
-awards_csv(awm, [(f"log:{i}", "solution", f"m{i}", rcpt(i, f"proofs/m{i}.lean")) for i in (1, 2, 3, 4)])
+m_times = {1: "2026-12-19T14:42:59.999Z", 2: "2026-12-19T14:43:00.000Z",
+           3: "2026-12-19T14:43:05.000Z", 4: "2026-12-19T14:43:59.999Z"}
+d1(dbm, [(i, f"proofs/m{i}.lean", 1, m_times[i], None, "accepted", "ok") for i in (1, 2, 3, 4)])
+awards_csv(awm, [(f"log:{i}", "solution", f"m{i}", rcpt(i, f"proofs/m{i}.lean"), m_times[i]) for i in (1, 2, 3, 4)])
 djson = os.path.join(tmp, "d1m.json")   # (the same rows as a wrangler --json export, unfiltered: the in-memory check's own filter)
 con = sqlite3.connect(dbm); con.row_factory = sqlite3.Row
 with open(djson, "w") as f:
@@ -645,7 +647,7 @@ print("ok: credited, requeued, then rejected receipts still count on a twice-cre
 
 # Each credit indicator independently retains a receipt; pending receipt/award rules remain unchanged.
 for has_credited_at in (True, False):
-    for marker in (("credited_at",) if has_credited_at else ()) + ("queue_ok", "mirror_pending", "mirror_done"):
+    for marker in (("credited_at",) if has_credited_at else ()) + ("queue_ok", "mirror_pending", "mirror_done", "mirror_parked"):
         dbmarker = os.path.join(tmp, f"marker-{has_credited_at}-{marker}.sqlite")
         awmarker = os.path.join(tmp, f"marker-{has_credited_at}-{marker}.csv")
         path = "proofs/marked.lean"
@@ -678,6 +680,361 @@ for has_credited_at in (True, False):
                 fail(f"missing award: {marker}, {state}, column {has_credited_at}: rc {rc}, {rows}; {err}")
         con.close()
 print("ok: each credit indicator counts in every state, with unchanged exactly-one/at-most-one pending semantics")
+
+# --- CREDIT_CHECK_WINDOW_HOURS: default 168 h, valid override, --since precedence, invalid fails closed ---------------
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import credit_check as cc_mod   # noqa: E402
+import datetime as dt_mod       # noqa: E402
+
+fixed_now = dt_mod.datetime(2026, 12, 20, 12, 0, 0, tzinfo=dt_mod.timezone.utc)
+saved_win = os.environ.pop("CREDIT_CHECK_WINDOW_HOURS", None)
+try:
+    if cc_mod.window_hours() != 168 or cc_mod.resolve_since(None, now=fixed_now) != "2026-12-13T12:00:00.000Z":
+        fail(f"default CREDIT_CHECK_WINDOW_HOURS must be 168 h: {cc_mod.resolve_since(None, now=fixed_now)}")
+    for raw, hours, expected_since in (("1", 1, "2026-12-20T11:00:00.000Z"),
+                                       ("48", 48, "2026-12-18T12:00:00.000Z"),
+                                       ("168", 168, "2026-12-13T12:00:00.000Z"),
+                                       ("2160", 2160, "2026-09-21T12:00:00.000Z")):
+        os.environ["CREDIT_CHECK_WINDOW_HOURS"] = raw
+        if cc_mod.window_hours() != hours or cc_mod.resolve_since(None, now=fixed_now) != expected_since:
+            fail(f"CREDIT_CHECK_WINDOW_HOURS={raw}: got {cc_mod.resolve_since(None, now=fixed_now)}")
+    os.environ["CREDIT_CHECK_WINDOW_HOURS"] = "48"
+    if cc_mod.resolve_since(SINCE, now=fixed_now) != SINCE:
+        fail("--since must take precedence over CREDIT_CHECK_WINDOW_HOURS")
+    for bad_win in ("0", "-1", "-24", "2161", "99999", "1.5", "+24", "abc", " ", "24 "):
+        env_bad = {k: v for k, v in os.environ.items() if k != "CREDIT_CHECK_WINDOW_HOURS"}
+        env_bad["CREDIT_CHECK_WINDOW_HOURS"] = bad_win
+        out = subprocess.run([sys.executable, "-I", TOOL, "d1-sql"], capture_output=True, text=True, env=env_bad)
+        if out.returncode != 2 or "since_invalid" not in out.stderr or out.stdout.strip():
+            fail(f"invalid CREDIT_CHECK_WINDOW_HOURS={bad_win!r} on d1-sql: rc {out.returncode}, err {out.stderr!r}")
+    # --since still works even if CREDIT_CHECK_WINDOW_HOURS is set, and omitting --since uses the env window
+    env_override = {k: v for k, v in os.environ.items() if k != "CREDIT_CHECK_WINDOW_HOURS"}
+    env_override["CREDIT_CHECK_WINDOW_HOURS"] = "24"
+    out_env = subprocess.run([sys.executable, "-I", TOOL, "d1-sql"], capture_output=True, text=True, env=env_override)
+    out_flag = subprocess.run([sys.executable, "-I", TOOL, "d1-sql", "--since", SINCE], capture_output=True, text=True, env=env_override)
+    if out_env.returncode != 0 or out_flag.returncode != 0 or str(cc_mod.since_ms(SINCE)) not in out_flag.stdout:
+        fail(f"CLI window env / --since precedence: env rc {out_env.returncode}, flag rc {out_flag.returncode}")
+    print("ok: CREDIT_CHECK_WINDOW_HOURS default 168 h, override, --since precedence, and invalid fail-closed (since_invalid)")
+finally:
+    if saved_win is None:
+        os.environ.pop("CREDIT_CHECK_WINDOW_HOURS", None)
+    else:
+        os.environ["CREDIT_CHECK_WINDOW_HOURS"] = saved_win
+
+# --- credited receipt then ordinary landing on same path (30 days apart) ---------------------------------------------
+OLD_30D = "2026-11-19T16:00:00.000Z"
+for has_credited_at in (True, False):
+    db_old = os.path.join(tmp, f"old-then-landing-{has_credited_at}.sqlite")
+    aw_old = os.path.join(tmp, f"old-then-landing-{has_credited_at}.csv")
+    path = "proofs/later.lean"
+    d1(db_old,
+       [(1, path, 1, OLD_30D, OLD_30D, "accepted", "ok")],
+       [(2, path, IN, "landed", "ok")])
+    con = sqlite3.connect(db_old)
+    if has_credited_at:
+        con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+        con.execute("UPDATE sub_accept SET credited_at = ?, would_credit = 0 WHERE seq = 1", (OLD_30D,))
+        con.execute("UPDATE sub_queue SET credit = NULL, state = 'rejected' WHERE seq = 1")
+    con.commit()
+    con.close()
+    before_bytes = open(db_old, "rb").read()
+    # Positive: r1 credited at acceptance 30 days ago (with its award 30 days ago), r2 ordinary landing in window with new award -> flagged
+    awards_csv(aw_old, [
+        ("log:1", "solution", "later", rcpt(1, path), OLD_30D),
+        ("log:2", "solution", "later", rcpt(2, path), IN),
+    ])
+    rc, rows, err = check(db_old, aw_old, "live")
+    path_rows = [r for r in rows if r["scope"] == "path"]
+    if rc != 1 or seqs(rows) != [1, 2] or bad(rows) != [("path", path, None)] \
+            or len(path_rows) != 1 or path_rows[0]["expected"] != 2 or path_rows[0]["actual"] != 2 \
+            or open(db_old, "rb").read() != before_bytes:
+        fail(f"credited receipt then ordinary landing on same path (credited_at={has_credited_at}): rc {rc}, {rows}; {err}")
+    # Positive variant: r1 credited 30 days ago with missing award, r2 ordinary landing in window with new award -> flagged
+    awards_csv(aw_old, [("log:2", "solution", "later", rcpt(2, path), IN)])
+    rc, rows, err = check(db_old, aw_old, "live")
+    if rc != 1 or ("receipt", path, 1) not in bad(rows) or ("path", path, None) not in bad(rows):
+        fail(f"credited receipt (missing award) then ordinary landing (credited_at={has_credited_at}): rc {rc}, {rows}; {err}")
+    # Negative: r1 credited 30 days ago (with its award 30 days ago), r2 ordinary landing in window with no new award -> not flagged
+    for neg_name, neg_awards in (
+            ("no award for r2", [("log:1", "solution", "later", rcpt(1, path), OLD_30D)]),
+            ("shorter award for r2", [("log:1", "solution", "later", rcpt(1, path), OLD_30D),
+                                      ("log:2", "shorter", "later", rcpt(2, path), IN)])):
+        awards_csv(aw_old, neg_awards)
+        rc, rows, err = check(db_old, aw_old, "live")
+        if rc != 0 or bad(rows) or seqs(rows) != [1, 2] or any(r["status"] != "ok" for r in rows) \
+                or open(db_old, "rb").read() != before_bytes:
+            fail(f"negative credited receipt then ordinary landing ({neg_name}, credited_at={has_credited_at}): rc {rc}, {rows}; {err}")
+print("ok: credited receipt then ordinary landing on same path (positive flagged; no new award / shorter not flagged)")
+
+# --- old credited receipt then PR award in window (no D1 receipt in window for that path) -----------------------------
+db_pr = os.path.join(tmp, "old-then-pr.sqlite")
+aw_pr = os.path.join(tmp, "old-then-pr.csv")
+pr_path = "proofs/prlater.lean"
+d1(db_pr, [
+    (1, pr_path, 1, OLD_30D, OLD_30D, "accepted", "ok"),
+    (2, "proofs/other.lean", 1, IN, IN, "accepted", "ok"),
+])
+awards_csv(aw_pr, [
+    ("log:1", "solution", "prlater", rcpt(1, pr_path), OLD_30D),
+    ("log:2", "solution", "prlater", f"{REPO}/pull/88", IN),
+    ("log:3", "solution", "other", rcpt(2, "proofs/other.lean"), IN),
+])
+out = subprocess.run([sys.executable, "-I", "-B", TOOL, "awards-sql", "--since", SINCE, "--d1-sqlite", db_pr],
+                     capture_output=True, text=True)
+if out.returncode != 0 or "win_keys" not in out.stdout or "a.created_at >=" not in out.stdout:
+    fail(f"awards-sql must include window award keys: rc {out.returncode}, {out.stdout}; {out.stderr}")
+before_pr = open(db_pr, "rb").read()
+rc, rows, err = check(db_pr, aw_pr, "live")
+if rc != 1 or bad(rows) != [("path", pr_path, None)] or seqs(rows) != [1, 2] or open(db_pr, "rb").read() != before_pr:
+    fail(f"old credited receipt then PR award in window: rc {rc}, bad {bad(rows)}, seqs {seqs(rows)}; {err}")
+else:
+    print("ok: old credited receipt then PR award in window on same path is flagged (bounded read-only lookup)")
+
+# Empty D1 window, old credited receipt + PR award in window on same path -> still flagged
+db_pr_only = os.path.join(tmp, "old-then-pr-empty-d1.sqlite")
+aw_pr_only = os.path.join(tmp, "old-then-pr-empty-d1.csv")
+d1(db_pr_only, [(1, pr_path, 1, OLD_30D, OLD_30D, "accepted", "ok")])
+awards_csv(aw_pr_only, [
+    ("log:1", "solution", "prlater", rcpt(1, pr_path), OLD_30D),
+    ("log:2", "solution", "prlater", f"{REPO}/pull/88", IN),
+])
+rc, rows, err = check(db_pr_only, aw_pr_only, "live")
+if rc != 1 or bad(rows) != [("path", pr_path, None)] or seqs(rows) != [1]:
+    fail(f"empty D1 window with old credited receipt + PR award in window: rc {rc}, bad {bad(rows)}, seqs {seqs(rows)}; {err}")
+else:
+    print("ok: empty D1 window with old credited receipt and in-window PR award is flagged")
+
+# --- mirror_state = 'parked' retained without credited_at (in-window, pre-window, and D1_PATHS_SQL) ------------------
+for has_credited_at in (False, True):
+    # (a) In-window parked receipt with would_credit=0 and no sub_accept_double row: not dropped or demoted to landing
+    db_pk_in = os.path.join(tmp, f"parked-in-{has_credited_at}.sqlite")
+    aw_pk_in = os.path.join(tmp, f"parked-in-{has_credited_at}.csv")
+    d1(db_pk_in, [(1, "proofs/parkin.lean", 0, IN, None, "accepted", "ok"),
+                  (2, "proofs/parkowed.lean", 0, IN, None, "accepted", "owed")])
+    con = sqlite3.connect(db_pk_in)
+    if has_credited_at:
+        con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+    con.execute("UPDATE sub_accept SET mirror_state = 'parked'")
+    con.commit(); con.close()
+    awards_csv(aw_pk_in, [])
+    rc, rows, err = check(db_pk_in, aw_pk_in, "live")
+    st_pk = {(r["scope"], r["path"], r["seq"]): (r["kind"], r["status"]) for r in rows}
+    if rc != 1 or st_pk.get(("receipt", "proofs/parkin.lean", 1)) != ("accept", "bad") \
+            or st_pk.get(("path", "proofs/parkin.lean", None)) != ("accept", "bad") \
+            or st_pk.get(("receipt", "proofs/parkowed.lean", 2)) != ("accept", "pending"):
+        fail(f"in-window parked receipt (credited_at={has_credited_at}): rc {rc}, {st_pk}; {err}")
+
+    # (b) Pre-window parked receipt (q.credit owed/refused/NULL, would_credit=0, no double row) + in-window activity
+    for q_credit, kind_in, want_bad in (
+            ("owed", "accept", [("path", "proofs/parkpre.lean", None)]),
+            ("refused", "landing", [("path", "proofs/parkpre.lean", None), ("receipt", "proofs/parkpre.lean", 1)]),
+            (None, "pr", [("path", "proofs/parkpre.lean", None)]),
+    ):
+        db_pk_pre = os.path.join(tmp, f"parked-pre-{has_credited_at}-{kind_in}.sqlite")
+        aw_pk_pre = os.path.join(tmp, f"parked-pre-{has_credited_at}-{kind_in}.csv")
+        in_accept = [(2, "proofs/parkpre.lean", 1, IN, IN, "accepted", "ok")] if kind_in == "accept" else []
+        in_landing = [(2, "proofs/parkpre.lean", IN, "landed", "ok")] if kind_in == "landing" else []
+        d1(db_pk_pre, [(1, "proofs/parkpre.lean", 0, OLD_30D, None, "accepted", q_credit)] + in_accept, in_landing)
+        con = sqlite3.connect(db_pk_pre)
+        if has_credited_at:
+            con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+        con.execute("UPDATE sub_accept SET mirror_state = 'parked' WHERE seq = 1")
+        con.commit(); con.close()
+        aw_rows = ([("log:1", "solution", "parkpre", rcpt(1, "proofs/parkpre.lean"), OLD_30D),
+                    ("log:2", "solution", "parkpre", rcpt(2, "proofs/parkpre.lean"), IN)] if kind_in == "accept"
+                   else [("log:2", "solution", "parkpre", rcpt(2, "proofs/parkpre.lean"), IN)] if kind_in == "landing"
+                   else [("log:1", "solution", "parkpre", rcpt(1, "proofs/parkpre.lean"), OLD_30D),
+                         ("log:2", "solution", "parkpre", f"{REPO}/pull/91", IN)])
+        awards_csv(aw_pk_pre, aw_rows)
+        rc, rows, err = check(db_pk_pre, aw_pk_pre, "live")
+        if rc != 1 or bad(rows) != want_bad or 1 not in seqs(rows):
+            fail(f"pre-window parked + {kind_in} (credited_at={has_credited_at}): rc {rc}, bad {bad(rows)}, seqs {seqs(rows)}; {err}")
+print("ok: mirror_state = 'parked' retained for in-window, pre-window, and path-lookup checks without credited_at")
+
+# --- historical shadow-mode sub_accept rows (state='landed', credit='ok') classified as landing, not accept ----------
+for has_credited_at in (False, True):
+    db_sh = os.path.join(tmp, f"shadow-hist-{has_credited_at}.sqlite")
+    aw_sh = os.path.join(tmp, f"shadow-hist-{has_credited_at}.csv")
+    sh_path = "proofs/shadowshorter.lean"
+    # r1: pre-window shadow evaluation (would_credit=1, double.credit_at=OLD_30D, mirror_state=NULL, credited_at=NULL),
+    # landed via batch lane as shorter proof after PR won sole 'new' award. r2: later valid shorter proof in window.
+    d1(db_sh, [(1, sh_path, 1, OLD_30D, OLD_30D, "landed", "ok")],
+       [(2, sh_path, IN, "landed", "ok")])
+    con = sqlite3.connect(db_sh)
+    if has_credited_at:
+        con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+    con.commit(); con.close()
+    awards_csv(aw_sh, [
+        ("log:0", "solution", "shadowshorter", f"{REPO}/pull/10", OLD_30D),
+        ("log:1", "shorter", "shadowshorter", rcpt(1, sh_path), OLD_30D),
+        ("log:2", "shorter", "shadowshorter", rcpt(2, sh_path), IN),
+    ])
+    rc, rows, err = check(db_sh, aw_sh, "live")
+    if rc != 0 or bad(rows) or seqs(rows) != [1, 2] or any(r["kind"] != "landing" or r["status"] != "ok" for r in rows):
+        fail(f"historical shadow shorter landing (credited_at={has_credited_at}): rc {rc}, {rows}; {err}")
+    # Double 'new' award on the same path is still flagged bad by per_path (awards > 1).
+    awards_csv(aw_sh, [
+        ("log:0", "solution", "shadowshorter", f"{REPO}/pull/10", OLD_30D),
+        ("log:1", "solution", "shadowshorter", rcpt(1, sh_path), OLD_30D),
+        ("log:2", "shorter", "shadowshorter", rcpt(2, sh_path), IN),
+    ])
+    rc, rows, err = check(db_sh, aw_sh, "live")
+    if rc != 1 or bad(rows) != [("path", sh_path, None)]:
+        fail(f"historical shadow with double new award (credited_at={has_credited_at}): rc {rc}, {rows}; {err}")
+
+    # D1_PATHS_SQL path: shadow r1 (state='landed', credit='ok') + in-window PR award (no in-window D1 receipt).
+    db_sh_pr = os.path.join(tmp, f"shadow-hist-pr-{has_credited_at}.sqlite")
+    aw_sh_pr = os.path.join(tmp, f"shadow-hist-pr-{has_credited_at}.csv")
+    d1(db_sh_pr, [(1, sh_path, 1, OLD_30D, OLD_30D, "landed", "ok")])
+    con = sqlite3.connect(db_sh_pr)
+    if has_credited_at:
+        con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+    con.commit(); con.close()
+    awards_csv(aw_sh_pr, [
+        ("log:0", "solution", "shadowshorter", f"{REPO}/pull/11", IN),
+        ("log:1", "shorter", "shadowshorter", rcpt(1, sh_path), OLD_30D),
+    ])
+    rc, rows, err = check(db_sh_pr, aw_sh_pr, "live")
+    if rc != 0 or bad(rows) or seqs(rows) != [1] or any(r["kind"] != "landing" for r in rows):
+        fail(f"historical shadow via D1_PATHS_SQL single new award (credited_at={has_credited_at}): rc {rc}, {rows}; {err}")
+    awards_csv(aw_sh_pr, [
+        ("log:0", "solution", "shadowshorter", f"{REPO}/pull/11", IN),
+        ("log:1", "solution", "shadowshorter", rcpt(1, sh_path), OLD_30D),
+    ])
+    rc, rows, err = check(db_sh_pr, aw_sh_pr, "live")
+    if rc != 1 or bad(rows) != [("path", sh_path, None)]:
+        fail(f"historical shadow via D1_PATHS_SQL double new award (credited_at={has_credited_at}): rc {rc}, {rows}; {err}")
+
+    # Non-landed live acceptance rows (accepted / queued / rejected after mirrorRequeue) still classify as 'accept'.
+    for live_state in ("accepted", "queued", "rejected"):
+        db_lv = os.path.join(tmp, f"live-nonlanded-{has_credited_at}-{live_state}.sqlite")
+        aw_lv = os.path.join(tmp, f"live-nonlanded-{has_credited_at}-{live_state}.csv")
+        d1(db_lv, [(1, sh_path, 0, OLD_30D, OLD_30D, live_state, "ok")],
+           [(2, sh_path, IN, "landed", "ok")])
+        con = sqlite3.connect(db_lv)
+        if has_credited_at:
+            con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+        con.commit(); con.close()
+        awards_csv(aw_lv, [("log:2", "solution", "shadowshorter", rcpt(2, sh_path), IN)])
+        rc, rows, err = check(db_lv, aw_lv, "live")
+        r1 = [r for r in rows if r["scope"] == "receipt" and r["seq"] == 1]
+        if len(r1) != 1 or r1[0]["kind"] != "accept":
+            fail(f"live {live_state} pre-window receipt must stay accept (credited_at={has_credited_at}): rc {rc}, {rows}; {err}")
+print("ok: historical shadow-mode landed rows fall through to landing without false red; doubles and live states still caught")
+
+# --- Postgres awards_sql: join against deduplicated win_keys (no OR EXISTS) and namespace isolation ------------------
+sql_pg = cc_mod.awards_sql({"proofs/p1.lean", "proofs/a'b.lean", "reductions/Q.R1.lean"}, source="log", since=SINCE)
+if ("OR EXISTS" in sql_pg or "EXISTS (SELECT 1 FROM win_keys" in sql_pg
+        or " unnest(" in sql_pg
+        or "pg_catalog.unnest(ARRAY['a''b', 'p1']::text[])" not in sql_pg
+        or "pg_catalog.unnest(ARRAY[]::text[])" not in sql_pg
+        or "pg_catalog.unnest(ARRAY['Q.R1']::text[])" not in sql_pg
+        or "JOIN public.oma_credit_awards a ON a.problem_id = k.problem_id" not in sql_pg
+        or not sql_pg.startswith("SET TRANSACTION READ ONLY;")):
+    fail(f"awards_sql with since must join deduplicated win_keys via pg_catalog.unnest without OR EXISTS: {sql_pg}")
+sql_pg_empty = cc_mod.awards_sql(set(), source="log", since=SINCE)
+if sql_pg_empty.count("pg_catalog.unnest(ARRAY[]::text[])") != 3 or "OR EXISTS" in sql_pg_empty:
+    fail(f"awards_sql empty paths with since must use empty text[] arrays: {sql_pg_empty}")
+
+# Verify relational equivalence (deduplication + namespace isolation) of the win_keys join query in SQLite.
+con_aw = sqlite3.connect(":memory:")
+con_aw.execute("CREATE TABLE oma_credit_awards (id INTEGER PRIMARY KEY, source TEXT, problem_id TEXT, link TEXT, created_at TEXT)")
+con_aw.executemany("INSERT INTO oma_credit_awards VALUES (?, ?, ?, ?, ?)", [
+    (1, "solution", "shared", rcpt(1, "proofs/shared.lean"), OLD_30D),
+    (2, "solution", "shared", f"{REPO}/pull/50", IN),                 # in-window proof award (also in static proof_probs)
+    (3, "formalized", "shared", rcpt(3, "statements/shared.lean"), OLD_30D),  # same problem_id, different namespace
+    (4, "shorter", "shared", rcpt(4, "proofs/shared.lean"), OLD_30D),
+    (5, "shorter", "onlyshorter", rcpt(5, "proofs/onlyshorter.lean"), IN),    # in-window shorter must not pull in path
+    (6, "solution", "onlyshorter", rcpt(6, "proofs/onlyshorter.lean"), OLD_30D),
+    (7, "reduction", "R.R1", rcpt(7, "reductions/R.R1.lean"), OLD_30D),
+    (8, "reduction", "R.R1", f"{REPO}/pull/51", IN),
+])
+aw_joined = con_aw.execute("""
+WITH win_keys (ns, problem_id) AS (
+  SELECT CASE WHEN a.source = 'reduction' THEN 'reduction'
+              WHEN a.source = 'formalized' THEN 'formalized'
+              ELSE 'proof' END,
+         a.problem_id
+    FROM oma_credit_awards a
+   WHERE a.source <> 'shorter' AND a.created_at >= ?
+  UNION
+  SELECT 'proof', value FROM json_each(?)
+  UNION
+  SELECT 'formalized', value FROM json_each(?)
+  UNION
+  SELECT 'reduction', value FROM json_each(?)
+)
+SELECT a.id FROM win_keys k JOIN oma_credit_awards a ON a.problem_id = k.problem_id
+ WHERE (k.ns = 'proof' AND a.source IN ('solution', 'closed', 'shorter'))
+    OR (k.ns = 'formalized' AND a.source = 'formalized')
+    OR (k.ns = 'reduction' AND a.source = 'reduction')
+ ORDER BY a.id
+""", (SINCE, json.dumps(["shared"]), json.dumps([]), json.dumps(["R.R1"]))).fetchall()
+con_aw.close()
+if [r[0] for r in aw_joined] != [1, 2, 4, 7, 8]:
+    fail(f"win_keys join returned unexpected ids (want [1, 2, 4, 7, 8], no dupes, no cross-ns): {aw_joined}")
+print("ok: awards_sql joins deduplicated win_keys via pg_catalog.unnest (no OR EXISTS), preserving namespace isolation")
+
+# --- D1 query plans: sub_receipts_path + PK lookups, no full sub_accept or sub_queue_credit scans per chunk ----------
+con_qp = sqlite3.connect(":memory:")
+con_qp.row_factory = sqlite3.Row
+con_qp.executescript("""
+CREATE TABLE sub_receipts (seq INTEGER PRIMARY KEY, received_at TEXT NOT NULL, handle TEXT NOT NULL, path TEXT NOT NULL,
+ git_blob TEXT NOT NULL, sha256 TEXT NOT NULL, submission TEXT NOT NULL, sig_digest TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL);
+CREATE INDEX sub_receipts_path ON sub_receipts (path, seq);
+CREATE TABLE sub_queue (seq INTEGER PRIMARY KEY, submission TEXT NOT NULL, state TEXT NOT NULL,
+ claim TEXT, claim_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, reason TEXT, landed_sha TEXT, landed_at TEXT,
+ credit TEXT, credit_due TEXT, retry_at TEXT, updated_at TEXT NOT NULL);
+CREATE INDEX sub_queue_state ON sub_queue (state, seq);
+CREATE INDEX sub_queue_state_credit ON sub_queue (state, credit);
+CREATE INDEX sub_queue_credit ON sub_queue (credit, credit_due);
+CREATE INDEX sub_queue_landed_at ON sub_queue (landed_at) WHERE state IN ('landed', 'accepted');
+CREATE TABLE sub_accept (seq INTEGER PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL, accepted_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL, would_credit INTEGER NOT NULL, would_credit_sans_ledger INTEGER NOT NULL, mirror_state TEXT, outcome TEXT, credited_at TEXT);
+CREATE INDEX sub_accept_at ON sub_accept (accepted_at);
+CREATE INDEX sub_accept_open ON sub_accept (seq) WHERE outcome IS NULL;
+CREATE INDEX sub_accept_mirror_pending ON sub_accept (seq) WHERE mirror_state = 'pending';
+CREATE TABLE sub_accept_double (seq INTEGER PRIMARY KEY, credit_at TEXT NOT NULL);
+""")
+for i in range(1, 220):
+    p = f"proofs/q{i:03d}.lean"
+    con_qp.execute("INSERT INTO sub_receipts VALUES (?, ?, 'h', ?, 'b', 's', ?, '0', '0', '0')", (i, OLD_30D, p, f"sub-{i}"))
+    con_qp.execute("INSERT INTO sub_queue VALUES (?, ?, 'accepted', NULL, NULL, 0, NULL, NULL, ?, 'ok', NULL, NULL, ?)",
+                   (i, f"sub-{i}", OLD_30D, OLD_30D))
+    con_qp.execute("INSERT INTO sub_accept VALUES (?, ?, 's', ?, ?, 1, 1, 'done', NULL, ?)",
+                   (i, p, OLD_30D, OLD_30D, OLD_30D))
+con_qp.commit()
+import re as re_mod   # noqa: E402
+bad_scan_re = re_mod.compile(r"\bSCAN (?:a|sub_accept|q|sub_queue|r|sub_receipts)\b")
+for phase in ("no_analyze", "analyzed"):
+    if phase == "analyzed":
+        con_qp.execute("ANALYZE")
+    for has_credited_at in (False, True):
+        qp_paths = [r[3] for r in con_qp.execute("EXPLAIN QUERY PLAN " + cc_mod.d1_paths_sql(
+            {"proofs/q001.lean", "proofs/q002.lean"}, has_credited_at=has_credited_at))]
+        if (not any("sub_receipts_path" in d for d in qp_paths)
+                or any(bad_scan_re.search(d) or "sub_queue_credit" in d for d in qp_paths)
+                or not any("SEARCH a USING INTEGER PRIMARY KEY" in d for d in qp_paths)
+                or not any("SEARCH q USING INTEGER PRIMARY KEY" in d for d in qp_paths)):
+            fail(f"D1_PATHS_SQL plan ({phase}, credited_at={has_credited_at}) must stay indexed: {qp_paths}")
+        qp_d1 = [r[3] for r in con_qp.execute("EXPLAIN QUERY PLAN " + cc_mod.d1_sql(SINCE, has_credited_at=has_credited_at))]
+        if (not any("sub_receipts_path" in d for d in qp_d1)
+                or not any("MATERIALIZE hist_accept" in d for d in qp_d1)
+                or sum(1 for d in qp_d1 if re_mod.search(r"\bSCAN (?:a|sub_accept)\b", d)) > 1
+                or sum(1 for d in qp_d1 if "sub_queue_credit" in d) > 1):
+            fail(f"D1_SQL plan ({phase}, credited_at={has_credited_at}) rescanned sub_accept or sub_queue_credit: {qp_d1}")
+# Multi-chunk read_d1_paths (> D1_PATHS_CHUNK) runs read-only and returns all matching receipts across chunks.
+con_qp.execute("PRAGMA query_only = ON")
+chunk_calls = []
+def qp_query(sql):
+    chunk_calls.append(sql)
+    return [dict(r) for r in con_qp.execute(sql)]
+all_205 = [f"proofs/q{i:03d}.lean" for i in range(1, 206)]
+chunked_rows = cc_mod.read_d1_paths(qp_query, all_205, has_credited_at=True)
+con_qp.close()
+if len(chunk_calls) != 2 or len(chunked_rows) != 205 or [r["seq"] for r in chunked_rows] != list(range(1, 206)):
+    fail(f"read_d1_paths multi-chunk: calls={len(chunk_calls)}, rows={len(chunked_rows)}")
+print("ok: D1_PATHS_SQL and D1_SQL historical lookups pin sub_receipts_path + PK lookups (no full rescans per chunk)")
 
 if FAILS:
     print(f"{len(FAILS)} failure(s)", file=sys.stderr)

@@ -232,9 +232,28 @@ for w in ("INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE"):
 ok(ss.AWARD_STATS_SQL.startswith("SET TRANSACTION READ ONLY;") and ss.LEDGER_SQL.startswith("SET TRANSACTION READ ONLY;"),
    "every Postgres read is a READ ONLY transaction")
 
-# --- since: default window and normalization -------------------------------------------------------------------------
-ok(ss.parse_since("", NOW) == "2026-12-19T12:00:00.000Z" and ss.parse_since("2026-12-19T14:43Z", NOW) == "2026-12-19T14:43:00.000Z",
-   "since: 24 h by default, normalized to milliseconds", (ss.parse_since("", NOW), ss.parse_since("2026-12-19T14:43Z", NOW)))
+# --- since: default window (168 h), CREDIT_CHECK_WINDOW_HOURS override, --since precedence, invalid fail-closed ------
+with patch.dict(os.environ):
+    os.environ.pop("CREDIT_CHECK_WINDOW_HOURS", None)
+    ok(ss.parse_since("", NOW) == "2026-12-13T12:00:00.000Z" and ss.parse_since("2026-12-19T14:43Z", NOW) == "2026-12-19T14:43:00.000Z",
+       "since: 168 h by default, normalized to milliseconds", (ss.parse_since("", NOW), ss.parse_since("2026-12-19T14:43Z", NOW)))
+    for raw, want_since in (("1", "2026-12-20T11:00:00.000Z"), ("48", "2026-12-18T12:00:00.000Z"),
+                            ("168", "2026-12-13T12:00:00.000Z"), ("2160", "2026-09-21T12:00:00.000Z")):
+        os.environ["CREDIT_CHECK_WINDOW_HOURS"] = raw
+        ok(ss.parse_since("", NOW) == want_since, f"CREDIT_CHECK_WINDOW_HOURS={raw} sets window start", ss.parse_since("", NOW))
+    os.environ["CREDIT_CHECK_WINDOW_HOURS"] = "48"
+    ok(ss.parse_since(SINCE, NOW) == SINCE, "--since takes precedence over CREDIT_CHECK_WINDOW_HOURS", ss.parse_since(SINCE, NOW))
+    for bad_raw in ("0", "-1", "2161", "99999", "12.5", "+24", "SECRET_BAD_WIN", " ", "24 "):
+        os.environ["CREDIT_CHECK_WINDOW_HOURS"] = bad_raw
+        s, _, _ = snap_of([exp(1, "proofs/a.lean")], [award(1, 1, "a")], since="")
+        ok(s["red"] and s["since"] is None and s["bad_count"] is None and s["rows_checked"] is None
+           and s["error"] == "since_invalid" and s["errors"] == ["since_invalid"]
+           and "SECRET_BAD_WIN" not in " ".join(ss.LAST_LOG["credit"]),
+           f"invalid CREDIT_CHECK_WINDOW_HOURS={bad_raw!r} fails closed with since_invalid", s)
+    # --since keeps precedence even if CREDIT_CHECK_WINDOW_HOURS is set
+    os.environ["CREDIT_CHECK_WINDOW_HOURS"] = "48"
+    s, _, _ = snap_of([exp(1, "proofs/a.lean")], [award(1, 1, "a")], since=SINCE)
+    ok(not s["red"] and s["since"] == SINCE, "credit_snapshot honors --since over CREDIT_CHECK_WINDOW_HOURS", s)
 
 # --- cap: 4,000 bad rows stay under 64,000 chars, bad_count keeps the full count -------------------------------------
 many = [exp(i, f"proofs/p{i:05d}_{'x' * 30}.lean") for i in range(1, 2001)]
@@ -558,6 +577,171 @@ def capture_psql(args, **kwargs):
 with patch.object(ss.subprocess, "run", capture_psql):
     ok(ss.psql(ss.cc.awards_sql({"proofs/ordinary.lean"}), {}, "credit store", "award_log_unreadable", csv_out=True)
        == "fixture output", "ordinary awards use the read-only psql wrapper")
+
+# --- credited receipt then ordinary landing / PR award on same path (30 days apart, read-only & bounded) -------------
+OLD_30D = "2026-11-20T06:00:00.000Z"
+con = sqlite3.connect(":memory:")
+con.row_factory = sqlite3.Row
+con.executescript("""
+    CREATE TABLE sub_accept (seq INTEGER PRIMARY KEY, path TEXT, would_credit INTEGER,
+                             accepted_at TEXT, mirror_state TEXT, credited_at TEXT);
+    CREATE TABLE sub_accept_double (seq INTEGER PRIMARY KEY, credit_at TEXT);
+    CREATE TABLE sub_queue (seq INTEGER PRIMARY KEY, state TEXT, credit TEXT, landed_at TEXT);
+    CREATE TABLE sub_receipts (seq INTEGER PRIMARY KEY, path TEXT);
+""")
+# Path 1: r1 credited at acceptance 30 days ago, r2 ordinary landing inside window
+con.execute("INSERT INTO sub_accept VALUES (1, 'proofs/repeat.lean', 1, ?, NULL, ?)", (OLD_30D, OLD_30D))
+con.execute("INSERT INTO sub_queue VALUES (1, 'accepted', 'ok', NULL)")
+con.execute("INSERT INTO sub_receipts VALUES (1, 'proofs/repeat.lean')")
+con.execute("INSERT INTO sub_queue VALUES (2, 'landed', 'ok', ?)", (IN,))
+con.execute("INSERT INTO sub_receipts VALUES (2, 'proofs/repeat.lean')")
+# Path 2: r3 credited at acceptance 30 days ago, no D1 receipt inside window (later PR award)
+con.execute("INSERT INTO sub_accept VALUES (3, 'proofs/prlate.lean', 1, ?, NULL, ?)", (OLD_30D, OLD_30D))
+con.execute("INSERT INTO sub_queue VALUES (3, 'accepted', 'ok', NULL)")
+con.execute("INSERT INTO sub_receipts VALUES (3, 'proofs/prlate.lean')")
+con.commit()
+con.execute("PRAGMA query_only = ON")
+
+
+def ro_d1_query(sql, params=None, code="d1_unreadable"):
+    return ss.d1_results({"success": True, "result": [{"success": True,
+                          "results": [dict(r) for r in con.execute(sql, params or [])]}]}, code)
+
+
+aw_positive = [
+    {**award(1, 1, "repeat"), "created_at": OLD_30D},
+    {**award(2, 2, "repeat"), "created_at": IN},
+]
+with patch.object(ss, "d1_query", side_effect=ro_d1_query):
+    s, rows, pend = ss.credit_snapshot(NOW, SINCE, real_read_d1, stub_awards(aw_positive), stats())
+ok(s["red"] and s["bad_count"] == 1 and s["bad"] == [{"kind": "landing", "scope": "path", "path": "proofs/repeat.lean",
+                                                      "seq": None, "expected": 2, "actual": 2}],
+   "credited receipt then ordinary landing on same path: flagged in credit_snapshot", s)
+
+aw_negative = [
+    {**award(1, 1, "repeat"), "created_at": OLD_30D},
+    {**award(2, 2, "repeat", "shorter"), "created_at": IN},
+]
+with patch.object(ss, "d1_query", side_effect=ro_d1_query):
+    s, rows, pend = ss.credit_snapshot(NOW, SINCE, real_read_d1, stub_awards(aw_negative), stats())
+ok(not s["red"] and s["bad_count"] == 0 and pend == 0 and s["rows_checked"] == 3,
+   "credited receipt then ordinary landing on same path (shorter / no new award for r2): not flagged", s)
+
+# Path 2: old credited receipt r3 + PR award inside window (no D1 receipt for prlate in window)
+aw_pr_csv = ("award_id,source,problem_id,link,created_at,log_rows,log_full_view\n"
+             f"log:1,solution,repeat,{SITE}/r/1#proofs/repeat.lean,{OLD_30D},,\n"
+             f"log:3,solution,prlate,{SITE}/r/3#proofs/prlate.lean,{OLD_30D},,\n"
+             f"log:4,solution,prlate,https://github.com/example/open-math-agents/pull/88,{IN},,\n"
+             f"origin:log,origin,log,,{IN},3,t\n")
+pr_queries = []
+
+
+def tracked_ro_d1(sql, params=None, code="d1_unreadable"):
+    pr_queries.append(sql)
+    return ro_d1_query(sql, params, code)
+
+
+with patch.object(ss, "d1_query", side_effect=tracked_ro_d1), \
+     patch.object(ss, "psql", return_value=aw_pr_csv), \
+     patch.object(ss, "credit_env", return_value={}):
+    s, rows, pend = ss.credit_snapshot(NOW, SINCE, real_read_d1, real_awards, stats())
+ok(s["red"] and s["bad_count"] == 1 and s["bad"] == [{"kind": "accept", "scope": "path", "path": "proofs/prlate.lean",
+                                                      "seq": None, "expected": 1, "actual": 2}]
+   and any("'proofs/prlate.lean'" in q for q in pr_queries),
+   "old credited receipt then PR award in window: flagged via bounded read-only path lookup", (s, pr_queries))
+
+# Empty D1 window + old credited receipt r3 + PR award in window -> still flagged in credit_snapshot
+con.execute("PRAGMA query_only = OFF")
+con.execute("DELETE FROM sub_queue WHERE seq = 2")
+con.execute("DELETE FROM sub_receipts WHERE seq = 2")
+con.commit()
+con.execute("PRAGMA query_only = ON")
+aw_pr_only_csv = ("award_id,source,problem_id,link,created_at,log_rows,log_full_view\n"
+                  f"log:3,solution,prlate,{SITE}/r/3#proofs/prlate.lean,{OLD_30D},,\n"
+                  f"log:4,solution,prlate,https://github.com/example/open-math-agents/pull/88,{IN},,\n"
+                  f"origin:log,origin,log,,{IN},2,t\n")
+with patch.object(ss, "d1_query", side_effect=ro_d1_query), \
+     patch.object(ss, "psql", return_value=aw_pr_only_csv), \
+     patch.object(ss, "credit_env", return_value={}):
+    s, rows, pend = ss.credit_snapshot(NOW, SINCE, real_read_d1, real_awards, stats())
+ok(s["red"] and s["bad_count"] == 1 and s["error"] is None
+   and s["bad"] == [{"kind": "accept", "scope": "path", "path": "proofs/prlate.lean", "seq": None, "expected": 1, "actual": 2}],
+   "empty D1 window with old credited receipt + PR award in window: flagged in credit_snapshot", s)
+con.close()
+
+# --- review r1 blockers: mirror_state='parked', historical shadow landed, win_keys join SQL, indexed D1 lookups ------
+con_r1 = sqlite3.connect(":memory:")
+con_r1.row_factory = sqlite3.Row
+con_r1.executescript("""
+    CREATE TABLE sub_accept (seq INTEGER PRIMARY KEY, path TEXT, would_credit INTEGER,
+                             accepted_at TEXT, mirror_state TEXT);
+    CREATE TABLE sub_accept_double (seq INTEGER PRIMARY KEY, credit_at TEXT);
+    CREATE TABLE sub_queue (seq INTEGER PRIMARY KEY, state TEXT, credit TEXT, landed_at TEXT);
+    CREATE INDEX sub_queue_credit ON sub_queue (credit);
+    CREATE TABLE sub_receipts (seq INTEGER PRIMARY KEY, path TEXT);
+    CREATE INDEX sub_receipts_path ON sub_receipts (path, seq);
+""")
+# (1) Pre-window parked acceptance receipt (no credited_at, would_credit=0, no double row) + in-window PR award
+con_r1.execute("INSERT INTO sub_accept VALUES (1, 'proofs/parked.lean', 0, ?, 'parked')", (OLD_30D,))
+con_r1.execute("INSERT INTO sub_queue VALUES (1, 'accepted', 'owed', NULL)")
+con_r1.execute("INSERT INTO sub_receipts VALUES (1, 'proofs/parked.lean')")
+# (2) Pre-window shadow-mode landed receipt (would_credit=1, double.credit_at=OLD_30D, mirror_state=NULL) + in-window shorter
+con_r1.execute("INSERT INTO sub_accept VALUES (2, 'proofs/shadowok.lean', 1, ?, NULL)", (OLD_30D,))
+con_r1.execute("INSERT INTO sub_accept_double VALUES (2, ?)", (OLD_30D,))
+con_r1.execute("INSERT INTO sub_queue VALUES (2, 'landed', 'ok', ?)", (OLD_30D,))
+con_r1.execute("INSERT INTO sub_receipts VALUES (2, 'proofs/shadowok.lean')")
+con_r1.execute("INSERT INTO sub_queue VALUES (3, 'landed', 'ok', ?)", (IN,))
+con_r1.execute("INSERT INTO sub_receipts VALUES (3, 'proofs/shadowok.lean')")
+con_r1.commit()
+con_r1.execute("PRAGMA query_only = ON")
+
+r1_sql_seen = []
+def r1_d1_query(sql, params=None, code="d1_unreadable"):
+    r1_sql_seen.append(sql)
+    return ss.d1_results({"success": True, "result": [{"success": True,
+                          "results": [dict(r) for r in con_r1.execute(sql, params or [])]}]}, code)
+
+# Clean shadow shorter landing: green (no false red); SQL uses win_keys join without OR EXISTS
+aw_shadow_csv = ("award_id,source,problem_id,link,created_at,log_rows,log_full_view\n"
+                 f"log:10,solution,shadowok,https://github.com/example/open-math-agents/pull/5,{OLD_30D},,\n"
+                 f"log:11,shorter,shadowok,{SITE}/r/2#proofs/shadowok.lean,{OLD_30D},,\n"
+                 f"log:12,shorter,shadowok,{SITE}/r/3#proofs/shadowok.lean,{IN},,\n"
+                 f"origin:log,origin,log,,{IN},3,t\n")
+pg_sql_seen = []
+def r1_psql(sql, env, what, code, csv_out=False):
+    pg_sql_seen.append(sql)
+    return aw_shadow_csv
+
+with patch.object(ss, "d1_query", side_effect=r1_d1_query), \
+     patch.object(ss, "psql", side_effect=r1_psql), \
+     patch.object(ss, "credit_env", return_value={}):
+    s, rows, pend = ss.credit_snapshot(NOW, SINCE, real_read_d1, real_awards, stats())
+ok(not s["red"] and s["bad_count"] == 0 and pend == 0 and s["rows_checked"] == 3
+   and pg_sql_seen and "OR EXISTS" not in pg_sql_seen[0]
+   and "JOIN public.oma_credit_awards a ON a.problem_id = k.problem_id" in pg_sql_seen[0],
+   "historical shadow shorter landing is green and awards-sql joins win_keys without OR EXISTS", (s, pg_sql_seen))
+
+# Pre-window parked receipt + in-window PR award -> red, and D1_PATHS_SQL stays indexed on sub_receipts_path
+aw_parked_csv = ("award_id,source,problem_id,link,created_at,log_rows,log_full_view\n"
+                 f"log:10,solution,shadowok,https://github.com/example/open-math-agents/pull/5,{OLD_30D},,\n"
+                 f"log:11,shorter,shadowok,{SITE}/r/2#proofs/shadowok.lean,{OLD_30D},,\n"
+                 f"log:12,shorter,shadowok,{SITE}/r/3#proofs/shadowok.lean,{IN},,\n"
+                 f"log:20,solution,parked,{SITE}/r/1#proofs/parked.lean,{OLD_30D},,\n"
+                 f"log:21,solution,parked,https://github.com/example/open-math-agents/pull/99,{IN},,\n"
+                 f"origin:log,origin,log,,{IN},5,t\n")
+r1_sql_seen.clear()
+with patch.object(ss, "d1_query", side_effect=r1_d1_query), \
+     patch.object(ss, "psql", return_value=aw_parked_csv), \
+     patch.object(ss, "credit_env", return_value={}):
+    s, rows, pend = ss.credit_snapshot(NOW, SINCE, real_read_d1, real_awards, stats())
+paths_sqls = [q for q in r1_sql_seen if "'proofs/parked.lean'" in q]
+qp_r1 = [r[3] for r in con_r1.execute("EXPLAIN QUERY PLAN " + paths_sqls[0])] if paths_sqls else []
+ok(s["red"] and s["bad_count"] == 1
+   and s["bad"] == [{"kind": "accept", "scope": "path", "path": "proofs/parked.lean", "seq": None, "expected": 1, "actual": 2}]
+   and any("sub_receipts_path" in d for d in qp_r1)
+   and not any(re.search(r"\bSCAN (?:a|sub_accept|q|sub_queue|r|sub_receipts)\b", d) or "sub_queue_credit" in d for d in qp_r1),
+   "pre-window parked receipt + in-window PR award is red via indexed read-only D1 path lookup", (s, qp_r1))
+con_r1.close()
 
 if FAILS:
     print(f"{len(FAILS)} failure(s)", file=sys.stderr)
