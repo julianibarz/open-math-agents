@@ -1,3 +1,61 @@
+# Publisher prepare-pool stall fix — 1947f48
+
+Implemented locally in the requested worktree. Its actual branch is `claude/tenx-rehearsal` at `1947f484b46`, matching the brief's opening reference; no branch change, worktree commit, remote push, network access or installation. Existing harness files and prior notes are preserved.
+
+Files changed for this fix:
+
+- `tools/writer_publish.py`: spawn workers watch a pipe whose write end belongs only to their publisher. Publisher death (including SIGKILL) or pool closure produces EOF; the daemon watcher exits the worker and releases its claim flock. Broken initialization/submission, timeouts and unknown slot results switch the publisher permanently to serial checks in its independent checkout, logging once. Closing the pipe also stops stuck checks instead of leaving executor shutdown or successive futures waiting. Candidate checks remain isolated, and a claimed slot or stranded Git lock is never stolen.
+- `tests/test_writer_prepare_pool.py`: seven offline regressions covering real owner SIGKILL and same-repo pool restart, held-slot fallback with true/false results and candidate isolation, a stuck worker, a real stranded index lock, broken submission/unknown results, defaults, and the 64-head fetch/wait lifecycle.
+- `tests/run_publisher_offline.py`: includes the new suite by default.
+- `NOTES.md`: this report, with earlier notes retained below.
+
+Switch/default: all production behavior changes require the existing `OMA_PUBLISHER_MIRROR=1`. It remains OFF when unset or `0`; there is no new switch. The supplied rehearsal already enables it. Production/test code diff excluding notes: **292 insertions, 12 deletions across three files** (including the new test file).
+
+The 56 fetch waits are not a second publisher bug or a harness defect. The first bounded fetch imports 64 heads and the killed push lands 60; the next 60-row selection initially has four local heads and 56 pending heads. The log contains exactly 35 such messages, from 19:07:22 to 19:10:19 PST, only the first approximately three minutes after restart. The next turn imports the missing heads and clears their persisted waits; the cumulative skipped-ref count then stays at 1,995 through the remaining stall. The final empty `publisher-fetch-waits.json` is consistent with that sequence. The new regression reproduces the exact 57-ref/56-row message, persistence of the waits and their clearing after the next import. Pool failure prevented checks and publication even after fetching recovered; no fetch code was changed.
+
+Validation on macOS / Python 3.14, using `GIT_NO_LAZY_FETCH=1`, file-only Git transport and no package installation:
+
+| Check | Result |
+| --- | --- |
+| `python3 -B -I tests/run_publisher_offline.py` | 175 passed, 74 PostgreSQL-dependent skips; five HTTPS-server tests excluded. |
+| Extended offline runner: writer mirror/r2, handoff, finalize, publish on/r9/r10/r11/r12/r13/r13b/r14/off-cap, reserve, publisher e2e/e2e-lanes | 274 passed, three PostgreSQL-dependent skips after the reserve rerun below. |
+| `python3 -B -I tests/test_writer_reserve.py -v` with installed GNU coreutils on PATH | Three passed. The initial extended run had one BSD `date -d` compatibility failure; this rerun resolved it without code changes. |
+| Final focused offline runner: `test_writer_prepare_pool`, legacy cancelled-future test and pool/serial equivalence test | Nine passed on the final code. SIGKILL regression bounds claim release to five seconds and successful new-pool checks to ten seconds; the new pool remains parallel. |
+| `python3 -B -I tests/rehearsal_harness.py` | 12 passed. |
+| Python syntax parsing and `git diff --check` | Passed. |
+| `bash tests/test_publisher_shadow.sh` | Blocked by missing `flock`. |
+| `bash tests/test_publisher_lanes.sh` | Stopped after the fixture's GNU-style `sed -i` failed with BSD sed, causing repeated wait replies; GNU sed is unavailable. |
+
+The requested smoke was attempted exactly:
+
+```sh
+GIT_NO_LAZY_FETCH=1 python3 -B -I rehearsal/run.py --prs 150 --minutes 4 --width 60 --gap 20 --workers 4 --kill-mid-push --exit-when-drained
+```
+
+It stopped at run-directory creation: `/Users/jibarz/lefttosolve/scratch/tenx-dec22/rehearsal` is outside the sandbox's writable roots. No fixture or publisher started and no alternate output location was used. Please run this command where that directory is writable; no new end-to-end throughput/drain result is claimed.
+
+Open validation: the requested smoke and execution on Linux. The watcher uses standard multiprocessing pipes and threads supported on Linux and macOS. Live database/network integration, HTTPS/site-server suites and remaining service-dependent shell suites were not run. An eventual `[infra]` PR needs a maintainer/manual merge; no PR was created.
+
+---
+
+# Publisher rehearsal harness — 1947f48
+
+Harness implemented on `claude/tenx-rehearsal`; **end-to-end smoke validation is blocked by the filesystem sandbox**. The required `/Users/jibarz/lefttosolve/scratch/tenx-dec22/rehearsal/` data directory is outside the writable roots. The smoke attempt stopped at run-directory creation, before any origin, proof fixture, publisher or push existed. No alternate data location was used, and no landing, throughput or kill-recovery numbers are available.
+
+Files added: `rehearsal/run.py`, `rehearsal/entry.py`, `rehearsal/support.py`, `tests/rehearsal_harness.py`, `REHEARSAL-HARNESS.md`. `NOTES.md` updated; prior notes retained below. `tools/` is unchanged.
+
+The harness creates a local bare origin, real single-PR offers, producer-format base/delta bundles, a local head index and lane-pack inbox; runs real `SolePublisher`; offers batch/site work after singles; records metrics and a 10-second heartbeat; and implements a one-shot SIGKILL during an accepted atomic push, restart and independent main/journal/receipt checks. PostgreSQL, checker acceptance, GitHub metadata and external credit reporting are explicitly faked. Real lint, Git transport, packs, publication and recovery paths remain in use. No production test seam was added.
+
+Switches/defaults: harness execution is opt-in; no production behavior changes. Defaults are 600 PRs, 25 minutes, width 60, 30-second gap, serial preparation, 10-second mirror refresh and a subsequent batch/site phase. `--kill-mid-push`, `--singles-only` and `--exit-when-drained` default OFF. The harness alone enables `OMA_PUBLISHER_MIRROR=1`, sets file-only URLs and `GIT_NO_LAZY_FETCH=1`, and disables PostgreSQL integration and external final credit. Full environment and the exact detached 600-PR/25-minute/one-kill command are in `REHEARSAL-HARNESS.md`.
+
+Checks: **24 passed, three skipped**: 12 harness checks and 12 existing admission/session/publication-guard checks passed; three PostgreSQL end-to-end tests skipped. All four new Python files compiled in memory. `bash -n tools/publisher_offer.sh`, whitespace checks and the unchanged-`tools/` check passed. Commands: `python3 -B -I tests/rehearsal_harness.py` and the same command with `--existing`, both with `GIT_NO_LAZY_FETCH=1`.
+
+Not run: the requested 30-PR/one-kill smoke, full filesystem Git-fixture suites, HTTP-server tests, live PostgreSQL/GitHub/S3 integration, Lean compilation or package-dependent site checks. The initial `--prs 3 --minutes 0.5 --gap 0 --exit-when-drained` launch was denied before setup. No network, installation, source-worktree commit, push or PR was performed.
+
+Open item: run the documented short smoke where the required data directory is writable before starting the long rehearsal. The harness's Git integration and kill recovery remain unverified in this session. An eventual `[infra]` PR needs maintainer/manual merge.
+
+---
+
 Round 13 is implemented locally on `claude/tenx-publisher-on-r13`, based on `f23c9cde119`. No worktree commit, remote push, network access or installation.
 
 Files changed:

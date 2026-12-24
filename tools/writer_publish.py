@@ -1845,8 +1845,21 @@ _WORKTREE = None
 _WORKTREE_CLAIM = None
 
 
-def _pool_init(slots):
+def _pool_watch(owner):
+    # Only the publisher owns the write end. EOF also covers SIGKILL before
+    # initialization finishes, and close() stopping a stuck check. spawn keeps
+    # the write end out of workers; no Linux-only parent-death signal is needed.
+    try:
+        owner.recv_bytes()
+    except (EOFError, OSError):
+        pass
+    os._exit(0)  # Release the claim even if the executor's main thread is stuck.
+
+
+def _pool_init(slots, owner=None):
     global _WORKTREE, _WORKTREE_CLAIM
+    if owner is not None:
+        threading.Thread(target=_pool_watch, args=(owner,), daemon=True).start()
     for slot in slots:
         claim = open(Path(slot).parent / 'claim.lock', 'a')
         try:
@@ -1870,13 +1883,24 @@ class PreparePool:
     def __init__(self, repo, workers=4, id_cache=None):
         self.repo, self.workers, self.id_cache = Path(repo), int(workers), id_cache
         self.executor = None
+        self.recover = writer_mirror.enabled()  # Opt-in; legacy preparation is unchanged.
+        self.owner_read = self.owner_write = None
 
     def start(self, main):
         base = self.repo.parent / 'prepare-pool'
         slots = [prepare_worktree(self.repo, base / f'w{i}' / 'base', main) for i in range(self.workers)]
         # spawn, not fork: the admission thread may hold locks at fork time.
-        self.executor = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context('spawn'),
-                                            initializer=_pool_init, initargs=([str(slot) for slot in slots],))
+        context = multiprocessing.get_context('spawn')
+        if self.recover:
+            self.owner_read, self.owner_write = context.Pipe(duplex=False)
+        self.executor = ProcessPoolExecutor(self.workers, mp_context=context, initializer=_pool_init,
+                                            initargs=([str(slot) for slot in slots], self.owner_read))
+
+    def serial_fallback(self, main, rows):
+        self.close()
+        self.workers = 0  # One log line and no retries of claimed/broken slots this run.
+        print('durable writer: prepare pool unavailable; checking serially in publisher checkout', flush=True)
+        return self.check(main, rows)
 
     def check(self, main, rows):
         if not rows:
@@ -1884,23 +1908,44 @@ class PreparePool:
         id_cache = str(self.id_cache) if self.id_cache is not None else None
         if self.workers <= 0:
             return [check_inputs(self.repo, main, row, id_cache, sync=False) for row in rows]
-        if self.executor is None:
-            self.start(main)
-        futures = [self.executor.submit(_pool_check, main, row, id_cache) for row in rows]
+        try:
+            if self.executor is None:
+                self.start(main)
+            futures = [self.executor.submit(_pool_check, main, row, id_cache) for row in rows]
+        except (BrokenProcessPool, OSError, RuntimeError, subprocess.SubprocessError):
+            if self.recover:
+                return self.serial_fallback(main, rows)
+            raise
         results = []
         for future in futures:
             try:
-                results.append(future.result(timeout=PREPARE_TIMEOUT))
+                result = future.result(timeout=PREPARE_TIMEOUT)
             except (BrokenProcessPool, FutureTimeout, CancelledError, OSError, RuntimeError):
+                if self.recover:
+                    # Do not spend PREPARE_TIMEOUT again on every running future.
+                    return self.serial_fallback(main, rows)
                 # close() cancels the futures still queued: theirs is CancelledError, which is no crash either.
-                results.append(None)
+                result = None
                 self.close()
+            if result is None and self.recover:
+                # A stranded Git lock in a slot is reported as unknown by
+                # check_inputs; retry it in the independent serial checkout.
+                return self.serial_fallback(main, rows)
+            results.append(result)
         return results
 
     def close(self):
-        if self.executor is not None:
-            self.executor.shutdown(wait=False, cancel_futures=True)
-            self.executor = None
+        try:
+            if self.executor is not None:
+                self.executor.shutdown(wait=False, cancel_futures=True)
+                self.executor = None
+        finally:
+            # shutdown(wait=False) alone leaves running checks (and their flocks)
+            # alive, and interpreter exit still joins them. EOF bounds both waits.
+            for owner in (self.owner_write, self.owner_read):
+                if owner is not None:
+                    owner.close()
+            self.owner_read = self.owner_write = None
 
 
 def valid_pr_row(row):
