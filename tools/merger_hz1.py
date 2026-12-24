@@ -1195,10 +1195,15 @@ def do_pass(cfg) -> int:
         if klass == "accepted" or why.startswith("env_"):   # (a signature that verified: its env_commit, hex only)
             env = rec.get("env_commit") if isinstance(rec, dict) and HEX40.fullmatch(str(rec.get("env_commit"))) else None
         t = int(now)
-        append(cfg.p("results.jsonl"), json.dumps({
+        result = {
             "t": t, "pr": r["pr"], "head": r["head"], "path": r["path"], "hz1": klass, "receipt": why, "sha256": r["sha"],
             "oma_commit": oma, "env_commit": env, "batch_id": r["bid"], "mode": cfg.mode,
-            **({"blob": r["blob"], "imports": r["imports"]} if klass == "rejected" else {})}, sort_keys=True))
+            **({"blob": r["blob"], "imports": r["imports"]} if klass == "rejected" else {})}
+        if klass == "accepted" and os.path.isfile(os.path.join(cfg.base, ".github", "merger-retry")):
+            # A recorded observation is not necessarily awaiting delivery.
+            # Keep retry-OFF result bytes and the emission path unchanged.
+            result["emit"] = emit and not os.path.exists(os.path.join(cfg.root, "done", f"pr.{r['pr']}.{r['head']}"))
+        append(cfg.p("results.jsonl"), json.dumps(result, sort_keys=True))
         if klass == "accepted":
             write_atomic(cfg.p("receipts", f"{r['pr']}.{r['head']}.json"), json.dumps(res.get("receipt")).encode())
             if emit and not os.path.exists(os.path.join(cfg.root, "done", f"pr.{r['pr']}.{r['head']}")):

@@ -698,9 +698,16 @@ for line in sys.stdin.buffer:
     OMA_RETRY_ROOT="$ROOT" python3 -I "$ROOT/base/tools/merger_retry.py" snapshot "$D" || return 1
     RETRY_STATE=(merger-retry.jsonl merger-retry-quarantine.jsonl)
   fi
-  T=$(for F in queue.tsv publications.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv credit-intents.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}" "${VOTE_STATE[@]}" "${FINAL_CURSOR[@]}" "${RETRY_STATE[@]}"; do
-        printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 1
-  C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 1
+  local STATE_FILES=(queue.tsv publications.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv credit-intents.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}" "${VOTE_STATE[@]}" "${FINAL_CURSOR[@]}" "${RETRY_STATE[@]}")
+  if [[ -n ${OMA_RETRY_DEADLINE:-} && -f "$ROOT/base/.github/merger-retry" ]]; then
+    # Local object writes can be as slow as the push. Bound every Git process
+    # (and its children) by the shared tick deadline; no commit means no POST.
+    C=$(OMA_RETRY_ROOT="$ROOT" python3 -I "$ROOT/base/tools/merger_retry.py" checkpoint-commit "$D" "${STATE_FILES[@]}") || return 1
+  else
+    T=$(for F in "${STATE_FILES[@]}"; do
+          printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 1
+    C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 1
+  fi
   # Round 8: a failed push is a failed save (it returned 0, so no caller's "could not save" line ever fired). The
   # checkpoint clock still moves on, so slow_poll retries after 120 s, as before, not every 10 s.
   local PUSH=(timeout 60 $G push -q --force origin "$C:refs/heads/merger-state")
@@ -709,6 +716,9 @@ for line in sys.stdin.buffer:
   fi
   if "${PUSH[@]}" 2>/dev/null; then
     echo "merger: state saved ($(wc -l < "$D/queue.tsv") queued)"; LAST_STATE=$(date -u +%s)
+    if [[ -f "$ROOT/base/.github/merger-retry" ]]; then
+      OMA_RETRY_ROOT="$ROOT" python3 -I "$ROOT/base/tools/merger_retry.py" saved || :
+    fi
   else
     LAST_STATE=$(date -u +%s)
     restart_log "merger: could not save the state (push to merger-state failed)" >&2

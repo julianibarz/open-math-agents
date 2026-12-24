@@ -13,6 +13,7 @@ import copy
 import datetime
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 HEAD = re.compile(r"[0-9a-f]{40}")
 FILE = re.compile(r"(?:proofs|reductions|statements)/[A-Za-z0-9_.'-]+\.lean")
@@ -34,7 +36,9 @@ COMMAND_BUDGET = 8
 API_TIMEOUT = 2
 POST_MIN_BUDGET = 1.5
 MAX_RESUMES = 3
+SAVE_FAILURE_TTL = 3600
 PREPARED_TTL = 120
+VERDICT_WAIT_TTL = 30 * 60
 POLL = 300
 QUARANTINE = "merger-retry-quarantine.jsonl"
 # Legacy censuses have no reservation owner or only a boolean result marker.
@@ -69,11 +73,14 @@ def valid_row(r):
     for name in ("observed", "due", "failures"):
         assert type(r[name]) is int and r[name] >= 0
     for name in ("poll_after", "watch_after", "pending_at", "completed_at", "queued_at",
-                 "read_failures", "watch_ready", "awaiting_result", "selected_at", "resumes", "validated_at"):
+                 "read_failures", "watch_ready", "awaiting_result", "selected_at", "resumes", "validated_at",
+                 "save_failures", "save_failed_at", "verdict_wait_since", "batch_released_since"):
         if name in r:
             assert type(r[name]) is int and r[name] >= 0
     if "checkpointed" in r:
         assert type(r["checkpointed"]) is bool
+    if "verdict_waiting" in r:
+        assert type(r["verdict_waiting"]) is bool
     if "comment_body" in r:
         assert isinstance(r["comment_body"], str)
     assert isinstance(r["status"], str)
@@ -281,7 +288,7 @@ class Retry:
                    not r.get("discovery") and r["run"] == str(run_id) and r["head"] == head
                    for r in self.rows.values())
 
-    def api(self, endpoint, method="GET", body=None):
+    def api(self, endpoint, method="GET", body=None, *, raw=False):
         assert not self.lock_depth, "network I/O under retry ledger lock"
         # Reads use the App-aware wrapper; writes use the actions-capable base
         # token once. Falling back after a timeout could submit a second request.
@@ -300,31 +307,54 @@ class Retry:
             remaining = self.deadline - time.monotonic()
             if remaining <= 0 or (method == "POST" and remaining < POST_MIN_BUDGET):
                 raise BudgetExpired("retry tick budget; retry next tick")
-            stdout, stderr, code = self.process(cmd, env=env)
+            stdout, stderr, code = self.process(cmd, env=env, **({"binary": True} if raw else {}))
         except subprocess.TimeoutExpired as e:
             if method == "GET":
                 raise BudgetExpired("retry read timed out; retry next tick") from e
             raise APIError("ambiguous timeout") from e
         if code:
-            raise APIError(stderr[-500:])
+            raise APIError(stderr[-500:].decode(errors="replace") if raw else stderr[-500:])
+        if raw:
+            return stdout
         return json.loads(stdout) if stdout.strip() else None
 
-    def process(self, cmd, *, env=None, limit=None):
+    def process(self, cmd, *, env=None, limit=None, input=None, binary=False):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise BudgetExpired("retry tick budget; retry next tick")
-        # Bound checkpoint pushes as well as API calls. Kill the whole process
+        # Bound checkpoint writes/pushes as well as API calls. Kill the whole process
         # group so wrappers/transport children cannot outlive the deadline.
-        with subprocess.Popen(cmd, env=env, text=True, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, start_new_session=True) as p:
+        with subprocess.Popen(cmd, env=env, text=not binary, stdin=subprocess.PIPE if input is not None else None,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as p:
             try:
-                stdout, stderr = p.communicate(timeout=min(API_TIMEOUT if limit is None else limit, remaining))
+                stdout, stderr = p.communicate(timeout=min(API_TIMEOUT if limit is None else limit, remaining),
+                                               **({"input": input} if input is not None else {}))
             except subprocess.TimeoutExpired:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(p.pid, signal.SIGKILL)
                 p.communicate()
                 raise
         return stdout, stderr, p.returncode
+
+    def checkpoint_commit(self, directory, files):
+        """All local Git writes share the tick's deadline, including children."""
+        def git(*args, input=None):
+            try:
+                stdout, stderr, code = self.process(["git", "-C", str(self.base), *args],
+                                                    input=input, limit=COMMAND_BUDGET)
+            except subprocess.TimeoutExpired as error:
+                raise APIError("retry checkpoint local write timed out") from error
+            if code:
+                raise APIError(stderr[-500:])
+            return stdout.strip()
+
+        # One process for the blobs avoids paying process startup per state file.
+        hashes = git("hash-object", "-w", "--", *(str(Path(directory) / f) for f in files)).splitlines()
+        if len(hashes) != len(files) or any(not HEAD.fullmatch(h) for h in hashes):
+            raise APIError("incomplete checkpoint blobs")
+        tree = git("mktree", input="".join(f"100644 blob {h}\t{f}\n" for h, f in zip(hashes, files)))
+        return git("-c", "user.name=oma-merger", "-c", "user.email=oma-merger@users.noreply.github.com",
+                   "commit-tree", tree, "-m", "merger state")
 
     def checkpoint_push(self, commit):
         try:
@@ -403,6 +433,7 @@ class Retry:
         rid = batch["run"] if batch else run
         r["links"] = list(dict.fromkeys([*r["links"], str(rid)]))
         self.clear_intent(r)
+        r.pop("verdict_waiting", None)
         r.pop("pending_at", None)
         r.pop("poll_after", None)
         r.pop("watch_ready", None)
@@ -581,6 +612,9 @@ class Retry:
                                           observed=1, status="discovery", due=self.now, failures=0))
 
     def prepare(self):
+        for r in self.rows.values():
+            if "save_failed_at" in r and self.now - r["save_failed_at"] >= SAVE_FAILURE_TTL:
+                self.saved(r)
         for r in [r for r in self.rows.values() if r.get("discovery") and r["status"] == "discovery"
                   and max(r["due"], r.get("poll_after", 0)) <= self.now][:4]:
             before = copy.deepcopy(r)
@@ -626,12 +660,16 @@ class Retry:
 
     def prepare_row(self, r):
         if r.get("intent"):
-            if r.get("resumes", 0) >= MAX_RESUMES:
-                self.clear_intent(r)
-                r.update(status="human", needs_reconciliation=True,
-                         note="retry preparation repeatedly deferred; reconcile before retrying")
-                return
-            r["resumes"] = r.get("resumes", 0) + 1
+            # Until a checkpoint succeeds, no submission is authorized. Even
+            # if recording a save failure itself lost a ledger-lock race, a
+            # failed save must never consume the validation-resume budget.
+            if r.get("checkpointed"):
+                if r.get("resumes", 0) >= MAX_RESUMES:
+                    self.clear_intent(r)
+                    r.update(status="human", needs_reconciliation=True,
+                             note="retry preparation repeatedly deferred; reconcile before retrying")
+                    return
+                r["resumes"] = r.get("resumes", 0) + 1
             if r["intent"] == "comment" and not (self.base / ".github/merger-retry-comment").is_file():
                 self.unposted(r)
                 return
@@ -703,14 +741,38 @@ class Retry:
         return r["key"]
 
     @staticmethod
+    def saved(r):
+        # Save failures are local infrastructure trouble, never an ambiguous
+        # POST. They must not spend the validation-resume/reconciliation budget.
+        if r.pop("save_failed_at", None) is not None:
+            r.pop("save_failures", None)
+            r.pop("resumes", None)
+
+    def save_failed(self, r):
+        if r.get("intent") and not r.get("checkpointed"):
+            r.update(save_failures=r.get("save_failures", 0) + 1, save_failed_at=self.now)
+            r.pop("resumes", None)
+
+    @staticmethod
     def clear_intent(r):
         intent = r.pop("intent", None)
-        for name in ("checkpointed", "validated_at", "comment_body", "resumes"):
+        for name in ("checkpointed", "validated_at", "comment_body", "resumes", "save_failed_at", "save_failures"):
             r.pop(name, None)
         return intent
 
-    def unposted(self, r):
+    @staticmethod
+    def clear_verdict_wait(r):
+        r.pop("verdict_waiting", None)
+        since = r.pop("verdict_wait_since", None)
+        if since is not None:
+            # Clearing a wait must not forget an earlier release to batch. This
+            # watermark never grants batch admission; it only fences a later POST.
+            r.setdefault("batch_released_since", since)
+
+    def unposted(self, r, *, verdict_wait=False):
         intent = self.clear_intent(r)
+        if not verdict_wait:
+            self.clear_verdict_wait(r)
         r.pop("pending_at", None)
         if intent == "comment":
             r.pop("comment", None)
@@ -725,11 +787,222 @@ class Retry:
                 or self.held(r) or (self.root / "done" / f"pr.{r['pr']}.{r['head']}").exists()):
             self.unposted(r)
             return False
+        if self.local_verdict_blocked(r):
+            self.unposted(r, verdict_wait=True)
+            r["poll_after"] = min(r["poll_after"], r["verdict_wait_since"] + VERDICT_WAIT_TTL)
+            return False
+        if r.get("intent") == "rerun" and ("verdict_wait_since" in r or "batch_released_since" in r):
+            try:
+                owner = self.batch_owner(r)
+            except APIError as error:
+                # Ownership is still unknown. Retain cached validation without
+                # spending the resume budget or reserving away a batch round.
+                r.pop("resumes", None)
+                r.setdefault("verdict_wait_since", r.get("batch_released_since", self.now))
+                r.update(verdict_waiting=True, poll_after=self.now + 60, note=str(error))
+                return False
+            if owner is not None:
+                run, at = owner
+                self.unposted(r)
+                r.pop("batch_released_since", None)
+                r.update(status="batch_wait", kind="batch", queued_at=min(r.get("queued_at", at), at),
+                         note=f"batch run {run} owns the head released by the verdict guard")
+                return False
         if self.deadline - time.monotonic() < POST_MIN_BUDGET:
             r["poll_after"] = self.now + 60
             return False  # completed validation is saved for the next tick
         self.clear_intent(r)
         return r["key"] in self.commit()
+
+    def batch_owner(self, r):
+        """Reconcile a released head against the latest cumulative census.
+
+        The dispatcher has no local census. Read the owning workflow and its
+        artifact afresh, including when pre-POST validation was cached. A live
+        census without an artifact can still select this released head, so hand
+        it to batch reconciliation rather than race that selection with a POST.
+        """
+        since = r.get("batch_released_since", r.get("verdict_wait_since"))
+        # The newest census is cumulative. Do not paginate the entire workflow
+        # history before inspecting it; that would exhaust the dispatch budget.
+        runs = self.api("actions/workflows/batch-check.yml/runs?branch=main&per_page=100")["workflow_runs"]
+        for run in runs:
+            if (run.get("path") != ".github/workflows/batch-check.yml" or run.get("head_branch") != "main"
+                    or run.get("event") not in {"schedule", "workflow_dispatch", "push"}):
+                continue
+            rid = str(run["id"])
+            pending = run.get("status") != "completed"
+            artifacts = self.paged(f"actions/runs/{rid}/artifacts", "artifacts")
+            censuses = [a for a in artifacts if a.get("name") == "bcensus" and not a.get("expired")]
+            if not censuses:
+                if pending:
+                    return rid, since
+                continue
+            archive = self.api(f"actions/artifacts/{max(censuses, key=lambda a: int(a['id']))['id']}/zip", raw=True)
+            try:
+                with zipfile.ZipFile(io.BytesIO(archive)) as z:
+                    tried = {}
+                    for line in z.read("tried.tsv").decode().splitlines():
+                        pr, head, _, at = line.split()
+                        tried[pr, head] = int(at)
+                    reservations = [json.loads(line) for line in z.read("retry-batches.jsonl").splitlines()] if (
+                        "retry-batches.jsonl" in z.namelist()) else []
+                    round_rows = z.read("round.tsv").decode().splitlines() if "round.tsv" in z.namelist() else []
+                at = tried.get((str(r["pr"]), r["head"]), 0)
+                for reservation in reservations:
+                    if (reservation["key"] == r["key"] and reservation["attempt"] == r["attempts"] + 1
+                            and reservation["at"] >= r.get("queued_at", since)):
+                        return str(reservation["run"]), reservation["at"]
+                # tried.tsv is cumulative, including selections in older rounds.
+                # A preparation-only entry may conservatively hand off as well;
+                # the existing census reconciliation releases it without a try.
+                if at >= since:
+                    return rid, at
+                if pending:
+                    for line in round_rows:
+                        _, pr, head, _, file, *_ = line.split()
+                        if (pr, head, file) == (str(r["pr"]), r["head"], r["file"]):
+                            return rid, at or since
+            except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
+                raise APIError("unreadable batch ownership census") from error
+            return None  # newest census carries prior selections and reservations
+        if len(runs) == 100:
+            raise APIError("no recent batch census; ownership reconciliation deferred")
+        return None
+
+    def local_verdict_blocked(self, r):
+        # Never renew this head's grace on another receipt, retry or restart.
+        # Expiry bypasses the scan too, so a broken/slow local file cannot hold
+        # submissions forever. All other pre-POST guards still apply.
+        since = r.get("verdict_wait_since")
+        if since is not None and self.now >= since + VERDICT_WAIT_TTL:
+            r.pop("verdict_waiting", None)
+            print(f"merger retry: local verdict hold expired for #{r['pr']} {r['head']}; "
+                  "continuing after 30 minutes", file=sys.stderr)
+            return False
+        try:
+            pending = self.local_verdict_pending(r)
+        except APIError as error:
+            # No POST was attempted. Use the same bounded wait, without an
+            # ambiguous intent or validation-resume budget blocking batch rounds.
+            print(f"merger retry: local verdict scan deferred ({error})", file=sys.stderr)
+            pending = True
+        if pending:
+            r.setdefault("verdict_wait_since", self.now)
+            r["verdict_waiting"] = True
+        else:
+            r.pop("verdict_waiting", None)
+        return pending
+
+    def local_verdict_pending(self, r):
+        """Read the pollers' local output just before claiming either POST.
+
+        batch_verdicts.sh and merger_hz1.py publish the same batch files/rows.
+        A run's done marker is provisional while a review or publisher turn
+        exists; only a consumed receipt can be ignored. No GitHub reads here.
+        """
+        pr, head = r["pr"], r["head"]
+        prefix = f"b{pr}-{head[:12]}"
+        reviews = Path(os.environ.get("ORDER_ROWS", self.root / "review-rows"))
+
+        def unprocessed(vid):
+            return (not (self.root / "done" / f"{vid}.3").exists()
+                    or (reviews / f"{vid}.3").exists()
+                    or (self.root / "writer-turns" / f"{vid}.3").exists())
+
+        def lines(path):
+            try:
+                with path.open() as f:
+                    for line in f:
+                        if time.monotonic() >= self.deadline:
+                            raise BudgetExpired("retry local verdict scan timed out")
+                        yield line
+            except FileNotFoundError:
+                return  # atomic moves between spool, queue and review are normal
+            except (OSError, UnicodeError) as error:
+                raise APIError("unreadable local verdict state") from error
+
+        def json_rows(path):
+            for line in lines(path):
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue  # an append-only result can still be in flight
+                if isinstance(value, dict):
+                    yield value
+
+        def identity(v):
+            return v.get("pr") == pr and v.get("head") == head
+
+        # Saved reviews cover in-flight workers and publisher waits, even when
+        # the dispatcher has already removed their rows from queue.tsv.
+        paths = [self.root / "queue.tsv", self.root / "restored-queue.tsv"]
+        paths += list((self.root / "spool").glob("*c.*"))
+        paths += list(reviews.glob(f"{prefix}*.3"))
+        for path in paths:
+            for line in lines(path):
+                fields = line.rstrip("\n").split("\t")
+                if (len(fields) == 8 and fields[1] == head and fields[2] == "3"
+                        and fields[6:] == [f"batch #{pr}", "batch"]
+                        and re.fullmatch(re.escape(prefix) + r"(?:-r[0-9]+)?", fields[0])
+                        and unprocessed(fields[0])):
+                    return True
+
+        # order.json carries a full head; the directory name alone is only a
+        # 12-character prefix. It is published before the queue row is emitted.
+        for path in (self.root / "batch").glob(f"{prefix}*/order.json"):
+            for v in json_rows(path):
+                batch = v.get("batch")
+                if (isinstance(batch, dict) and identity(batch) and batch.get("id") == path.parent.name
+                        and unprocessed(path.parent.name)):
+                    return True
+
+        # Mirror batch_verdicts.sh's current-artifact eligibility before
+        # hydration (pinned against the real producer in test_merger_retry.py).
+        # START/FLOOR come from the same dispatcher window as that poller.
+        floor, start = int(os.environ.get("FLOOR", "0")), int(os.environ.get("START", "0"))
+        heads, merges = {}, {}
+        for line in lines(self.root / "batchv/refs.txt"):
+            m = re.fullmatch(r"([0-9a-f]{40})\trefs/pull/(\d+)/(head|merge)", line.strip())
+            if m:
+                (heads if m[3] == "head" else merges)[int(m[2])] = m[1]
+        current_paths = list((self.root / "batchv").glob("cur.bv-*"))
+        if enabled(self.base):
+            current_paths.append(self.root / "batchv/cur.bcensus")
+        for current in current_paths:
+            for line in lines(current):
+                fields = line.strip().split("\t", 1)
+                if (len(fields) != 2 or not re.fullmatch(r"[1-9][0-9]*", fields[0])
+                        or not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+", fields[1])):
+                    continue
+                for v in json_rows(self.root / "batchv/art" / f"{fields[0]}.jsonl"):
+                    try:
+                        p, h, t = int(v["pr"]), str(v["head"]), int(v["t"])
+                        datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
+                    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                        continue
+                    if p != pr or h != head or v.get("verdict") not in ("accepted", "rejected", "fault"):
+                        continue
+                    payload = v.get("retry")
+                    replay = (isinstance(payload, dict)
+                              and matching_batch_result(self.rows.get(payload.get("parent")), v))
+                    if t < floor and not replay:
+                        continue
+                    if heads and (heads.get(p) != h or (p not in merges and t < start)):
+                        continue
+                    vid = prefix + (f"-r{t}" if v.get("rechecked") is True else "")
+                    if unprocessed(vid) or replay:
+                        return True
+
+        # hz1 writes this before batch_row(). Recorded-only accepts (audit
+        # stop or missing run/repo) never get a done marker. Legacy results
+        # without emit are covered only by their actual batch files/queue rows.
+        for v in json_rows(self.root / "hz1/results.jsonl"):
+            if (identity(v) and v.get("mode") == "hz1" and v.get("hz1") == "accepted"
+                    and v.get("emit") is True
+                    and type(v.get("t")) is int and unprocessed(f"{prefix}-r{v['t']}")):
+                return True
+        return False
 
     def submit(self, key):
         r = self.rows.get(key)
@@ -842,12 +1115,21 @@ def reservation_rows(out):
     return {r["key"]: r for r in map(json.loads, path.read_text().splitlines())} if path.exists() else {}
 
 
+def verdict_released(r):
+    return r.get("verdict_waiting") and (r["status"] == "waiting" or (
+        r["status"] == "pending" and r.get("intent") == "rerun"))
+
+
+def batch_eligible(r):
+    return r.get("status") == "batch_wait" or verdict_released(r)
+
+
 def matching_batch_result(r, verdict):
     if not isinstance(verdict, dict):
         return False
     payload = verdict.get("retry") or {}
     return (r is not None and not r.get("needs_reconciliation")
-            and r.get("status") == "batch_wait" and isinstance(payload, dict)
+            and batch_eligible(r) and isinstance(payload, dict)
             and payload.get("parent") == r["key"] and verdict.get("pr") == r["pr"]
             and verdict.get("head") == r["head"] and payload.get("attempt") == r["attempts"] + 1
             and re.fullmatch(r"[1-9][0-9]*", str(payload.get("run", ""))) is not None)
@@ -875,7 +1157,7 @@ def reserve_batch(out, base, selected, jobs, now, run):
     for index, (pr, head, _, file) in enumerate(selected):
         key = target(int(pr), head, file)
         r = ledger.get(key)
-        if r and not r.get("needs_reconciliation") and r["status"] == "batch_wait":
+        if r and not r.get("needs_reconciliation") and batch_eligible(r):
             reservations[key] = dict(key=key, run=run, shard=jobs[index] if isinstance(jobs, list) else index % jobs, at=now,
                                      attempt=r["attempts"] + 1)
     atomic(Path(out) / "retry-batches.jsonl", encoded(reservations))
@@ -907,14 +1189,14 @@ def reconcile_batches(q, out, previous):
             key = target(int(pr), head, file)
             r = ledger.get(key)
             at = tried.get((pr, head), 0)
-            if r and r.get("status") == "batch_wait" and at >= r.get("queued_at", q.now + 1):
+            if r and batch_eligible(r) and at >= r.get("queued_at", q.now + 1):
                 reservations.setdefault(key, dict(key=key, run=owner, shard=int(shard), at=at,
                                                  attempt=r["attempts"] + 1))
     elif not (previous / "retry-batches.jsonl").exists():
         # Migration from a legacy census with only tried.tsv: bounded grace.
         for key, r in ledger.items():
             at = tried.get((str(r.get("pr")), r.get("head")), 0)
-            if r.get("status") == "batch_wait" and at >= r.get("queued_at", q.now + 1):
+            if batch_eligible(r) and at >= r.get("queued_at", q.now + 1):
                 reservations[key] = dict(key=key, run=owner, shard=None, at=at, attempt=r["attempts"] + 1)
     receipts = {}
     verdicts = out / "verdicts.jsonl"
@@ -953,7 +1235,7 @@ def reconcile_batches(q, out, previous):
     kept, runs, jobs, errors = {}, {}, {}, {}
     for key, reservation in reservations.items():
         r = ledger.get(key)
-        if (not r or r["status"] != "batch_wait" or reservation["attempt"] != r["attempts"] + 1
+        if (not r or not batch_eligible(r) or reservation["attempt"] != r["attempts"] + 1
                 or reservation["at"] < r.get("queued_at", q.now + 1)):
             continue
         if key in receipts:
@@ -1021,14 +1303,26 @@ def batch_candidates(out, base, now, candidates=()):
         if r.get("discovery"):
             continue
         key = str(r["pr"]), r["head"]
-        if r.get("needs_reconciliation") or r.get("status") != "batch_wait":
-            blocked.add(key)
-            continue
         hold_file = Path(base) / "tools/merger_hold.txt"
         held = hold_file.exists() and key[0] in [re.sub(r"\D", "", l.split("#", 1)[0]) for l in hold_file.read_text().splitlines()]
         reservation = reservations.get(r["key"])
         reserved = (reservation is not None and reservation["attempt"] == r["attempts"] + 1
                     and reservation["at"] >= r.get("queued_at", now + 1))
+        if (verdict_released(r)
+                and not r.get("needs_reconciliation") and not r.get("held") and not held and r["attempts"] < 3):
+            # This guard cancelled the POST. Its wait (including a subsequent
+            # preparation/checkpoint) must not reserve an ordinary batch round.
+            if reserved:
+                blocked.add(key)  # the selected batch owns this execution budget
+            continue
+        if (r.get("intent") == "rerun" and not r.get("checkpointed") and r["status"] == "pending"
+                and not r.get("needs_reconciliation") and not r.get("held") and not held and r["attempts"] < 3):
+            # No durable authorization to POST exists yet. A failed/unfinished
+            # save must not reserve the head away from an ordinary batch round.
+            continue
+        if r.get("needs_reconciliation") or r.get("status") != "batch_wait":
+            blocked.add(key)
+            continue
         if reserved and reservation.get("result"):
             receipt = reservation.get("receipt") or {}
             reserved = ((matching_batch_result(r, receipt)
@@ -1092,6 +1386,8 @@ def main():
         atomic(args[0], kept)
     elif cmd == "checkpoint-push":
         q.checkpoint_push(args[0])
+    elif cmd == "checkpoint-commit":
+        print(q.checkpoint_commit(args[0], args[1:]))
     elif cmd == "restore":
         if len(args) > 1:
             quarantine_lines(q.path, Path(args[1]).read_bytes().splitlines(keepends=True))
@@ -1102,6 +1398,7 @@ def main():
         # old attempt, a POST may already be in flight: never replay its intent.
         for r in restored.values():
             intent = q.clear_intent(r)
+            q.clear_verdict_wait(r)
             if intent:
                 r["note"] = "restored intent requires reconciliation; request may already have been sent"
                 if intent == "comment":
@@ -1110,14 +1407,20 @@ def main():
                     r["status"] = "pending"
         with q.locked():
             q.rows = restored
-    elif cmd in {"cancel", "watch", "checkpointed"}:
+    elif cmd in {"cancel", "watch", "checkpointed", "save-failed", "saved"}:
         with q.locked():
             if cmd == "watch":
                 q.watch()
+            elif cmd == "saved":
+                for r in q.rows.values():
+                    q.saved(r)
             elif args[0] in q.rows:
                 if cmd == "checkpointed":
                     if q.rows[args[0]].get("intent"):
                         q.rows[args[0]]["checkpointed"] = True
+                        q.saved(q.rows[args[0]])
+                elif cmd == "save-failed":
+                    q.save_failed(q.rows[args[0]])
                 else:
                     q.unposted(q.rows[args[0]])
     else:
