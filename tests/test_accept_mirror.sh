@@ -122,6 +122,8 @@ if args and args[-1] == 'https://mirror.site.test/api/queue':
                        if str(r['seq']) not in done and r.get('acceptance') not in requeued and r['seq'] > (body.get('after') or 0)), key=lambda r: r['seq'])
         limit = body['limit']
         response = dict(ok=True, files=rows[:limit], more=len(rows) > limit)
+    elif action == 'mirrored' and (site / 'mirrored_fail').exists():
+        status, response = '503', dict(error='unavailable')
     elif action == 'mirrored':
         stamp = datetime.fromisoformat(body['mergedAt'].replace('Z', '+00:00')).timestamp()
         assert stamp <= time.time(), 'future mirror timestamp'
@@ -1082,11 +1084,74 @@ EOF_CLOCK
   echo "mirror safety flow tests finished ($FAILS failures)"
 }
 
+partial_recovery_flow_tests() {
+  local -x OMA_SITE=https://mirror.site.test
+  local gate landing live realpython future
+  for gate in expiry basis review recheck; do
+    setup
+    row 1 proofs/recovered.lean 'candidate longer'
+    row 2 proofs/unlanded.lean 'candidate longer'
+    publish; touch "$MOCK_SITE/mirrored_fail"
+    echo 'sleep() { :; }' >> "$fx/repo/tools/batch_lib.sh"
+    ACCEPT_MIRROR_MAX=1 run; landing=$(omain)
+    [[ $RC == 5 && $(landed_files "$main0" "$landing") == 'proofs/recovered.lean ' &&
+       ! -s $MOCK_SITE/mirrored.log && -s $fx/bc/mirror.report-pending.json ]] ||
+      fail "partial $gate: one-file landing with lost report not established ($RC): $(tail -5 "$fx/err")"
+    git -C "$fx/seed" fetch -q "file://$fx/origin.git" main && git -C "$fx/seed" reset -q --hard FETCH_HEAD
+    # Remove the landed bytes so the present tree alone cannot protect their credit.
+    rm "$fx/seed/proofs/recovered.lean"
+    case $gate in
+      expiry)
+        realpython=$(command -v python3); future=$(( ($(date +%s) + 172800) * 1000 ))
+        cat >> "$fx/repo/tools/batch_lib.sh" <<EOF_CLOCK
+python3() {
+  if [[ \$* == '-I -c import time; print(time.time_ns() // 1000000)' ]]; then echo $future; return 0; fi
+  "$realpython" "\$@"
+}
+EOF_CLOCK
+        ;;
+      basis) printf '\n# changed after partial landing\n' >> "$fx/seed/tools/lint.py" ;;
+      review)
+        mkdir -p "$fx/seed/content"
+        echo '{"flagged":{"recovered":{},"unlanded":{}}}' > "$fx/seed/content/open_review.json"
+        ;;
+      recheck)
+        printf short > "$fx/seed/proofs/recovered.lean"
+        printf short > "$fx/seed/proofs/unlanded.lean"
+        ;;
+    esac
+    git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "after partial landing: $gate" && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+    live=$(omain)
+    # A fresh job has neither the unsent report nor a push marker: only Mirrored: history remains.
+    rm -rf "$fx/bc"; rm "$MOCK_SITE/mirrored_fail"; run
+    [[ $RC == 0 && $(omain) == "$live" ]] &&
+      jq -e --arg sha "$landing" '.seqs == [1] and .mirror_sha == $sha and .already == true' "$MOCK_SITE/mirrored.log" >/dev/null ||
+      fail "partial $gate: landed row lost its original credit report ($RC): $(tail -6 "$fx/err")"
+    if [[ $gate == review ]]; then
+      [[ ! -s $MOCK_SITE/mirror_requeued.log ]] && grep -q 'receipt 2 .*flagged_in_review' "$fx/err" ||
+        fail "partial review: unlanded row must stay held, recovered row must be reported"
+    else
+      jq -es 'length == 1 and .[0].seqs == [2]' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+        fail "partial $gate: only the unlanded row may requeue"
+      case $gate in
+        expiry) jq -e '.reason == "receipt expired"' "$MOCK_SITE/mirror_requeued.log" >/dev/null ;;
+        basis) jq -e '.reason | startswith("basis changed:")' "$MOCK_SITE/mirror_requeued.log" >/dev/null ;;
+        recheck) jq -e '.reason | startswith("already_proved:")' "$MOCK_SITE/mirror_requeued.log" >/dev/null ;;
+      esac || fail "partial $gate: intended requeue path was not exercised"
+    fi
+    run
+    [[ $RC == 0 && $(jq -s 'length' "$MOCK_SITE/mirrored.log") == 1 ]] ||
+      fail "partial $gate: repeat job reported the landing twice"
+  done
+  echo "partial landing recovery tests finished ($FAILS failures)"
+}
+
 compare_tests
 compare_flow_tests
 recheck_flow_tests
 batch_recheck_flow_tests
 safety_flow_tests
+partial_recovery_flow_tests
 if [[ ${1:-} == --offline ]]; then
   (( FAILS == 0 )) || exit 1
   echo 'offline accept_mirror tests passed'; exit 0

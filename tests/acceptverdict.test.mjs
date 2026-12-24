@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { D1SubmitStore } from "../lib/submitstore.ts";
-import { ACCEPT_SCHEMA } from "../lib/acceptshadow.ts";
+import { ACCEPT_SCHEMA, acceptCreditOn, ensurePrLedgerSchema } from "../lib/acceptshadow.ts";
 
 const stubs = {
   "@/lib/auditstatic": "export const reductionHypotheses = () => [];",
@@ -15,6 +15,7 @@ const stubs = {
   };`,
   "@/data/utility.json": "export default {};",
   "@/lib/points": `import { mergeTime, pointsAtMerge as realPoints } from '${new URL("../lib/points.ts", import.meta.url).href}';
+    export * from '${new URL("../lib/points.ts", import.meta.url).href}';
     export { mergeTime };
     export const pointsAtMerge = (p, mergedAt, openedAt) => {
       globalThis.fixture.scored.push({id:p.id, mergedAt, openedAt});
@@ -23,6 +24,7 @@ const stubs = {
   "@/lib/db": `export const deskOnline = true;
     export const verdict2 = async args => {
       const f = globalThis.fixture; f.writes.push(args);
+      if (f.creditSink) return f.creditSink(args);
       const duplicate = f.ledger.has(args.pr); f.ledger.set(args.pr, args);
       return {ok:true, duplicate};
     };
@@ -33,9 +35,17 @@ const stubs = {
   "@/lib/stepinfo": "export const reductionFile = async () => null;",
   "@/lib/deskoffline": "export const dbDown = () => false;",
   "@/lib/site": 'export const REPO = "o/r", SITE = "https://site.test";',
-  "@/lib/submitenv": "export const submitStore = () => globalThis.fixture.store;",
+  "next/server": "export const NextResponse = {json: (b, init) => Response.json(b, init)};",
+  "@/lib/submissions": "export const getPrList = async () => null;",
+  "@/lib/edgecache": "export const cachedJSON = async (_k, _t, f) => f();",
+  "@/lib/submitenv": `export const submitStore = () => globalThis.fixture.store;
+    export const submitLive = async () => true; export const submitLiveStrict = submitLive;
+    export const submitRestoreGuard = async () => ({closed:false, checkpoint:null});
+    export const submitRestoreGuardStrict = submitRestoreGuard;
+    export const submitSeqMark = {floor:async () => 0, strictFloor:async () => 0, seen:async () => {}};
+    export const mainIndexMaxAgeMs = () => 1800000;`,
   "@/lib/acceptenv": "export const acceptShadowEnv = () => globalThis.fixture.accept;",
-  "@/lib/ghoidc": `export const verifyWorkflowToken = async token => token === 'batch' ? {
+  "@/lib/ghoidc": `export const PR_INGEST_FILE = 'pr-ingest.yml'; export const verifyWorkflowToken = async token => token === 'batch' ? {
     repository:'o/r', workflow_ref:'o/r/.github/workflows/batch-pr.yml@refs/heads/main'
   } : null;`,
   "@/lib/mergedsource": `export const claimedSource = async () => null;
@@ -53,6 +63,12 @@ registerHooks({
   },
 });
 const { POST } = await import("../app/api/verdict/route.ts");
+const { d1CreditBatch, DESK_D1_SCHEMA } = await import("../lib/deskd1.ts");
+const { applyProfileSlice, computeWorld, extraCredits, mergeBoard, mergeProfile } = await import("../lib/ledgercore.ts");
+const { takenView } = await import("../lib/taken-core.ts");
+const { ledgerStatus } = await import("../lib/ledgerstatus.ts");
+const receiptRoute = await import("../app/r/[seq]/route.ts");
+const queueRoute = await import("../app/api/queue/route.ts");
 
 const ENV = "a".repeat(40), MIRROR = "b".repeat(40), LATER = "c".repeat(40);
 const RECEIVED = "2026-12-18T00:00:00.000Z", ACCEPTED = "2026-12-19T00:00:00.000Z";
@@ -102,6 +118,157 @@ async function send(overrides = {}) {
   }));
   return {status:response.status, body:await response.json()};
 }
+
+// Exercise a real idempotent credit store and the profile's actual merge function without sockets.
+// The ordinary database-profile read is represented by its persisted solution rows.
+async function withCreditStore(t) {
+  const f = await setup(t);
+  f.db.exec(DESK_D1_SCHEMA);
+  f.creditSink = async args => (await d1CreditBatch(f.dbx, [{ fn: "verdict2", args }]))[0].body;
+  await f.creditSink({ problem: "previous", handle: "alice", pr: "https://site.test/r/99#proofs/previous.lean",
+    verdict: "accepted", polarity: "proof", points: 12 });
+  f.profile = () => {
+    const solutions = f.db.prepare("SELECT * FROM oma_desk_solutions WHERE handle = 'alice' AND verdict = 'accepted'").all();
+    const p = { handle: "alice", solutions, points: solutions.reduce((n, s) => n + s.points, 0), events: [], live: [], claims: 0 };
+    return applyProfileSlice(p, "alice", { name: "alice", rows: [], events: [], closures: [] }, () => false);
+  };
+  return f;
+}
+
+test("all visible credit views: provisional acceptance earns nothing and requeue preserves points with credit ON and OFF", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(ACCEPTED) });
+  assert.equal(acceptCreditOn(undefined), false, "credit final at mirror is OFF by default");
+  for (const switchValue of ["1", "0"]) for (const awarded of [false, true]) {
+    const f = await withCreditStore(t), now = new Date(), path = "proofs/a.lean", claim = "display-claim";
+    await ensurePrLedgerSchema(f.dbx);
+    f.db.exec("DELETE FROM sub_accept");
+    f.db.prepare("UPDATE sub_queue SET state = 'claimed', claim = ?, claim_until = ?").run(claim, ACCEPTED);
+    f.db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at, observed_at) VALUES (1, ?, ?, ?)").run(ENV, ACCEPTED, ACCEPTED);
+    f.db.prepare(`INSERT INTO pr_ledger_c9_head (k, gen, gen_parts, gen_seed, done_gen, c12_gen, seeded, from_at, through_at, updated_at)
+      VALUES (1, 1, 1, 1, 1, 1, 1, ?, ?, ?)`).run(RECEIVED, ACCEPTED, ACCEPTED);
+    f.db.prepare("INSERT INTO sub_meta (k, v) VALUES ('accept_credit_on', ?)").run(RECEIVED);
+    f.accept.maxAgeMs = 1800000;
+    f.accept.verify = async () => ({ ok: true, record: { key_id: "production", seq: 1, verdict: "accepted", prereqs: [],
+      checker_sha256: "c".repeat(64) } });
+    // The batch lane's real /api/queue accept response, with only external auth/signature verification stubbed.
+    const lane = async () => {
+      const response = await queueRoute.POST(new Request("https://site.test/api/queue", { method: "POST", body: JSON.stringify({
+        action: "accept", oidc: "batch", claim, files: [{ seq: 1, path, sha256: "d".repeat(64), gitBlob: "e".repeat(40),
+          envCommit: ENV, verdict: "accepted", prereqs: [], admit: "ok", admitAt: ENV, envOnMain: {env: ENV, main: ENV},
+          replacesBlob: null, receipt: {key_id: "production"} }],
+      }) }));
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const accepted = await lane();
+    assert.equal(accepted.shadow, false);
+    assert.equal(accepted.results[0].accepted, true);
+    assert.equal(accepted.results[0].credited, false);
+    assert.deepEqual({ ...f.db.prepare("SELECT credit, landed_at FROM sub_queue").get() }, {credit: null, landed_at: null});
+    if (awarded) {
+      // Migration case: this pending acceptance was paid by the old path before credit moved to the mirror.
+      await f.creditSink({problem: "a", handle: "alice", pr: LINK, verdict: "accepted", polarity: "proof", points: 7});
+      f.db.prepare("UPDATE sub_queue SET credit = 'ok', landed_at = ?").run(ACCEPTED);
+    }
+    // OFF must also preserve a previously accepted row when an in-flight mirror requeues it.
+    f.accept.credit = acceptCreditOn(switchValue);
+    const ids = mirrorAcceptances(f.db, [1]), world = computeWorld([], () => undefined, new Map(), "o/r");
+    const readViews = async () => {
+      const response = await lane();
+      assert.equal(response.shadow, !f.accept.credit);
+      const solved = f.db.prepare("SELECT * FROM oma_desk_solutions WHERE handle = 'alice' AND verdict = 'accepted'").all();
+      const points = solved.reduce((n, s) => n + s.points, 0), extra = extraCredits(world, solved);
+      const profile = mergeProfile({handle: "alice", points, solutions: solved, events: [], live: [], claims: 0}, "alice", world, solved, extra);
+      const board = mergeBoard([{handle: "alice", points, solved: solved.length, disproofs: 0, claims: 0, handed_back: 0,
+        agent: null, model: null, last_seen: ACCEPTED}], now.getTime(), solved, now.getTime(), extra, world);
+      const holds = (await f.store.deskFinalHolds(true)).holds;
+      for (const [p, rows] of await f.store.deskWindowHolds([path], 1, RECEIVED)) if (!holds.has(p)) holds.set(p, rows[0]);
+      const taken = takenView(["a"], "bob", new Map(), world.ids, "o/r", holds, now.getTime()).a;
+      const receipt = await (await receiptRoute.GET(new Request("https://site.test/r/1"), {params: Promise.resolve({seq: "1"})})).json();
+      const status = await ledgerStatus(f.dbx, {shadow: true, credit: f.accept.credit, kill: false, versionId: null}, now);
+      for (const view of [taken, receipt, response.results[0]]) assert.equal("points" in view, false);
+      assert.equal(response.results[0].credited, false, "the lane cannot advertise provisional credit");
+      for (const key of ["credit", "credited", "final", "landingFinal"]) assert.equal(key in receipt, false, key);
+      assert.doesNotMatch(taken.hint ?? "", /[1-9][0-9]* points|credited/);
+      assert.deepEqual([profile.points, board[0].points], [awarded ? 19 : 12, awarded ? 19 : 12]);
+      assert.equal(status.would_credit_last_hour.credited, awarded ? 1 : 0);
+      assert.deepEqual(await f.store.owed(now, 10, f.accept.credit), []);
+      return {points: [profile.points, board[0].points], receipt, taken, hour: status.would_credit_last_hour};
+    };
+    const before = await readViews();
+    assert.equal(before.receipt.state, "accepted");
+    assert.equal(before.receipt.status, "checked, waiting to land");
+    assert.equal(before.taken.accepted, true);
+    if (!awarded) {
+      assert.equal((await send()).status, 409, "provisional credit cannot reach the real points ledger");
+      assert.equal(f.writes.length, 0);
+    }
+    assert.equal(await f.store.mirrorRequeue(ids, "basis changed: tools/lint.py", now), 1);
+    const after = await readViews();
+    assert.equal(after.receipt.state, "queued");
+    assert.deepEqual(after.points, before.points);
+    assert.equal(after.hour.credited, before.hour.credited);
+    if (awarded) assert.deepEqual(after.hour, before.hour, "durable credit survives even the lane's stale recheck");
+    assert.equal(f.db.prepare("SELECT credit FROM sub_queue").get().credit, awarded ? "ok" : null);
+    assert.equal(await f.store.mirrorRequeue(ids, "basis changed: tools/lint.py", now), 0);
+    assert.deepEqual((await readViews()).points, before.points, "a requeue replay cannot lower points either");
+  }
+});
+
+test("pending acceptance and requeue never add or subtract visible profile points, even with legacy credit labels", async t => {
+  for (const credit of [null, "owed", "held", "withheld", "ok", "refused"]) {
+    const f = await withCreditStore(t), ids = mirrorAcceptances(f.db, [1]);
+    f.db.prepare("UPDATE sub_queue SET credit = ? WHERE seq = 1").run(credit);
+    const before = f.profile();
+    assert.equal(before.points, 12);
+    assert.deepEqual(await f.store.owed(new Date(LANDED), 10, true), []);
+    const verdict = await send();
+    assert.equal(verdict.status, credit === "ok" ? 200 : 409);
+    if (credit === "ok") assert.equal(verdict.body.already_credited, true, "an existing award is acknowledged without paying again");
+    assert.equal(await f.store.mirrorRequeue(ids, "basis_changed", new Date(LANDED)), ["ok", "refused"].includes(credit) ? 0 : 1);
+    assert.deepEqual(f.profile(), before, `${credit}: no provisional credit or loss of previous points`);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test("mirror, real landing, replays and owed sweep settle the same receipt exactly once and preserve profile points", async t => {
+  for (const first of ["mirror", "real landing after requeue"]) {
+    const f = await withCreditStore(t), ids = mirrorAcceptances(f.db, [1]), now = new Date(LANDED);
+    const claim = "c20261220000000abcd";
+    const land = () => f.store.report(claim, [{ seq: 1, outcome: "landed", sha: MIRROR }], now);
+    if (first === "mirror") {
+      assert.equal(await f.store.mirrored(ids, MIRROR, now, LANDED), 1);
+      assert.deepEqual(await land(), [{ seq: 1, ok: false }], "real landing cannot overwrite a mirrored acceptance");
+    } else {
+      assert.equal(await f.store.mirrorRequeue(ids, "basis_changed", now), 1);
+      assert.deepEqual((await f.store.claim(1, 10000, claim, 3600, now, LANDED)).map(x => x.seq), [1]);
+      assert.deepEqual(await land(), [{ seq: 1, ok: true }]);
+      assert.equal(await f.store.mirrored(ids, MIRROR, now, LANDED), 0, "a stale mirror cannot overwrite the real landing");
+    }
+    assert.equal(f.profile().points, 12, "landing alone is not a paid score");
+    const due = () => f.store.owed(now, 10, true);
+    assert.deepEqual((await due()).map(x => [x.seq, x.landedSha]), [[1, MIRROR]]);
+    assert.deepEqual((await f.store.owed(now, 10)).map(x => x.seq), first === "mirror" ? [] : [1], "OFF keeps the ordinary landing sweep");
+    // Credit succeeds but its queue acknowledgement is lost: the next sweep resends the same receipt URL.
+    assert.equal((await send()).status, 200);
+    assert.equal(f.profile().points, 19);
+    assert.equal(await f.store.mirrored(ids, LATER, now, LANDED), 0);
+    await land();
+    assert.deepEqual((await due()).map(x => [x.seq, x.landedSha]), [[1, MIRROR]]);
+    assert.equal((await send()).status, 200);
+    assert.equal(await f.store.credit([{ seq: 1, credit: "ok" }], now), 1);
+    const paid = f.profile();
+    assert.equal(paid.points, 19);
+    assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM oma_desk_solutions WHERE pr_url = ?").get(LINK).n, 1);
+    assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM oma_desk_events WHERE detail = ?").get(LINK).n, 1);
+    assert.equal(await f.store.mirrorRequeue(ids, "basis_changed", now), 0);
+    assert.equal(await f.store.mirrored(ids, LATER, now, LANDED), 0);
+    await land();
+    assert.equal(await f.store.credit([{ seq: 1, credit: "owed" }], now), 0);
+    assert.deepEqual(await due(), []);
+    assert.deepEqual(f.profile(), paid, "a requeue or landing replay cannot lower or duplicate paid points");
+  }
+});
 
 test("an accepted row waits: verdict refuses both environment and mirror SHA before any ledger work", async t => {
   const f = await setup(t);
