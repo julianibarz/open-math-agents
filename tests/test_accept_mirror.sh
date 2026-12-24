@@ -953,7 +953,7 @@ safety_flow_tests() {
       .reason == $saved[-1].reason and .acceptances == [$saved[-1].acceptance]' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
     fail "long basis reason: rejected, unbounded or saved evidence differs ($RC): $(tail -5 "$fx/err")"
   # The cap counts UTF-16 units like the route: an astral character at the limit is dropped whole.
-  capf=$(sed -n 's/^  reason=\$(jq -rn --arg reason "\$2" '"'"'\(.*\)'"'"') || return 1$/\1/p' "$ROOT/tools/accept_mirror.sh")
+  capf=$(sed -n 's/^  reason=\$(jq -rn --arg reason "\$2" '"'"'\(.*\)'"'"') || return 1$/\1/p' "$here/tools/accept_mirror.sh")
   [[ -n $capf ]] || fail "reason cap: helper not found"
   for inp in "basis changed: $(printf 'a%.0s' {1..224})𝔽bb" "$(printf '𝔽%.0s' {1..130})" "short 𝔽"; do
     out=$(jq -rn --arg reason "$inp" "$capf")
