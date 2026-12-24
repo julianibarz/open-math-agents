@@ -597,8 +597,8 @@ const toQueueFile = (r: QueueRow): QueueFile => ({
 const QUEUE_SELECT = `SELECT r.*, s.agent, s.model, b.content, b.store AS blob_store, q.state, q.landed_sha, k.kept AS refused FROM sub_queue q
   JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission JOIN sub_blobs b ON b.sha256 = r.sha256
   LEFT JOIN sub_keeps k ON k.seq = q.seq`;
-/** QUEUE_SELECT plus when the landing was recorded (receiptForCredit: a credit is scored at its landing time). */
-const CREDIT_SELECT = QUEUE_SELECT.replace("q.landed_sha,", "q.landed_sha, q.landed_at,");
+/** QUEUE_SELECT plus durable credit state and the original acceptance/landing score time. */
+const CREDIT_SELECT = QUEUE_SELECT.replace("q.landed_sha,", "q.landed_sha, q.landed_at, q.credit,");
 
 // An observation of main as the store keeps it: whole seconds (the job's are; never sub-second, so the job's own
 // comparison, in seconds, is the store's), never after now (a clock ahead is not believed).
@@ -2019,7 +2019,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         res = (await this.db.batch([
           ...this.tallyWaste(r.seq, claim, false, now),
           this.db.prepare(
-            `UPDATE sub_queue SET state = 'landed', landed_sha = ?, landed_at = ?, credit = 'owed', credit_due = NULL,
+            `UPDATE sub_queue SET state = 'landed', landed_sha = ?, landed_at = COALESCE(landed_at, ?),
+               credit = COALESCE(credit, 'owed'), credit_due = CASE WHEN credit IS NULL THEN NULL ELSE credit_due END,
                claim_until = NULL, updated_at = ? WHERE seq = ? AND claim = ? AND state = 'claimed'`,
           ).bind(r.sha, nowIso, nowIso, r.seq, claim),
         ])).at(-1);
@@ -2610,7 +2611,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * sub_accept row: only while this claim holds it (as a landing's report) AND its sub_accept row says would_credit with a
    * receipt signed by a production key (sig_ok, never a test key hz1-test*): the waste window counts it decided (as a
    * landing), its state becomes 'accepted' (landed_at: the acceptance's time, no landed_sha: nothing is on main yet),
-   * credit 'owed' (the credit then goes as a landing's: owed(), /api/verdict, credit()), and its sub_accept row
+   * credit 'owed' unless already recorded before requeue (then owed(), /api/verdict, credit()), and its sub_accept row
    * mirror_state 'pending' (tools/accept_mirror*, the 'mirrored' action). Any other row is left as it is.
    */
   acceptCreditStmts(seq: number, claim: string, now: Date): D1Stmt[] {
@@ -2618,7 +2619,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     return [
       ...this.tallyWaste(seq, claim, false, now, ` AND ${ACCEPT_CREDITABLE("?1")} AND q.claim_until >= '${nowIso}'`),
       this.db.prepare(
-        `UPDATE sub_queue SET state = 'accepted', landed_sha = NULL, landed_at = ?3, credit = 'owed', credit_due = NULL,
+        `UPDATE sub_queue SET state = 'accepted', landed_sha = NULL, landed_at = COALESCE(landed_at, ?3),
+           credit = COALESCE(credit, 'owed'), credit_due = CASE WHEN credit IS NULL THEN NULL ELSE credit_due END,
            claim_until = NULL, updated_at = ?3 WHERE seq = ?1 AND claim = ?2 AND state = 'claimed' AND claim_until >= ?3 AND ${ACCEPT_CREDITABLE("?1")}`,
       ).bind(seq, claim, nowIso),
       this.db.prepare(
@@ -2753,11 +2755,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   async receiptForCredit(seq: number): Promise<CreditReceipt | null> {
     await this.init();
     const row = await this.db.prepare(`${CREDIT_SELECT} WHERE q.seq = ?`).bind(seq)
-      .first<QueueRow & { landed_at?: string | null }>();
+      .first<QueueRow & { landed_at?: string | null; credit: CreditState["credit"] | null }>();
     if (!row) return null;
     // a body in the bucket that cannot be read now: none (bodyUnavailable), never an empty one in its place
     const { rows: [x], missing } = await this.fillBodies([row]);
-    return { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null, landedAt: x.landed_at ?? null, ...(missing.size ? { bodyUnavailable: true as const } : {}) };
+    return { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null, landedAt: x.landed_at ?? null, credit: x.credit, ...(missing.size ? { bodyUnavailable: true as const } : {}) };
   }
   // --- the index of main (lib/mainindex.ts) ---------------------------------------------------------------------------
   /** The recorded index from one row (null: none, or a full load in progress); `pending` while a sync is in progress. */

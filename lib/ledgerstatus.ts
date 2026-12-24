@@ -241,17 +241,19 @@ async function pathReserveOf(db: D1Like, sw: LedgerStatusEnv): Promise<LedgerSta
 }
 
 /**
- * The accepts of the last hour (sub_accept, by its index sub_accept_at): rows, would_credit, and credited at acceptance
- * (mirror_state set, or a requeue retaining its credit); and the would-double-credit alerts of the hour (sub_accept_alert, by its
+ * The accepts of the last hour (sub_accept, by its index sub_accept_at): rows, would_credit (including retained credit),
+ * and credited (mirror_state set, or durable queue credit); and the would-double-credit alerts of the hour (sub_accept_alert, by its
  * index sub_accept_alert_at; null when unreadable). null: sub_accept unreadable.
  */
 async function lastHourOf(db: D1Like, now: Date): Promise<LedgerStatus["would_credit_last_hour"]> {
   const since = new Date(now.getTime() - LAST_HOUR_MS).toISOString();
+  // Rechecks may replace would_credit/refuse_reason; they never revoke queue credit.
+  const credited = `(mirror_state IS NOT NULL OR EXISTS
+    (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.credit IS NOT NULL))`;
   let r: { n?: unknown; w?: unknown; c?: unknown } | null;
   try {
-    r = await db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(would_credit = 1), 0) AS w,
-      COALESCE(SUM(mirror_state IS NOT NULL OR (COALESCE(refuse_reason LIKE 'mirror:%', 0) AND
-        EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.credit IS NOT NULL))), 0) AS c
+    r = await db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(would_credit = 1 OR ${credited}), 0) AS w,
+      COALESCE(SUM(${credited}), 0) AS c
       FROM sub_accept INDEXED BY sub_accept_at WHERE accepted_at >= ?1`).bind(since).first();
   } catch { return null; }
   let alerts: number | null = null;
