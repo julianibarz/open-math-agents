@@ -461,6 +461,204 @@ class FeederTests(unittest.TestCase):
         f.close()
         self.assertEqual(self.feeder(cfg).pending(), before)
 
+    def test_unknown_receipts_survive_original_intent_expiry_and_restart(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            now[0] += 60
+            self.assertTrue(f.renew(CLAIM, recovery=True))  # Response lost.
+            until = f.pending()[CLAIM]["lease_until"]
+            now[0] = f.pending()[CLAIM]["intent_until"] + 1
+            self.assertLess(now[0], until)
+            lane.FEEDER = f
+            site = mock.Mock()
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            site.post.assert_not_called()  # Recovery budget exhausted, ids still unknown.
+            f.close()
+            f = self.feeder()
+            self.assertIn(CLAIM, f.pending())
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+            now[0] = until + 1
+            self.assertTrue(f.expired(CLAIM))
+            self.assertFalse(f.pending())
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)  # Count once.
+
+    def test_unknown_receipts_discovered_and_released_after_original_intent(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            now[0] += 60
+            f.renew(CLAIM)  # A lost renewal extended ownership beyond the original intent.
+            now[0] = f.pending()[CLAIM]["intent_until"] + 1
+            lane.FEEDER = f
+            site = mock.Mock()
+            site.post.side_effect = [(200, {"held": [7], "detail": [{"seq": 7}]}),
+                                     (200, {"results": [{"seq": 7, "ok": True}]})]
+            self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual(site.post.call_args_list[0].args[0],
+                             {"action": "renew", "claim": CLAIM, "detail": True})
+            released = site.post.call_args_list[1].args[0]
+            self.assertEqual((released["action"], released["results"][0]["seq"],
+                              released["results"][0]["outcome"]), ("report", 7, "defer"))
+            self.assertFalse(f.data["abandoned"]["claims"])
+
+    def test_empty_discovery_after_possible_lapse_counts_conservatively(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            now[0] += 60
+            f.renew(CLAIM)
+            now[0] = f.pending()[CLAIM]["intent_until"] + 1
+            lane.FEEDER = f
+            site = mock.Mock()
+            site.post.return_value = 200, {"held": [], "detail": []}
+            self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+
+    def test_abandonment_write_failure_retains_journal_for_counted_replay(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            now[0] = f.pending()[CLAIM]["lease_until"] + 1
+            with mock.patch.object(F.os, "replace", side_effect=OSError("synthetic interruption")), \
+                 self.assertRaises(OSError):
+                f.expired(CLAIM)
+            saved = json.loads(Path(f.cfg.feeder_state).read_text())
+            self.assertIn(CLAIM, saved["pending"])
+            self.assertFalse(saved["abandoned"]["claims"])
+            f.close()
+            lane.STOP.clear()
+            f = self.feeder()
+            self.assertTrue(f.expired(CLAIM))
+            f.close()
+            f = self.feeder()
+            self.assertFalse(f.pending())
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+
+    def test_abandonment_window_latch_and_operator_clear(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            for index in range(3):
+                claim = CLAIM[:-8] + f"{index:08x}"
+                f.remember(claim, "live", [1])
+                now[0] = f.pending()[claim]["lease_until"] + 1
+                self.assertTrue(f.expired(claim))
+                self.assertEqual(f.blocked(), index == 2)
+                if index == 0:
+                    now[0] += F.ABANDON_WINDOW + 1
+            f.finish(clean=True)
+            f.close()
+            now[0] += F.ABANDON_WINDOW + 1
+            lane.STOP.clear()
+            f = self.feeder()
+            self.assertTrue(f.blocked())  # Neither time nor a clean exit resets the latch.
+            with self.assertRaises(F.Stopped):
+                f.remember(CLAIM, "live", [], uncertain=True)
+            f.close()
+            saved = json.loads(Path(f.cfg.feeder_state).read_text())
+            saved["abandoned"] = {"claims": {}, "blocked": False}  # Documented operator reset.
+            F.atomic_json(f.cfg.feeder_state, saved)
+            lane.STOP.clear()
+            f = self.feeder()
+            self.assertFalse(f.blocked())
+            self.assertFalse(lane.STOP.is_set())
+
+    def test_abandonment_state_validation(self):
+        f = self.feeder()
+        saved, cfg = f.data.copy(), f.cfg
+        f.close()
+        for value in ({}, {"claims": [], "blocked": False}, {"claims": {}, "blocked": 1},
+                      {"claims": {CLAIM: float("nan")}, "blocked": False},
+                      {"claims": {"invalid": 1000}, "blocked": False}):
+            Path(cfg.feeder_state).write_text(json.dumps({**saved, "abandoned": value}))
+            with self.assertRaises(ValueError):
+                self.feeder(cfg)
+
+    def test_repeated_crashes_with_lost_claim_and_renew_responses_stop_before_four_lapses(self):
+        cfg = self.cfg(ACCEPT_LANE_STATUS_FILE=str(self.directory / "status.json"))
+        lane.FEEDER_LIB = F
+        now = [1000.0]
+        state = {"claim": None, "until": 0, "claims": 0, "lapses": 0, "reports": 0}
+
+        def sweep():
+            if state["claim"] and now[0] > state["until"]:
+                state["lapses"] += 1
+                state["claim"] = None
+
+        def post(body, **kw):
+            sweep()
+            action = body["action"]
+            if action == "main_state":
+                return 200, {"state": {"commit": "a" * 40}, "acceptMode": "live"}
+            if action == "claim":
+                self.assertIsNone(state["claim"])
+                self.assertLess(state["lapses"], 4, "oldest receipt was quarantined")
+                state.update(claim=body["claim"], until=now[0] + F.SITE_LEASE,
+                             claims=state["claims"] + 1)
+                raise RuntimeError("crash after site assignment; response lost")
+            if action == "renew":
+                self.assertTrue(body["detail"])
+                if state["claim"] == body["claim"]:
+                    state["until"] = now[0] + F.SITE_LEASE
+                raise RuntimeError("crash after site renewal; response lost")
+            state["reports"] += 1
+            raise AssertionError("receipt ids were never received")
+
+        def wait(feeder, seconds, **kw):
+            if feeder.stopping():
+                return False
+            if feeder.pending():
+                raise RuntimeError("crash during recovery wait")
+            now[0] += seconds  # Let the real admission backoff run to completion.
+            sweep()
+            return True
+
+        site = mock.Mock()
+        site.post.side_effect = post
+        with mock.patch.dict(os.environ, {"ACCEPT_LANE_ENABLED": "1"}), \
+             mock.patch.object(lane, "config", return_value=cfg), \
+             mock.patch.object(lane, "Site", return_value=site), \
+             mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {
+                 "running": 0, "workers": 1, "room": 1, "queued_all": 0, "free_slots": 1}}), \
+             mock.patch.object(F.time, "time", side_effect=lambda: now[0]), \
+             mock.patch.object(F.Feeder, "wait", wait):
+            for restart in range(300):
+                lane.STOP.clear()
+                lane.STOP_AT["t"] = None
+                lane.EXIT["code"] = 0
+                code = lane.main(["--loop"])
+                if code == 2:
+                    break
+                self.assertEqual(code, 3)
+                now[0] += 60  # systemd restart cadence, with the same on-disk journal.
+                sweep()
+            else:
+                self.fail("crash loop never stopped at the abandonment cap")
+            self.assertGreater(restart, 4)
+            self.assertEqual(state["claims"], 2)
+            self.assertEqual(state["reports"], 0)
+            saved = json.loads(Path(cfg.feeder_state).read_text())
+            self.assertTrue(saved["abandoned"]["blocked"])
+            self.assertEqual(len(saved["abandoned"]["claims"]), 2)
+            # Forced restarts also fail closed, even once the 96-hour window ages out.
+            for advance in (F.SITE_LEASE + F.SITE_TIMEOUT, F.ABANDON_WINDOW + 1):
+                now[0] += advance
+                sweep()
+                lane.STOP.clear()
+                lane.STOP_AT["t"] = None
+                lane.EXIT["code"] = 0
+                self.assertEqual(lane.main(["--loop"]), 2)
+            self.assertEqual((state["claims"], state["lapses"], state["reports"]), (2, 2, 0))
+        self.assertEqual(json.loads(Path(cfg.heartbeat_file).read_text())["state"], "blocked")
+        status = json.loads(Path(cfg.status_file).read_text())
+        self.assertEqual((status["state"], status["abandoned_claims"]), ("blocked", 2))
+        self.assertIn("CRITICAL feeder", self.output.getvalue())
+
     def test_concurrent_gateway_poll_does_not_block_renew_or_cancel(self):
         f = self.feeder()
         entered, unblock = threading.Event(), threading.Event()

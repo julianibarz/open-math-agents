@@ -21,6 +21,8 @@ import urllib.error
 # (queue/route.ts and SubmitStore.claim/renew). Allow the full HTTP timeout too.
 SITE_LEASE = 3600
 SITE_TIMEOUT = 60
+ABANDON_WINDOW = 96 * 3600
+ABANDON_LIMIT = 2
 
 
 class CoolingDown(Exception):
@@ -230,6 +232,8 @@ class Feeder:
                 restart["until"] = time.time() + min(3600, 60 * 2 ** min(6, restart["failures"] - 1))
             restart["active"] = True  # Durable before requests; SIGKILL cannot clear it.
             self._save()  # Refuse to start if durable scheduling cannot be written.
+            if self.blocked():
+                self._halt_abandoned()
             self.heartbeat(force=True)
         except Exception:
             self.owner.close()
@@ -238,9 +242,20 @@ class Feeder:
     def _validate(self):
         if isinstance(self.data, dict) and set(self.data) == {"cooldowns", "pending"}:
             self.data["restart"] = {"active": bool(self.data["pending"]), "failures": 0, "until": 0}
-        if (not isinstance(self.data, dict) or set(self.data) != {"cooldowns", "pending", "restart"}
+        if isinstance(self.data, dict) and set(self.data) == {"cooldowns", "pending", "restart"}:
+            self.data["abandoned"] = {"claims": {}, "blocked": False}
+        if (not isinstance(self.data, dict) or set(self.data) != {"cooldowns", "pending", "restart", "abandoned"}
                 or not all(isinstance(v, dict) for v in self.data.values())):
             raise ValueError("invalid feeder state")
+        abandoned = self.data["abandoned"]
+        if (set(abandoned) != {"claims", "blocked"} or type(abandoned["blocked"]) is not bool
+                or not isinstance(abandoned["claims"], dict)
+                or any(not re.fullmatch(r"c[0-9]{14}hzl[0-9a-f]{8,16}", claim)
+                       or type(at) not in (int, float) or not math.isfinite(at) or at < 0
+                       for claim, at in abandoned["claims"].items())):
+            raise ValueError("invalid abandoned-claim state")
+        if sum(at >= time.time() - ABANDON_WINDOW for at in abandoned["claims"].values()) >= ABANDON_LIMIT:
+            abandoned["blocked"] = True
         restart = self.data["restart"]
         if (set(restart) != {"active", "failures", "until"} or type(restart["active"]) is not bool
                 or type(restart["failures"]) is not int or not 0 <= restart["failures"] <= 32
@@ -300,6 +315,43 @@ class Feeder:
         with self.lock:
             return max(0, self.data["restart"]["until"] - time.time())
 
+    def blocked(self):
+        with self.lock:
+            return self.data["abandoned"]["blocked"]
+
+    def _halt_abandoned(self):
+        self.state = "blocked"
+        self.log("CRITICAL feeder: unresolved abandonment cap reached (2 claims within 96 h); "
+                 "NEW CLAIMS DISABLED, exit 2; operator must clear abandoned in feeder.json (FEEDER-NOTES.md)")
+        self.stop_left()
+        self.stop.set()
+
+    def _abandon(self, claim):
+        """Called under lock; the caller saves this together with the journal change.
+
+        Keep claim ids until operator reset, so replay cannot count one claim twice.
+        The latch never ages out, even when its triggering timestamps do.
+        """
+        abandoned = self.data["abandoned"]
+        if claim not in abandoned["claims"]:
+            abandoned["claims"][claim] = time.time()
+            self.log("feeder: unresolved claim left to lapse; durable abandonment recorded")
+        if not abandoned["blocked"] and sum(
+                at >= time.time() - ABANDON_WINDOW for at in abandoned["claims"].values()) >= ABANDON_LIMIT:
+            abandoned["blocked"] = True
+            self._halt_abandoned()
+
+    def expired(self, claim):
+        with self.lock:
+            row = self.data["pending"][claim]
+            if row["batch"] or time.time() < max(row["intent_until"], row["lease_until"]):
+                return False
+            # Count and forget in ONE durable write; a crash cannot lose the count.
+            self._abandon(claim)
+            del self.data["pending"][claim]
+            self._save()
+            return True
+
     def finish(self, clean):
         with self.lock:
             if clean and not self.data["pending"] and not self.failed:
@@ -352,8 +404,8 @@ class Feeder:
             now = time.time()
             if not force and now - self.last_beat < 10:
                 return
-            state = "stopping" if self.stopping() and self.state != "stopped" else self.state
-            if state not in ("stopping", "stopped") and self.cooldown_left() > 0:
+            state = "blocked" if self.blocked() else "stopping" if self.stopping() and self.state != "stopped" else self.state
+            if state not in ("stopping", "stopped", "blocked") and self.cooldown_left() > 0:
                 state = "cooldown"
             atomic_json(self.cfg.heartbeat_file, {
                 "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "pid": os.getpid(),
@@ -363,6 +415,8 @@ class Feeder:
 
     def remember(self, claim, mode, seqs, uncertain=False, reserved=200):
         with self.lock:
+            if uncertain and self.blocked():
+                raise Stopped()  # Admission and the latch share this lock, before claim HTTP.
             row = self.data["pending"].setdefault(claim, {
                 "mode": mode, "seqs": [], "intent_until": 0,
                 "lease_until": time.time() + SITE_TIMEOUT + SITE_LEASE, "renew_until": None, "batch": None})
@@ -386,6 +440,8 @@ class Feeder:
                     row["renew_until"] = now + self.cfg.recovery_budget
                     self._save()
                 if now >= row["renew_until"]:
+                    self._abandon(claim)
+                    self._save()
                     if claim not in self.expiring:
                         self.log("feeder recovery renewal deadline reached; letting the site lease expire")
                         self.expiring.add(claim)
@@ -396,7 +452,17 @@ class Feeder:
 
     def reconciled(self, claim, held):
         with self.lock:
-            self.data["pending"][claim]["seqs"] = list(held)
+            row = self.data["pending"][claim]
+            if set(row["seqs"]) - set(held) or (row["intent_until"] and not held
+                                               and time.time() >= row["intent_until"]):
+                # Ownership vanished without an acknowledged report. A lost report
+                # may have succeeded, but a lapse cannot be ruled out: count safely.
+                self._abandon(claim)
+            row["seqs"] = list(held)
+            if time.time() >= row["intent_until"]:
+                # The original request can no longer assign live receipts later.
+                row["intent_until"] = 0
+                row["reserved"] = 0
             self._save()
         self.released(claim, [])
 
@@ -406,7 +472,7 @@ class Feeder:
             if row is None:
                 return
             row["seqs"] = [s for s in row["seqs"] if s not in seqs]
-            if not row["seqs"] and not row["batch"] and time.time() >= row["intent_until"]:
+            if not row["seqs"] and not row["batch"] and not row["intent_until"]:
                 del self.data["pending"][claim]
             try:
                 self._save()

@@ -1493,15 +1493,13 @@ def recover_claims(cfg, site, stats):
     """Never forget an unfinished assignment or renew unreleasable claims forever."""
     for claim, row in FEEDER.pending().items():
         try:
-            if (time.time() >= max(row["intent_until"], row["lease_until"])
-                    and not row["batch"]):
+            if FEEDER.expired(claim):
                 log("feeder recovery: maximum possible site lease expired")
-                FEEDER.reconciled(claim, [])
                 continue
             held = row["seqs"]
             if not FEEDER.stopping() and FEEDER.renew(claim, recovery=True):
                 # A single bounded attempt: retries must recheck the durable deadline.
-                st, ans = site.post({"action": "renew", "claim": claim}, timeout=30, tries=1)
+                st, ans = site.post({"action": "renew", "claim": claim, "detail": True}, timeout=30, tries=1)
                 current = ans.get("held") if st == 200 and isinstance(ans, dict) else None
                 if isinstance(current, list) and all(type(s) is int for s in current):
                     held = current
@@ -1597,8 +1595,14 @@ def main(argv=None) -> int:
             if pending:
                 log(f"feeder stopped with {pending} pending claim(s): release journal retained; recovery required")
                 EXIT["code"] = EXIT["code"] or 3
+            if FEEDER.blocked():
+                EXIT["code"] = 2  # Sticky across cleanup failures; systemd must not restart.
+                with STATS_LOCK:
+                    stats.update(state="blocked", abandoned_claims=len(FEEDER.data["abandoned"]["claims"]))
+                write_status(cfg, stats)
             try:
-                FEEDER.heartbeat(state="stopped", result="release_pending" if pending else "stopped", force=True)
+                FEEDER.heartbeat(state="stopped", result="abandonment_cap" if FEEDER.blocked()
+                                 else "release_pending" if pending else "stopped", force=True)
                 FEEDER.finish(clean=completed and EXIT["code"] == 0)
             except OSError:
                 EXIT["code"] = EXIT["code"] or 3

@@ -1,6 +1,7 @@
 # Accept-lane box feeder
 
 Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; batch B starts at `18d65759428`.
+The round-1 P1 fix starts at `d39abf7` and is left uncommitted in this same worktree.
 Nothing is deployed or enabled upstream. The working branch was verified locally; it is not `claude/tenx-publisher-mirror`.
 
 Files changed: `tools/accept_lane.py` integrates the opt-in settings and runtime;
@@ -101,7 +102,12 @@ lease expires. This follows the site's fixed 3600-second lease anchored to reque
 60-second HTTP allowance. Known claim responses finish the intent; an `unconfirmed` response does not. Recovery
 records its renewal deadline once (default 90 seconds) and the longest possible lease **before** each renewal,
 including attempts whose response is lost. Once the deadline passes it logs that renewal has stopped, continues
-release attempts, and lets the lease expire. Restarting never resets these deadlines. Old journals are upgraded
+release attempts, records an unresolved abandonment, and lets the lease expire. An unknown-receipt journal cannot
+be deleted just because its original intent deadline passed: a lost renewal may have extended its lease.
+Recovery asks `renew {claim, detail: true}` for held receipts and sends `report/defer` for them. Before the original
+assignment deadline, even an empty reply leaves the intent reserved against late assignments; afterward a valid
+reply can settle it. Without a valid reply/release, only the maximum possible lease expiry permits removal.
+Restarting never resets these deadlines. Old journals are upgraded
 conservatively and saved before requests. Startup recovery finishes before any new work; admission also counts
 pending intents against inflight and reserves checker room until batch submission is acknowledged.
 
@@ -159,7 +165,7 @@ as a lapse counter and no speculative prior-lapse filter was added; a timely ack
 | SIGTERM / SIGINT / STOP | Stop admissions; workers cancel batches before release, then a final journal recovery pass runs within the existing stop budget; successful cleanup exits 0. |
 | Unexpected Python worker or main exception | Stop admissions, join workers, and attempt the same final journal recovery; exit 3 keeps the failure marker even if release succeeds. |
 | SIGKILL / process abort / power loss | No cleanup can run; the already durable claim/batch intents and active-process marker survive for startup recovery. |
-| Exit 2 | Configuration/state/lock refusal cannot safely recover; an in-run 401 attempts cleanup but may be unable to authenticate. The example unit's `RestartPreventExitStatus=2` prevents automatic restart. |
+| Exit 2 | Configuration/state/lock refusal, in-run 401, or the durable unresolved-abandonment cap. The example unit's `RestartPreventExitStatus=2` prevents automatic restart. |
 | Exit 3 | Unresolved claims remain journaled; `Restart=on-failure` restarts after `RestartSec=60`, then recovery precedes any new claim. |
 
 Startup already recovered journaled claims; batch B also guarantees the final recovery pass after worker/main
@@ -171,8 +177,50 @@ expiry can still count as a lapse. Once recovery finishes, a persisted crash str
 `tools/accept_lane.py:1552`), in addition to systemd's 60 seconds; recovery time can consume this delay.
 The active marker and deadline are saved before requests, so a crash during recovery or backoff increases the next
 delay. Only a clean exit with an empty journal resets the streak (`tools/accept_lane_feeder.py:303`).
-These measures mitigate crash loops; they cannot guarantee zero lapses through repeated hard kills or unavailable
-site/gateway services. Preserve the state directory and monitor pending claims before enabling live credit.
+These measures cannot guarantee zero lapses through hard kills or unavailable site/gateway services. The round-1
+fix adds the durable cap below, so this lane stops before repeatedly reclaiming a file into four-lapse quarantine.
+Preserve the state directory and monitor pending claims before enabling live credit.
+
+## Round-1 safeguard and operator reset
+
+Under the existing **off-by-default `--loop` switch**, `feeder.json.abandoned.claims` records each abandoned claim
+id once with its timestamp; its length is the persisted count. A claim is counted when recovery stops renewing
+unresolved ownership, or when its maximum possible lease expires before recovery can run. Counting and journal
+removal share one atomic, fsynced write. Ownership disappearing from a renewal without an acknowledged release
+is also counted conservatively: a lost report may have succeeded, but a lapse cannot be ruled out. Counts are
+not refunded if a later release succeeds. No receipt contents, responses or credentials are stored.
+
+**Two distinct abandonments within 96 hours latch `abandoned.blocked=true`.** New claim admission stops, cleanup
+retains unresolved journals, a `CRITICAL` message is logged, heartbeat `state` becomes `blocked`, and the optional
+`ACCEPT_LANE_STATUS_FILE` records `state=blocked` and `abandoned_claims`. Exit **2** prevents systemd restart in the
+example unit. Forced restarts, clean exits and passage of 96 hours do not clear the latch. Historical claim ids
+are retained until operator reset to prevent counting one claim twice across repeated recovery crashes.
+
+To clear it, stop the service, fix the crash/outage, and reconcile outstanding ownership (or allow its full
+recorded lease to expire). Then, as the service user, atomically reset **only** `abandoned`; preserve `pending`,
+cooldowns, restart metadata and check counters. For the example installation:
+
+```sh
+sudo systemctl stop lts-lane.service
+sudo -u ltslane python3 -I - <<'PY'
+import fcntl, importlib.util, json
+from pathlib import Path
+state = Path('/var/lib/lts-lane')
+spec = importlib.util.spec_from_file_location('feeder', '/opt/lts-lane/accept_lane_feeder.py')
+feeder = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(feeder)
+with (state / 'feeder.lock').open('a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    data = json.loads((state / 'feeder.json').read_text())
+    data['abandoned'] = {'claims': {}, 'blocked': False}
+    feeder.atomic_json(str(state / 'feeder.json'), data)
+PY
+sudo systemctl reset-failed lts-lane.service
+sudo systemctl start lts-lane.service
+```
+
+Do not remove `feeder.json`. Remaining pending entries are still recovered on restart and may conservatively
+count again after this explicit operator reset. No service commands or reset were performed during this fix.
 
 ## Run on a box
 
@@ -246,7 +294,12 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
 
 ## Offline validation
 
-- `python3 -I tests/test_accept_lane_feeder.py`: **94 tests passed** (81 previous tests plus 13 batch B regressions).
+- `python3 -I tests/test_accept_lane_feeder.py`: **101 tests passed** (94 previous tests plus 7 round-1 regressions).
+  Round 1 exercises the actual `main()` with repeated crashes, lost claim/renewal responses, 60-second restarts,
+  persistent state and admission backoff: **2 claims, at most 2 lapses, zero reports**, then latched exit 2,
+  including forced restarts after 96 hours. It also covers unknown receipts after original intent expiry,
+  detailed discovery/defer, conservative empty discovery, interrupted durable writes, single counting,
+  the rolling window/operator clear, and invalid abandonment state.
   Includes the byte-for-byte legacy comparison, late assignment/empty renewal, deadlines across restarts, uncertain
   batch recovery and cancellation, concurrent requests/cleanup, capacity reservation, probe clearing, strict config,
   bounded event retries with retained results, stats/status concurrency, SIGTERM/STOP and secret exclusion.
