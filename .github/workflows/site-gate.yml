@@ -331,8 +331,12 @@ jobs:
           SITE_REMOTE_WAVES: "0"
           SITE_REMOTE_ACCEPT: check
           SITE_GATE_DIRECT: ${{ vars.SITE_GATE_DIRECT || '0' }}
+          # The caller's env does not reach this workflow: match ordinary [site] lanes only in direct mode.
+          # Empty values keep the non-direct defaults (480 s starved gap, 600 s yield cap).
+          BATCH_STARVED_GAP: ${{ vars.SITE_GATE_DIRECT == '1' && '0' || '' }}
+          SITE_LAND_YIELD_CAP: ${{ vars.SITE_GATE_DIRECT == '1' && (vars.SITE_LAND_YIELD_CAP || '600') || '' }}
           BATCH_LIST_SHARE: ${{ vars.BATCH_LIST_SHARE || '1' }}
-          # files per claim (a soft cap: the site claims whole submissions); 100 at LANES=2 fits a claim's checks in an hour
+          # files per claim (a soft cap: the site claims whole submissions); default 100, trial 30 (docs/site-gate.md)
           # larger values may leave files unchecked at the deadline (deferred, not lost)
           SITE_BATCH_MAX: ${{ vars.SITE_GATE_BATCH_MAX || '100' }}
           # the open batches (the list every job shares) taken again every 30 minutes, not 10: one search a worker each time

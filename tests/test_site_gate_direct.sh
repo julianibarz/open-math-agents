@@ -35,7 +35,19 @@ for name in ['lane_stopped', 'land_finish', 'keep_place']:
     (out / (name + '.sh')).write_text(re.search(r'^' + name + r'\(\) \{.*?^}', batch, re.M | re.S)[0] + '\n')
 start = batch.index('    rt=0; retip || rt=$?')
 end = batch.index('    if lu_over; then   # (cut at the time kept:', start)
-(out / 'push.sh').write_text('for turn in 1 2; do\n' + batch[start:end] + '\ndone\nland_finish\n')
+push = batch[start:end]
+order = [push.index(marker) for marker in (
+    'rt=0; retip || rt=$?',
+    'if path_reserve_on_commit "$WS" "$LIVE"; then',
+    'if [[ ${SITE_LANE_GATE:-0} == 1 && ${SITE_GATE_DIRECT:-0} == 1 ]] && ! site_gate_on "$LIVE"; then',
+    'if ! time_left 0; then stop=deadline;',
+    'w=$(lu_cap 150);',
+    '! merger_push_ok "$LIVE";',
+    '(( w <= merger_push_s )) || w=$merger_push_s',
+    'out=$(timeout -k 5 "$w" "${G[@]}" "${auth[@]}" push',
+)]
+assert order == sorted(order), 'push order: retip -> reservations -> direct gate -> deadline -> push cap -> merger window -> timeout cap -> push'
+(out / 'push.sh').write_text('for turn in 1 2; do\n' + push + '\ndone\nland_finish\n')
 queue = (root / 'app/api/queue/route.ts').read_text()
 limits = re.search(r'const MAX_FILES = .*?;', queue)[0]
 clamp = re.search(r'const n = Math.min\(MAX_FILES,.*?;', queue)[0]
@@ -248,9 +260,16 @@ landing 1 0 'off 4102444800' || fail 'non-direct landing retains existing push b
 node "$fx/clamp.js" || fail 'ordinary server clamp: 200 accepted, >200 capped, 8 MB retained'
 python3 -I - "$here/.github/workflows/site-gate.yml" <<'PY' || fail 'workflow switch wiring/defaults'
 from pathlib import Path
-import sys
+import re, sys
 s = Path(sys.argv[1]).read_text()
 assert s.count("SITE_GATE_DIRECT: ${{ vars.SITE_GATE_DIRECT || '0' }}") == 2
+claims_env = s.split('      - name: Claims\n', 1)[1].split('        env:\n', 1)[1].split('        run: |\n', 1)[0]
+# Only the exact opt-in gets ordinary [site] values; empty strings retain the helpers' non-direct defaults.
+for name, expression in {
+    'BATCH_STARVED_GAP': "${{ vars.SITE_GATE_DIRECT == '1' && '0' || '' }}",
+    'SITE_LAND_YIELD_CAP': "${{ vars.SITE_GATE_DIRECT == '1' && (vars.SITE_LAND_YIELD_CAP || '600') || '' }}",
+}.items():
+    assert re.findall(r'^          ' + name + r': (.+)$', claims_env, re.M) == [expression], name
 assert "SITE_BATCH_MAX: ${{ vars.SITE_GATE_BATCH_MAX || '100' }}" in s
 assert 'SITE_REMOTE_WAVES: "0"' in s and 'SITE_REMOTE_ACCEPT: check' in s
 assert 'SITE_LANE_GATE=1 SITE_LANE_SECONDS=$secs' in s
