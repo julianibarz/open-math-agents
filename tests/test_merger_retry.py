@@ -246,6 +246,7 @@ class RetryTests(unittest.TestCase):
 
     def test_comment_switch_and_deduplication(self):
         r = self.add(3)
+        self.q.run['run_attempt'] = 3
         self.assertEqual(self.q.prepare(), '')
         self.assertFalse(self.q.posts())
         (self.root / 'base/.github/merger-retry-comment').touch()
@@ -1403,6 +1404,7 @@ gh() {
                     self.q = Fixture(self.root)
                     (self.q.base / '.github/merger-retry-comment').touch()
                     r = self.add(3 if comment else 1); self.due()
+                    self.q.run['run_attempt'] = r['observed']
                     key = self.q.prepare()
                     # Also snapshot locally completed validation, if supported.
                     self.q.deadline = time.monotonic() + 1
@@ -1504,7 +1506,7 @@ gh() {
                     self.assertEqual(self.q.rows[key]['status'], 'stale')
                     self.assertTrue(self.q.calls)
                 else:
-                    self.assertFalse(self.q.calls)
+                    self.assertEqual([c[:2] for c in self.q.calls], [('actions/runs/91', 'GET')])
                 if change == 'concurrent result':
                     self.assertEqual(retry.read_rows(self.q.path)[key]['attempts'], 2)
                 (self.root / 'budget_low').unlink(missing_ok=True)
@@ -1543,7 +1545,127 @@ gh() {
         self.assertEqual(process.returncode, 1, (stdout, stderr))
         self.assertLess(time.monotonic() - start, 2)
 
-    def test_fix1_real_ticks_include_checkpoint_time_and_resume_prepared_post(self):
+    def test_fix2_busy_checkpoint_locks_skip_save_and_post_this_tick(self):
+        import fcntl
+        import signal
+        base = self.root / 'base'
+        subprocess.run(['git', 'init', '-q', str(base)], check=True)
+        for d in ('remerge', 'review-rows'): (self.root / d).mkdir()
+        for f in ('queue.tsv', 'publications.tsv', 'vlog.txt', 'merger_out.txt', 'credit_retry.txt'):
+            (self.root / f).touch()
+        r = self.add(); self.due(); self.q.prepare()
+        r['poll_after'] = 0
+        source = (REPO / 'tools/merger_loop.sh').read_text()
+        script = '''set -euo pipefail
+source "$ROOT/base/tools/merger_retry.sh"
+restart_log() { echo "$*"; }
+merger_retry_cmd() {
+  echo "$1" >> "$ROOT/commands"
+  OMA_RETRY_ROOT="$ROOT" python3 -I "$ROOT/base/tools/merger_retry.py" "$@"
+}
+''' + function(source, 'state_save') + '\nmerger_retry_tick'
+        env = dict(os.environ, ROOT=str(self.root), ORDER_ROWS=str(self.root / 'review-rows'),
+                   CREDIT_RETRY_FILE=str(self.root / 'credit_retry.txt'))
+        for name in ('review-checkpoint.lock', 'publications.tsv', 'writer-receipt.lock'):
+            with self.subTest(lock=name):
+                self.q.path.write_text(retry.encoded(self.q.rows))
+                (self.root / 'commands').write_text('')
+                (self.root / 'merger-retry-tick').unlink(missing_ok=True)
+                with (self.root / name).open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    start = time.monotonic()
+                    with subprocess.Popen([BASH, '-c', script], env=env, text=True, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, start_new_session=True) as process:
+                        timed_out = False
+                        try:
+                            stdout, stderr = process.communicate(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            timed_out = True
+                            os.killpg(process.pid, signal.SIGKILL)
+                            stdout, stderr = process.communicate()
+                    elapsed = time.monotonic() - start
+                print(f'busy checkpoint: lock={name}, seconds={elapsed:.3f}, timed_out={timed_out}')
+                self.assertFalse(timed_out, f'{name} waited beyond the short checkpoint budget')
+                self.assertLess(elapsed, 2)
+                self.assertNotEqual(process.returncode, 0, (stdout, stderr))
+                self.assertEqual((self.root / 'commands').read_text().splitlines(),
+                                 ['prepare', 'checkpoint-needed'])
+                saved = retry.read_rows(self.q.path)[r['key']]
+                self.assertEqual(saved['intent'], 'rerun')
+                self.assertFalse(saved.get('checkpointed'))
+                self.assertFalse(self.gate.exists())
+
+    def test_fix2_cached_validation_rechecks_run_before_every_post(self):
+        for comment in (False, True):
+            for change in ('unchanged', 'new queued', 'new completed', 'running', 'success',
+                           'unreadable', 'malformed', 'HTTP 429', 'HTTP 403', 'timeout'):
+                with self.subTest(comment=comment, change=change):
+                    self.gate.unlink(missing_ok=True)
+                    self.q = Fixture(self.root)
+                    (self.q.base / '.github/merger-retry-comment').touch()
+                    attempt = 3 if comment else 1
+                    self.q.run['run_attempt'] = attempt
+                    r = self.add(attempt); self.due(); key = self.q.prepare()
+                    self.q.deadline = time.monotonic() + 1
+                    self.q.submit(key)
+                    self.assertFalse(self.q.posts())
+                    self.assertIn('validated_at', r)
+                    r['checkpointed'] = True
+                    self.q.now += 60
+                    self.q.deadline = time.monotonic() + retry.COMMAND_BUDGET
+                    self.q.calls.clear()
+                    if change.startswith('new '):
+                        self.q.run.update(run_attempt=attempt + 1, jobs=[dict(started_at='2026-12-23T00:00:00Z')],
+                                          status='queued' if change == 'new queued' else 'completed',
+                                          conclusion=None if change == 'new queued' else 'success')
+                    if change == 'running': self.q.run.update(status='in_progress', conclusion=None)
+                    if change == 'success': self.q.run['conclusion'] = 'success'
+                    original = self.q.api
+                    def api(endpoint, method='GET', body=None):
+                        if endpoint == 'actions/runs/91' and method == 'GET':
+                            if change == 'unreadable':
+                                self.q.calls.append((endpoint, method, body)); return None
+                            if change == 'malformed':
+                                self.q.calls.append((endpoint, method, body)); return {}
+                            if change.startswith('HTTP ') or change == 'timeout':
+                                self.q.calls.append((endpoint, method, body))
+                                raise (retry.BudgetExpired if change == 'timeout' else retry.APIError)(change)
+                        return original(endpoint, method, body)
+                    with patch.object(self.q, 'api', side_effect=api):
+                        self.q.submit(key)
+                    self.assertEqual(self.q.calls[0][:2], ('actions/runs/91', 'GET'))
+                    self.assertEqual(len(self.q.posts()), int(change == 'unchanged'))
+                    if change == 'unchanged':
+                        self.assertEqual(len(self.q.calls), 2)  # fresh run read, then POST
+                    elif change == 'timeout':
+                        self.assertEqual(r['intent'], 'comment' if comment else 'rerun')
+                        self.assertEqual(r['poll_after'], self.q.now + 60)
+                    else:
+                        self.assertNotIn('intent', r)
+                        self.assertNotIn('validated_at', r)
+                        self.assertEqual(r['attempts'], attempt)
+                    if not comment and change == 'new completed':
+                        self.q.now = r['poll_after']
+                        self.assertFalse(self.q.prepare())
+                        self.assertEqual((r['status'], r['attempts'], r['watch_ready']),
+                                         ('result_wait', attempt + 1, attempt + 1))
+                        self.assertFalse(self.q.posts())
+
+    def test_fix2_ready_intents_lead_rotation_without_reordering_the_rest(self):
+        r = self.add(); self.due(); self.q.prepare()
+        r.update(checkpointed=True, validated_at=self.q.now, selected_at=self.q.now, poll_after=self.q.now + 60)
+        others = [self.q.add(n, HEAD, FILE, '91', 1, 'fault', REASON) for n in (13, 14)]
+        for other in others: other['due'] = self.q.now
+        self.q.now += 60
+        self.assertEqual(self.q.prepare(), r['key'])
+        self.q.submit(r['key'])
+        self.assertEqual(len(self.q.posts()), 1)
+        self.q.now += 60
+        self.assertEqual(self.q.prepare(), others[0]['key'])
+        self.q.now += 60
+        self.assertEqual(self.q.prepare(), others[1]['key'])
+
+    def test_fix2_real_ticks_include_checkpoint_time_and_drain_three_rows(self):
         # A shared deterministic clock follows every real shell/CLI invocation.
         # Only gh processes and the checkpoint service are simulated.
         driver = self.root / 'python3'
@@ -1575,8 +1697,8 @@ class Request:
         if self.method == 'POST': data = None
         elif '/files?' in self.endpoint: data = [{'filename': 'proofs/example.lean'}]
         elif '/pulls/' in self.endpoint: data = {'state': 'open', 'head': {'sha': 'a'*40}, 'base': {'ref': 'main'}}
-        elif '/workflows/' in self.endpoint: data = {'workflow_runs': [{'id': 91}]}
-        else: data = {'id': 91, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'failure', 'path': '.github/workflows/check-proof.yml'}
+        elif '/workflows/' in self.endpoint: data = {'workflow_runs': []}
+        else: data = {'id': int(self.endpoint.rsplit('/', 1)[1]), 'run_attempt': 1, 'status': 'completed', 'conclusion': 'failure', 'path': '.github/workflows/check-proof.yml'}
         return json.dumps(data), ''
 retry.subprocess.Popen = Request
 retry.os.killpg = lambda *args: None
@@ -1599,38 +1721,41 @@ state_save() {
 merger_retry_tick
 '''
         (self.root / 'remote').mkdir()
-        for latency in (1.4, 1.65):
-            with self.subTest(latency=latency):
+        for latency, cadence, count in ((1.4, 60, 1), (1.65, 60, 3), (1.65, 65, 3)):
+            with self.subTest(latency=latency, cadence=cadence, rows=count):
                 self.gate.unlink(missing_ok=True)
                 self.q = Fixture(self.root)
                 now = int(time.time())
-                r = self.add(); r['due'] = now - 1
+                rows = [self.q.add(12 + n, HEAD, FILE, str(91 + n), 1, 'fault', REASON) for n in range(count)]
+                for r in rows: r['due'] = now - 1
                 self.q.path.write_text(retry.encoded(self.q.rows))
                 (self.root / 'requests').write_text('')
                 (self.root / 'saves').write_text('')
                 elapsed = []
-                for tick in range(5):
+                for tick in range(18):
                     (self.root / 'merger-retry-tick').unlink(missing_ok=True)
                     (self.root / 'clock').write_text('1000')
-                    before = (self.root / 'requests').read_text().splitlines()
-                    env = dict(os.environ, ROOT=str(self.root), LATENCY=str(latency), NOW=str(now + 60 * tick),
+                    env = dict(os.environ, ROOT=str(self.root), LATENCY=str(latency), NOW=str(now + cadence * tick),
                                PATH=str(self.root) + ':' + os.environ['PATH'])
                     result = subprocess.run([BASH, '-c', script], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     elapsed.append(round(float((self.root / 'clock').read_text()) - 1000, 3))
+                    self.assertLessEqual(elapsed[-1], 8.000001)
                     requests = (self.root / 'requests').read_text().splitlines()
-                    if any(x.startswith('POST ') for x in requests): break
-                posts = sum(x.startswith('POST ') for x in requests)
+                    if sum(x.startswith('POST ') for x in requests) == count: break
+                posts = [x for x in requests if x.startswith('POST ')]
                 saves = (self.root / 'saves').read_text().splitlines()
-                print(f'checkpoint simulation: latency={latency}, ticks={elapsed}, saves={len(saves)}, POSTs={posts}')
-                self.assertEqual(posts, 1)
-                self.assertLessEqual(max(elapsed), 8.000001)
-                self.assertEqual(len(saves), 1)
-                if latency == 1.65:
-                    self.assertEqual(len(requests) - len(before), 1)  # resumed POST, no repeated reads
-                saved = retry.read_rows(self.q.path)[r['key']]
-                self.assertNotIn('intent', saved)
-                self.assertEqual(saved['attempts'], 1)
+                print(f'checkpoint simulation: latency={latency}, cadence={cadence}, rows={count}, '
+                      f'ticks={elapsed}, saves={len(saves)}, POSTs={len(posts)}')
+                self.assertEqual(set(posts), {f"POST repos/o/r/actions/runs/{r['run']}/rerun" for r in rows})
+                self.assertEqual(len(posts), count)
+                self.assertEqual(len(saves), count)
+                saved = retry.read_rows(self.q.path)
+                for r in rows:
+                    self.assertNotIn('intent', saved[r['key']])
+                    self.assertFalse(saved[r['key']].get('needs_reconciliation'))
+                    self.assertEqual(saved[r['key']]['status'], 'pending')
+                    self.assertEqual(saved[r['key']]['attempts'], 1)
 
     def test_post_requires_minimum_budget_for_reruns_and_comments(self):
         for remaining in (0, 0.25, 1.499):
@@ -1644,6 +1769,7 @@ merger_retry_tick
         for comment in (False, True):
             q = Fixture(self.root)
             r = q.add(12, HEAD, FILE, '91', 3 if comment else 1, 'fault', REASON)
+            q.run['run_attempt'] = r['observed']
             (q.base / '.github/merger-retry-comment').touch()
             q.now = r['due']; key = q.prepare()
             q.deadline = time.monotonic() + 1
