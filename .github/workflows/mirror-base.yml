@@ -7,7 +7,7 @@ on:
         type: choice
         options: [r2, artifact]
         default: r2
-        required: true
+        required: false
   schedule:
     - cron: '23 3 * * 0'
 permissions:
