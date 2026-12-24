@@ -1921,17 +1921,29 @@ _WORKTREE_PROCESSES = None
 def _prepare_group_members(popen):
     # killpg(0) may include our pinned zombie leader. Inspect only IDs, using
     # the original Popen so this bookkeeping child never joins the registry.
+    # Every wait on the probe is bounded (no context manager: its exit waits
+    # without a limit), since this runs under the cleanup lock and must never
+    # hold the watcher past its deadline. A stuck probe is abandoned, not awaited.
     try:
-        with popen(['ps', '-A', '-o', 'pid=,pgid='], stdout=subprocess.PIPE,
-                   stderr=subprocess.DEVNULL) as probe:
+        probe = popen(['ps', '-A', '-o', 'pid=,pgid='], stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL)
+        try:
+            output, _ = probe.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            probe.kill()
             try:
-                output, _ = probe.communicate(timeout=1)
+                probe.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                probe.kill()
-                probe.wait()
-                return None
-            if probe.returncode:
-                return None
+                pass
+            return None
+        finally:
+            if probe.stdout is not None:
+                try:
+                    probe.stdout.close()
+                except OSError:
+                    pass
+        if probe.returncode:
+            return None
         members = [tuple(map(int, line.split())) for line in output.splitlines()]
         return members if members and all(len(row) == 2 for row in members) else None
     except (OSError, ValueError):

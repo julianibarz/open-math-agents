@@ -848,6 +848,47 @@ class PreparePoolRecoveryTest(unittest.TestCase):
 
 
 class OwnedProcessLifecycleTest(unittest.TestCase):
+    def test_stuck_membership_probe_is_abandoned_within_bound(self):
+        """A ps probe that times out and ignores SIGKILL never blocks cleanup."""
+        release, waits = threading.Event(), []
+
+        class StuckProbe:
+            stdout, returncode = None, None
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired('ps', timeout)
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                if timeout is None:
+                    release.wait()  # an unbounded wait would hang here
+                raise subprocess.TimeoutExpired('ps', timeout)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                release.wait()  # a context-manager exit waits without a bound
+
+        result, done = [], threading.Event()
+
+        def run():
+            result.append(writer._prepare_group_members(StuckProbe))
+            done.set()
+
+        threading.Thread(target=run, daemon=True).start()
+        finished = done.wait(5)
+        release.set()
+        self.assertTrue(finished, 'membership probe cleanup blocked')
+        self.assertEqual(result, [None])
+        self.assertTrue(waits and all(t is not None for t in waits), waits)
+
     @unittest.skipUnless(callable(getattr(os, 'waitid', None)), 'requires waitid/WNOWAIT')
     def test_subprocess_apis_observe_exit_without_reaping(self):
         with TemporaryFile() as claim, writer._prepare_processes(claim) as (_, children), \
