@@ -1,8 +1,10 @@
 # Accept-lane box feeder
 
-Local changes on `claude/tenx-accept-lane-feeder`, HEAD `f66b92a`, addressing upstream's second review.
-All six fixes are left uncommitted.
-Nothing is deployed or enabled upstream. The working branch was verified locally; it is not `claude/tenx-publisher-mirror`.
+Review baseline: `claude/tenx-accept-lane-feeder`, HEAD `e22d55d7bc2`, which includes the prior six fixes.
+This follow-up fixes uncertain defer accounting and first-attempt JSON 408/499 batch tracking, and refreshes these notes.
+No deployment or activation was performed. The working branch was verified locally; it is not `claude/tenx-publisher-mirror`.
+**ON requires the site's lane-claim lapse filter (#351306) to be deployed** so lane claims skip receipts with
+lapses >= 2. Deployment was not verified in this offline task; do not enable the feeder until it is confirmed.
 
 Files changed: `tools/accept_lane.py` integrates the opt-in settings and runtime;
 `tools/accept_lane_feeder.py` supplies durable scheduling, heartbeat, stop handling and release recovery;
@@ -119,11 +121,18 @@ a journaled claim is settled only when its own claim reply was received and ever
 reported/credited or released/deferred. **Every lost claim reply counts exactly once as an abandonment at expiry,
 regardless of subsequent discovery or acknowledged releases.** Discovery and release still free known files early;
 they never settle or un-count that claim. Partial acknowledgement leaves the remaining files unresolved.
-For a known claim, defer attempts are journaled in `pending[claim].releasing` before each HTTP send. The site's
+Defer attempts are journaled in `pending[claim].releasing` before each HTTP send for crash recovery. A marker
+survives only an uncertain result (network error, timeout, malformed response, 5xx, 408 or 499); definitive replies,
+including 200 `ok:false`, 429 and 403, clear it after each attempt, before any internal retry or mode reshape. The site's
 `report` handler returns `results: [{seq, ok:false}]` when a defer no longer holds that receipt (the route delegates
-to `SubmitStore.report`; it has no separate `not_held` error code). Only on a previously attempted non-keep defer
-does this exact reply acknowledge release, including after a lost response or restart. A first `ok:false`, a
-rejection, or a differently shaped error does not. This acknowledgement never settles a lost claim reply.
+to `SubmitStore.report`; it has no separate `not_held` error code). This exact reply acknowledges a retried non-keep
+defer only after an uncertain attempt and only when the retry is sent before `claim_started + 3600 - 60` seconds.
+The journal records `claim_started` before the original claim HTTP; claim replies, renewals and restarts never move it.
+The 60-second margin is conservative; the cutoff is checked after journaling the retry, not when its reply arrives.
+At or after that cutoff, `ok:false` can mean a lapse: it leaves the claim unsettled to count as an abandonment at
+the maximum possible lease expiry. Older journals lacking a reliable start time cannot infer a release from `ok:false`.
+A first `ok:false`, a rejection, or a differently shaped error never acknowledges release. This acknowledgement
+never settles a lost claim reply.
 A received, confirmed empty claim reply holds no files and settles immediately;
 an `unconfirmed` claim reply does not. **Empty renew-detail replies never settle anything**, regardless of timing.
 Discovery adds release targets without erasing previously known, unacknowledged files. An acknowledged release
@@ -135,6 +144,8 @@ pending intents against inflight and reserves checker room until batch submissio
 
 Each batch submission is journaled before sending and retried at most three times using the same client batch id.
 On a first-submit rate limit or pre-send stop, the tentative batch intent is cleared and the site claim is released.
+First-attempt JSON HTTP **408/499** responses are uncertain and retain the batch intent for idempotent recovery;
+they cannot release the site claim while an untracked checker batch may exist.
 An earlier uncertain submission still keeps its intent even if a later retry is rate-limited or stopped.
 Uncertain submissions retain their site claim. Recovery replays that already assigned site claim to retrieve its
 original bytes in memory, reconstructs the submission with its persisted settings, retries idempotently, then
@@ -179,8 +190,9 @@ An ordinary release is `report/defer`, not the maintainer-only quarantine `relea
 refunds its attempt without touching lapses or starting a keep (`lib/submitstore.ts:2131`; `lib/acceptlane.ts:55`).
 
 The historical site behavior above allowed four lapses on the same file through repeated outages. Upstream site
-change **#351306** now makes lane claims skip receipts with lapses >= 2 (per the supplied review brief).
-The local abandonment gate remains conservative and does not depend on that server-side filter.
+change **#351306** makes lane claims skip receipts with lapses >= 2 (per the supplied review brief).
+Its deployment is a prerequisite for ON, independently of the conservative local abandonment gate; deployment
+was not verified here.
 The claim reply has `refused`/`claims` but **no lapse count** (`lib/submitstore.ts:583`, `:1345`), so neither is treated
 as a lapse counter and no speculative prior-lapse filter was added; a timely acknowledged release avoids a new lapse.
 
@@ -211,8 +223,9 @@ Under either existing **off-by-default `--loop` or `OMA_ACCEPT_LANE_KEYS=1` swit
 id once with its maximum possible lease-expiry timestamp. Every lost claim reply counts at expiry, even after all
 discovered files were successfully released. A received claim reply with outstanding unacknowledged files also counts.
 The journal's `reply_received` flag records the claim reply independently from discovery; `settled` requires that
-flag and acknowledgement of all files. Neither empty nor nonempty discovery establishes settlement. The old empty-reply
-lease window, safety margin and original-claim timestamp are removed. Old `confirmed` flags cannot distinguish an
+flag and acknowledgement of all files. Neither empty nor nonempty discovery establishes settlement. The original
+claim timestamp and 60-second margin bound only inferred defer acknowledgements, never empty renewal replies.
+Old `confirmed` flags cannot distinguish an
 empty renewal from acknowledged settlement, and older `settled` flags could come from partial discovery releases.
 Pending journals without `reply_received` therefore migrate conservatively as reply unknown and unsettled;
 recovery can still release them. Round-1 premature pending marks are reconsidered at expiry. Counting and journal
@@ -317,6 +330,8 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
 
 ## Guillaume's side
 
+- Confirm **#351306** is deployed before ON: lane claims must skip receipts with lapses >= 2. This offline change
+  does not deploy or verify that site filter.
 - Enable the Worker's **secret** `OMA_ACCEPT_LANE_KEYS` as its existing JSON map of lane name to SHA-256 token hash.
   This is different from the box's boolean `OMA_ACCEPT_LANE_KEYS=1`; the Worker must never receive the boolean as
   its key map. The actual bearer token stays in the box's protected file. Empty/unset Worker keys keep this path off.
@@ -332,13 +347,12 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
   `tools/accept_mirror.sh` or `accept-mirror.yml`; the separate publisher/mirror deployment is an outstanding
   integration dependency. The feeder claims/checks/accepts/releases; it does not publish files to main.
 
-## Offline validation (second review of f66b92a)
+## Offline validation (follow-ups to e22d55d7bc2)
 
-- `python3 -I tests/test_accept_lane_feeder.py`: **131 tests passed**, including 13 added regressions.
-  Covers unresolved batch expiry and replay crossing expiry, JSON 408/499 claim replies in both modes,
-  first initialization and missing-journal exit 2, lost defer replies within a request and across restart,
-  first-attempt refusal/non-defer exclusions, cleanup after journal-write failure, key-only startup gating
-  across restarts and ONCE behavior, refusal without an initialized journal, and simulated missing git history.
+- `python3 -I tests/test_accept_lane_feeder.py`: **139 tests passed**, including 8 new regression tests.
+  New coverage checks definitive defer refusals across restart and between retries, uncertain defer outcomes,
+  early/boundary/late retry sends despite renewals, slow journal writes and delayed replies, conservative migration
+  of journals without a claim start, and first-attempt JSON 408/499 batch recovery in loop and key-only modes.
   Existing migration, crash-loop, rolling-window, concurrency, release, STOP and secret-exclusion tests pass.
   The legacy byte-for-byte comparison ran successfully; its missing-object branch is tested without fetching.
 - `node --experimental-strip-types --no-warnings --test tests/acceptlane.test.mjs`: **20 passed**.
@@ -346,11 +360,11 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
 - `bash tests/test_accept_lane.sh` was not run because it starts local HTTP servers and this task prohibits network.
   No TypeScript install/typecheck was run: no site edits, and dependency installs are prohibited.
 - No network access, dependency install, commit, push or service activation was performed. All edits are in this
-  worktree; the supplied upstream route and its report implementation were inspected read-only.
+  worktree; the two supplied review documents were read from the specified sibling review directory.
 
-Open deployment follow-ups remain the separate publisher/mirror integration and the conservative possibility of
+Open deployment follow-ups remain confirmation of the #351306 deployment, the separate publisher/mirror integration, and the conservative possibility of
 an extra check count if a crash occurs between check-counter and journal writes. Expired checker work can outlive
-its site lease, but recovery never accepts it. No unresolved question blocks these six fixes.
+its site lease, but recovery never accepts it. No unresolved implementation question blocks these two fixes.
 
 An eventual PR is infrastructure: title `[infra] ...`, with the relevant issue reference when supplied, and a
 maintainer/manual merge. No proof, statement, reduction, content or data file was changed.

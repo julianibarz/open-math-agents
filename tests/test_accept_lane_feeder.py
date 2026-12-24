@@ -256,6 +256,180 @@ class FeederTests(unittest.TestCase):
         self.assertFalse(f.pending())
         self.assertFalse(f.data["abandoned"]["claims"])
 
+    def test_definitive_defer_replies_clear_marker_across_restart(self):
+        for status in (200, 429, 403):
+            with self.subTest(status=status), tempfile.TemporaryDirectory(dir=self.directory) as directory:
+                cfg = configure(directory, loop=True)
+                lane.FEEDER = f = self.feeder(cfg)
+                f.remember(CLAIM, "live", [1])
+                if status != 200:
+                    f.releasing(CLAIM, [1])  # An earlier uncertain attempt cannot survive a refusal.
+                site = lane.Site("https://site.invalid", "unused")
+                request = {"action": "report", "claim": CLAIM, "results": [{"seq": 1, "outcome": "defer"}]}
+                reply = {"results": [{"seq": 1, "ok": False}]} if status == 200 else {"error": "lane_outcome_refused"}
+                response = Response(reply) if status == 200 else lane.urllib.error.HTTPError(
+                    "https://site.invalid/api/queue", status, "fixture", {}, io.BytesIO(json.dumps(reply).encode()))
+                with mock.patch.object(site, "_token", return_value=TOKEN), \
+                     mock.patch.object(lane.OPENER, "open", side_effect=[response]):
+                    if status == 200:
+                        self.assertFalse(site.post(request)[1]["results"][0]["ok"])
+                    else:
+                        with self.assertRaises(F.CoolingDown if status == 429 else lane.SiteRefused):
+                            site.post(request)
+                self.assertEqual(f.pending()[CLAIM]["releasing"], [])
+                f.close()
+                lane.FEEDER = f = self.feeder(cfg)
+                self.assertEqual(f.pending()[CLAIM]["releasing"], [])
+                with mock.patch.object(F.time, "time", return_value=time.time() + 601), \
+                     mock.patch.object(site, "_token", return_value=TOKEN), \
+                     mock.patch.object(lane.OPENER, "open", return_value=Response({"results": [{"seq": 1, "ok": False}]})):
+                    lane.give_back(cfg, site, 1, CLAIM, self.files(), [1], {}, set(), stats(), "live")
+                self.assertEqual(f.pending()[CLAIM]["seqs"], [1])
+                self.assertFalse(f.pending()[CLAIM]["settled"])
+                f.close()
+
+    def test_refusal_between_uncertain_defer_and_retry_drops_retry_acknowledgement(self):
+        for status in (429, 403):
+            with self.subTest(status=status), tempfile.TemporaryDirectory(dir=self.directory) as directory:
+                now = [1000.0]
+                with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+                    cfg = configure(directory, loop=True)
+                    lane.FEEDER = f = self.feeder(cfg)
+                    f.remember(CLAIM, "live", [1])
+                    site = lane.Site("https://site.invalid", "unused")
+                    def wait(seconds, **kwargs):
+                        now[0] += seconds
+                        return True
+                    with mock.patch.object(site, "_token", return_value=TOKEN), \
+                         mock.patch.object(lane.OPENER, "open", side_effect=[OSError("lost reply"),
+                             Response({"error": "lane_outcome_refused"}, status=status),
+                             Response({"results": [{"seq": 1, "ok": False}]})]) as send, \
+                         mock.patch.object(f, "wait", side_effect=wait):
+                        lane.give_back(cfg, site, 1, CLAIM, self.files(), [1], {}, set(), stats(), "live")
+                    self.assertEqual(send.call_count, 3)
+                    self.assertEqual(f.pending()[CLAIM]["releasing"], [])
+                    self.assertEqual(f.pending()[CLAIM]["seqs"], [1])
+                    self.assertFalse(f.pending()[CLAIM]["settled"])
+                    f.close()
+
+    def test_uncertain_defer_replies_keep_marker(self):
+        for outcome in ("network", "timeout", 500, 503, 408, 499):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory(dir=self.directory) as directory:
+                cfg = configure(directory, loop=True)
+                lane.FEEDER = f = self.feeder(cfg)
+                f.remember(CLAIM, "live", [1])
+                site = lane.Site("https://site.invalid", "unused")
+                response = (OSError("lost reply") if outcome == "network" else TimeoutError("fixture")
+                            if outcome == "timeout" else Response({"error": "fixture"}, status=outcome))
+                with mock.patch.object(site, "_token", return_value=TOKEN), \
+                     mock.patch.object(lane.OPENER, "open", side_effect=[response]), \
+                     mock.patch.object(f, "wait", return_value=False):
+                    lane.give_back(cfg, site, 1, CLAIM, self.files(), [1], {}, set(), stats(), "live")
+                self.assertEqual(f.pending()[CLAIM]["releasing"], [1])
+                self.assertEqual(json.loads(Path(cfg.feeder_state).read_text())["pending"][CLAIM]["releasing"], [1])
+                f.close()
+
+    def test_defer_retry_uses_send_time_and_unextended_claim_lease(self):
+        cutoff = F.SITE_LEASE - F.SITE_RELEASE_MARGIN
+        for retry_at in (cutoff - 1, cutoff, F.SITE_LEASE + 1):
+            with self.subTest(retry_at=retry_at), tempfile.TemporaryDirectory(dir=self.directory) as directory:
+                now = [1000.0]
+                with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+                    cfg = configure(directory, loop=True)
+                    lane.FEEDER = f = self.feeder(cfg)
+                    f.remember(CLAIM, "live", [], uncertain=True)
+                    now[0] += 30
+                    f.remember(CLAIM, "live", [1])
+                    self.assertEqual(f.pending()[CLAIM]["claim_started"], 1000)
+                    site = lane.Site("https://site.invalid", "unused")
+                    with mock.patch.object(site, "_token", return_value=TOKEN), \
+                         mock.patch.object(lane.OPENER, "open", side_effect=OSError("lost reply")), \
+                         mock.patch.object(f, "wait", return_value=False):
+                        lane.give_back(cfg, site, 1, CLAIM, self.files(), [1], {}, set(), stats(), "live")
+                    now[0] = 1000 + retry_at
+                    f.renew(CLAIM, recovery=True)  # A possibly failed renewal cannot move the cutoff.
+                    until = f.pending()[CLAIM]["lease_until"]
+                    f.close()
+                    lane.FEEDER = f = self.feeder(cfg)
+                    def reply(*args, **kwargs):
+                        now[0] += 120  # Even an early retry's reply may arrive after the cutoff.
+                        return Response({"results": [{"seq": 1, "ok": False}]})
+                    st = stats()
+                    with mock.patch.object(site, "_token", return_value=TOKEN), \
+                         mock.patch.object(lane.OPENER, "open", side_effect=reply):
+                        lane.give_back(cfg, site, 1, CLAIM, self.files(), [1], {}, set(), st, "live")
+                    if retry_at < cutoff:
+                        self.assertFalse(f.pending())
+                        self.assertEqual(st["given_back"], 1)
+                        self.assertFalse(f.data["abandoned"]["claims"])
+                    else:
+                        self.assertEqual(st["given_back"], 0)
+                        self.assertEqual(f.pending()[CLAIM]["releasing"], [])
+                        self.assertFalse(f.pending()[CLAIM]["settled"])
+                        now[0] = until
+                        self.assertTrue(f.expired(CLAIM))
+                        self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: until})
+                        f.close()
+                        lane.FEEDER = f = self.feeder(cfg)
+                        self.assertFalse(f.pending())
+                        self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: until})
+                    f.close()
+
+    def test_missing_claim_start_cannot_infer_retry_release(self):
+        lane.FEEDER = f = self.feeder()
+        f.remember(CLAIM, "live", [1])
+        f.releasing(CLAIM, [1])
+        f.close()
+        saved = json.loads(Path(f.cfg.feeder_state).read_text())
+        del saved["pending"][CLAIM]["claim_started"]
+        F.atomic_json(f.cfg.feeder_state, saved)
+        lane.FEEDER = f = self.feeder()
+        self.assertIsNone(f.pending()[CLAIM]["claim_started"])
+        site = lane.Site("https://site.invalid", "unused")
+        with mock.patch.object(site, "_token", return_value=TOKEN), \
+             mock.patch.object(lane.OPENER, "open", return_value=Response({"results": [{"seq": 1, "ok": False}]})):
+            lane.give_back(f.cfg, site, 1, CLAIM, self.files(), [1], {}, set(), stats(), "live")
+        self.assertEqual(f.pending()[CLAIM]["seqs"], [1])
+        self.assertEqual(f.pending()[CLAIM]["releasing"], [])
+        self.assertFalse(f.pending()[CLAIM]["settled"])
+
+    def test_defer_internal_retry_crossing_cutoff_cannot_acknowledge_release(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            lane.FEEDER = f = self.feeder()
+            f.remember(CLAIM, "live", [1])
+            f.releasing(CLAIM, [1])
+            now[0] += F.SITE_LEASE - F.SITE_RELEASE_MARGIN - 1
+            site = lane.Site("https://site.invalid", "unused")
+            def wait(seconds, **kwargs):
+                now[0] += seconds
+                return True
+            with mock.patch.object(site, "_token", return_value=TOKEN), \
+                 mock.patch.object(lane.OPENER, "open", side_effect=[OSError("lost reply"),
+                     Response({"results": [{"seq": 1, "ok": False}]})]) as send, \
+                 mock.patch.object(f, "wait", side_effect=wait):
+                lane.give_back(f.cfg, site, 1, CLAIM, self.files(), [1], {}, set(), stats(), "live")
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(f.pending()[CLAIM]["seqs"], [1])
+            self.assertEqual(f.pending()[CLAIM]["releasing"], [])
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            self.assertTrue(f.expired(CLAIM))
+            self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: now[0]})
+
+    def test_defer_retry_cutoff_is_checked_after_journaling(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [1])
+            f.releasing(CLAIM, [1])
+            now[0] += F.SITE_LEASE - F.SITE_RELEASE_MARGIN - 1
+            save = f._save
+            def slow_save():
+                save()
+                now[0] += 2
+            with mock.patch.object(f, "_save", side_effect=slow_save):
+                self.assertEqual(f.releasing(CLAIM, [1]), set())
+
     def test_lost_defer_retry_survives_restart_without_settling_lost_claim(self):
         for lost_claim in (False, True):
             with self.subTest(lost_claim=lost_claim), tempfile.TemporaryDirectory(dir=self.directory) as directory:
@@ -852,13 +1026,14 @@ class FeederTests(unittest.TestCase):
                 del row["settled"]
                 del row["reply_received"]
                 del row["releasing"]
+                del row["claim_started"]
                 row["confirmed"] = True  # An old early-empty reply is ambiguous.
                 if with_started:
                     row["claim_started"] = 1000
                 F.atomic_json(cfg.feeder_state, saved)
                 f = self.feeder(cfg)
                 self.assertFalse(f.pending()[CLAIM]["settled"])
-                self.assertNotIn("claim_started", f.pending()[CLAIM])
+                self.assertIsNone(f.pending()[CLAIM]["claim_started"])
                 f.reconciled(CLAIM, [])
                 f.close()
                 f = self.feeder(cfg)
@@ -1128,6 +1303,7 @@ class FeederTests(unittest.TestCase):
                 del row["settled"]  # Round-1 schema counted at the renewal cutoff.
                 del row["reply_received"]
                 del row["releasing"]
+                del row["claim_started"]
             now[0] += f.cfg.recovery_budget + 1
             saved["abandoned"] = {"claims": {claim: now[0] for claim in claims}, "blocked": True}
             F.atomic_json(f.cfg.feeder_state, saved)
@@ -1151,9 +1327,10 @@ class FeederTests(unittest.TestCase):
         f.remember(CLAIM, "live", [], uncertain=True)
         f.close()
         saved = json.loads(Path(f.cfg.feeder_state).read_text())
-        for changes in ({"settled": 1}, {"reply_received": 1}, {"settled": True}):
+        for changes in ({"settled": 1}, {"reply_received": 1}, {"settled": True},
+                        {"claim_started": True}, {"claim_started": -1}, {"claim_started": "1000"}):
             with self.subTest(changes=changes):
-                saved["pending"][CLAIM].update(settled=False, reply_received=False)
+                saved["pending"][CLAIM].update(settled=False, reply_received=False, claim_started=1000)
                 saved["pending"][CLAIM].update(changes)
                 F.atomic_json(f.cfg.feeder_state, saved)
                 with self.assertRaises(ValueError):
@@ -1173,6 +1350,7 @@ class FeederTests(unittest.TestCase):
                 row = saved["pending"][CLAIM]
                 del row["reply_received"]
                 del row["releasing"]
+                del row["claim_started"]
                 row["settled"] = True  # Old releases could falsely settle a discovery snapshot.
                 if intent_cleared:
                     row.update(intent_until=0, reserved=0)
@@ -1511,6 +1689,52 @@ class FeederTests(unittest.TestCase):
             self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
         self.assertEqual(actions, ["renew", "claim", "POST", "DELETE", "report"])
         self.assertEqual(f.cfg.checks.count(1, "live"), 1)
+
+    def test_first_json_408_and_499_batches_recover_without_orphaning_in_both_modes(self):
+        for key_mode in (False, True):
+            for status in (408, 499):
+                with self.subTest(key_mode=key_mode, status=status), tempfile.TemporaryDirectory(dir=self.directory) as directory:
+                    lane.STOP.clear()
+                    lane.EXIT["code"] = 0
+                    cfg = configure(directory, loop=not key_mode, OMA_ACCEPT_LANE_KEYS="1" if key_mode else "0")
+                    lane.FEEDER = f = self.feeder(cfg)
+                    site = mock.Mock()
+                    with mock.patch.object(lane.LF, "_signed", return_value=(status, b'{"error":"fixture"}', {})) as send:
+                        self.assertEqual(lane.check_claim(cfg, site, 1, CLAIM, "a" * 40, self.files(), stats(), "live"), "error")
+                    send.assert_called_once()
+                    payload = send.call_args.args[2]
+                    self.assertEqual(payload["client_batch_id"], CLAIM + "-p1")
+                    site.post.assert_not_called()
+                    self.assertIsNone(f.pending()[CLAIM]["batch"]["id"])
+                    self.assertEqual(lane.EXIT["code"], 3)
+                    self.assertTrue(lane.STOP.is_set())
+                    f.close()
+                    lane.STOP.clear()
+                    lane.FEEDER = f = self.feeder(cfg)
+                    self.assertIsNone(f.pending()[CLAIM]["batch"]["id"])
+                    actions = []
+                    def post(body, **kwargs):
+                        actions.append(body["action"])
+                        if body["action"] == "renew":
+                            return 200, {"held": [1]}
+                        if body["action"] == "claim":
+                            return 200, {"files": self.files()}
+                        return 200, {"results": [{"seq": 1, "ok": True}]}
+                    def replay(method, path, submitted=None, **kwargs):
+                        actions.append(method)
+                        if method == "POST":
+                            self.assertEqual(submitted, payload)
+                            return 200, b'{"batch_id":"fixture","duplicate":true}', {}
+                        return 202, b'{}', {}
+                    site.post.side_effect = post
+                    with mock.patch.object(lane.LF, "_signed", side_effect=replay):
+                        self.assertTrue(lane.recover_claims(cfg, site, stats()))
+                    self.assertEqual(actions, ["renew", "claim", "POST", "DELETE", "report"])
+                    self.assertFalse(f.pending())
+                    self.assertEqual(cfg.checks.count(1, "live"), 1)
+                    f.close()
+        lane.STOP.clear()
+        lane.EXIT["code"] = 0
 
     def test_failed_batch_cancel_keeps_site_claim(self):
         f = self.feeder()

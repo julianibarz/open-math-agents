@@ -21,6 +21,7 @@ import urllib.error
 # (queue/route.ts and SubmitStore.claim/renew). Allow the full HTTP timeout too.
 SITE_LEASE = 3600
 SITE_TIMEOUT = 60
+SITE_RELEASE_MARGIN = 60  # Conservative clock/request margin for inferred release acknowledgements.
 ABANDON_WINDOW = 96 * 3600
 ABANDON_LIMIT = 2
 
@@ -306,8 +307,11 @@ class Feeder:
                 v["settled"] = False
             if isinstance(v, dict) and set(v) == previous | {"reply_received"}:
                 v["releasing"] = []
+            if isinstance(v, dict) and set(v) == previous | {"reply_received", "releasing"}:
+                # Renewed upper bounds cannot establish the original lease's lower bound.
+                v["claim_started"] = None
             if (not re.fullmatch(r"c[0-9]{14}hzl[0-9a-f]{8,16}", claim) or not isinstance(v, dict)
-                    or set(v) != previous | {"reply_received", "releasing"}
+                    or set(v) != previous | {"reply_received", "releasing", "claim_started"}
                     or v["mode"] not in ("live", "shadow")
                     or type(v["settled"]) is not bool or type(v["reply_received"]) is not bool
                     or type(v["reserved"]) is not int or not 0 <= v["reserved"] <= 200
@@ -316,9 +320,9 @@ class Feeder:
                     or not set(v["releasing"]).issubset(v["seqs"])
                     or (v["settled"] and (v["seqs"] or not v["reply_received"]))):
                 raise ValueError("invalid pending claim")
-            for key in ("intent_until", "lease_until", "renew_until"):
+            for key in ("intent_until", "lease_until", "renew_until", "claim_started"):
                 n = v[key]
-                if key == "renew_until" and n is None:
+                if key in ("renew_until", "claim_started") and n is None:
                     continue
                 if type(n) not in (int, float) or not math.isfinite(n) or n < 0:
                     raise ValueError("invalid pending deadline")
@@ -479,7 +483,7 @@ class Feeder:
                 raise Stopped()  # Admission and the gate share this lock, before claim HTTP.
             now = time.time()
             row = self.data["pending"].setdefault(claim, {
-                "mode": mode, "seqs": [], "intent_until": 0,
+                "mode": mode, "seqs": [], "intent_until": 0, "claim_started": now,
                 "lease_until": now + SITE_TIMEOUT + SITE_LEASE, "renew_until": None, "batch": None,
                 "releasing": []})
             row["seqs"] = list(seqs)
@@ -530,7 +534,7 @@ class Feeder:
             self._save()
 
     def releasing(self, claim, seqs):
-        """Persist defer attempts before HTTP, including retries across restarts."""
+        """Journal in-flight defers; infer retries only before any possible lapse."""
         with self.lock:
             row = self.data["pending"].get(claim)
             if row is None:
@@ -542,7 +546,22 @@ class Feeder:
                 self._save()
             except OSError:
                 return set()  # Still attempt HTTP cleanup, without inferring a retry acknowledgement.
+            started = row["claim_started"]
+            if started is None or time.time() >= started + SITE_LEASE - SITE_RELEASE_MARGIN:
+                return set()  # Check after fsync, immediately before the caller sends the retry.
             return retried
+
+    def release_replied(self, claim, seqs):
+        """A definitive reply ends uncertainty, including refusals and rate limits."""
+        with self.lock:
+            row = self.data["pending"].get(claim)
+            if row is None:
+                return
+            row["releasing"] = [s for s in row["releasing"] if s not in seqs]
+            try:
+                self._save()
+            except OSError:
+                pass  # Stop is set; still process any actual cleanup acknowledgements.
 
     def released(self, claim, seqs):
         with self.lock:
@@ -567,7 +586,8 @@ class Feeder:
         with self.lock:
             return copy.deepcopy(self.data["pending"])
 
-    def request(self, source, send, must=False, on_limit=None, wait_cooldown=True, validate=None):
+    def request(self, source, send, must=False, on_limit=None, wait_cooldown=True, validate=None,
+                on_response=None):
         """Lock only gate transitions. Network calls and retry sleeps are concurrent.
 
         A probe reserves its next window on disk before sending. Only that probe
@@ -624,6 +644,8 @@ class Feeder:
                     malformed = not validate(body)
                 if malformed and not limited and status not in (401, 403):
                     status, body = 0, None  # Bad schema/JSON is transient, never a successful poll/probe.
+                if on_response is not None:
+                    on_response(status, body)
                 with self.lock:
                     current = self.data["cooldowns"].get(source)
                     if limited:

@@ -523,6 +523,7 @@ class Site:
                 with self.lock:
                     self.stats["site_429"] = self.stats.get("site_429", 0) + 1
         def send():
+            nonlocal retried_releases
             req = urllib.request.Request(self.base + "/api/queue", data=json.dumps(body, separators=(",", ":")).encode(), method="POST")
             req.add_header("Content-Type", "application/json")
             token = self._token()
@@ -530,20 +531,25 @@ class Site:
             REDACTIONS = tuple(set(REDACTIONS) | {token}) if token else REDACTIONS
             req.add_header("Authorization", "Bearer " + token)
             if releases:
-                retried_releases.update(FEEDER.releasing(body["claim"], releases))
+                retried_releases = FEEDER.releasing(body["claim"], releases)
             limit = min(timeout, max(1, stop_left())) if STOP.is_set() else timeout
             with OPENER.open(req, timeout=limit) as r:
                 return r.status, r.read(), r.headers
+        def on_response(status, ans):
+            if not releases or status == 0 or status >= 500 or status in (408, 499):
+                return
+            if status == 200:
+                # Only an uncertain prior defer retried before the original lease
+                # could expire makes "not held" an idempotent release acknowledgement.
+                for row in ans.get("results", []):
+                    if (set(row) == {"seq", "ok"} and row["ok"] is False
+                            and row["seq"] in retried_releases):
+                        row["ok"] = True
+            FEEDER.release_replied(body["claim"], releases)
         result = FEEDER.request("site", send, must=must, on_limit=on_limit,
-                                validate=lambda ans: FEEDER_LIB.site_response(body.get("action"), ans))
+                                validate=lambda ans: FEEDER_LIB.site_response(body.get("action"), ans),
+                                on_response=on_response)
         st, ans = result["status"], result["body"]
-        if st == 200 and retried_releases:
-            # report/defer returns exactly {seq, ok:false} when no longer held.
-            # Only a previous durable defer attempt makes that an idempotent release.
-            for row in ans.get("results", []):
-                if (set(row) == {"seq", "ok"} and row["ok"] is False
-                        and row["seq"] in retried_releases):
-                    row["ok"] = True
         err = ans.get("error", "") if isinstance(ans, dict) else ""
         if err in KILL_ERRORS:
             raise SiteKilled(err)
@@ -939,7 +945,8 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
             if ans.get("status") in (200, 202) and isinstance((ans.get("body") or {}).get("batch_id"), str):
                 break
             if FEEDER is not None:
-                if 400 <= ans.get("status", 0) < 500 and not submission_uncertain:
+                if (400 <= ans.get("status", 0) < 500 and ans.get("status") not in (408, 499)
+                        and not submission_uncertain):
                     FEEDER.batch(claim, None)
                 else:
                     submission_uncertain = True
