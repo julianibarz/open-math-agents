@@ -9,8 +9,8 @@ an optional `since`). It writes the two snapshots `GET /api/ledger-status` passe
 - **credit** — `tools/credit_check.py`'s own check (its `D1_SQL`, `awards_sql`, `load_awards`, `run_check`, imported,
   reused by the snapshot builder) from `since` (or the last `CREDIT_CHECK_WINDOW_HOURS` hours, default 168 h / 7 days;
   held credit can be paid 48 h later; `--since` keeps precedence). D1 is read through the Cloudflare D1 HTTP API, and
-  the award log (`public.oma_credit_awards`, defined in `supabase/pending-review/041_credit_awards.sql` and
-  `042_credit_check_role.sql` on branch `credit-awards-041-r4`, commit `2624562`, of `julianibarz/open-math-agents` —
+  the award log (`public.oma_credit_awards`, defined in `supabase/pending-review/058_credit_awards.sql` and
+  `059_credit_check_role.sql` on branch `claude/credit-awards-058`, commit `3f832e2`, of `julianibarz/open-math-agents` —
   not merged to `main` yet; `main`'s `supabase/migrations/041_account_mail.sql` is unrelated) through `psql -1` in a
   `READ ONLY` transaction. Acceptance receipts require exactly
   one `new` award with their `receipt_seq` and path; ordinary receipts allow at most one. This includes
@@ -80,7 +80,7 @@ the existing `d1_rows_partial`; the existing `receipt`/`path` scopes are retaine
 | --- | --- |
 | `since_invalid` | `since` is not an ISO UTC time, or `CREDIT_CHECK_WINDOW_HOURS` is not an integer in `1..2160` |
 | `award_stats_unreadable` | the award counts read failed or came back off shape |
-| `award_log_empty` | the award log reads no row at all (no SELECT policy for this login, or `supabase/pending-review/041_credit_awards.sql` on branch `credit-awards-041-r4` not applied) |
+| `award_log_empty` | the award log reads no row at all (no SELECT policy for this login, or `supabase/pending-review/058_credit_awards.sql` on branch `claude/credit-awards-058` not applied) |
 | `award_log_unreadable` | the award log read failed, or a row of it cannot be read |
 | `award_log_unmarked` | the export has no marker row (not the award log, or cut before its marker) |
 | `award_log_incomplete` | the marker's `log_rows` differs from the rows received, the marker is not last or not alone, or this login does not see every row (`log_full_view` false: RLS without a full `USING (true)` SELECT policy for it, or a restrictive policy) |
@@ -122,8 +122,8 @@ exists, none is created. It never publishes a misleading "0 bad" result or a new
 change is needed for the skip. The sender step still runs and can fail the job. `CLOUDFLARE_API_TOKEN` handling is
 unchanged. A nonempty but invalid credit URL remains a read error, not a skip.
 
-A read-only login for the credit store (`supabase/pending-review/042_credit_check_role.sql`, alongside
-`041_credit_awards.sql` on branch `credit-awards-041-r4`, commit `2624562`, of `julianibarz/open-math-agents` — not
+A read-only login for the credit store (`supabase/pending-review/059_credit_check_role.sql`, alongside
+`058_credit_awards.sql` on branch `claude/credit-awards-058`, commit `3f832e2`, of `julianibarz/open-math-agents` — not
 merged to `main` yet) is for the owner to review and apply; it is not applied here. RLS is on for
 `public.oma_credit_awards`, and without a policy a login other than the owner reads **zero rows**. The job refuses that
 case (red, `award_log_empty`), and any narrower policy too (red, `award_log_incomplete`): the policy must be `using (true)`

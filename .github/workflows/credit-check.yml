@@ -1,8 +1,8 @@
 name: credit-check
 # Credited exactly once, every 15 minutes (docs/credit-check-cron.md): tools/credit_check.py's check over the window
 # (D1 sub_accept / sub_accept_double / sub_queue vs the award log public.oma_credit_awards, defined in
-# supabase/pending-review/041_credit_awards.sql (+ 042_credit_check_role.sql) on branch credit-awards-041-r4,
-# commit 2624562, of julianibarz/open-math-agents — not merged to main yet; main's
+# supabase/pending-review/058_credit_awards.sql (+ 059_credit_check_role.sql) on branch claude/credit-awards-058,
+# commit 3f832e2, of julianibarz/open-math-agents — not merged to main yet; main's
 # supabase/migrations/041_account_mail.sql is unrelated), and the PR ledger sender's
 # state, written as the two snapshots GET /api/ledger-status passes through (D1 sub_meta 'credit_check_last' and
 # 'sender_status', docs/ledger-status.md). tools/status_snapshot.py does both.

@@ -5,8 +5,8 @@
   credit   tools/credit_check.py's check (its own D1_SQL, awards_sql, load_awards and run_check, imported, never
            changed) over [--since, now) (or the last CREDIT_CHECK_WINDOW_HOURS hours, default 168 h): D1 read through
            the Cloudflare D1 HTTP API, the award log read from the credit store (public.oma_credit_awards, defined in
-           supabase/pending-review/041_credit_awards.sql (+ 042_credit_check_role.sql) on branch credit-awards-041-r4,
-           commit 2624562, of julianibarz/open-math-agents — not merged to main yet; main's
+           supabase/pending-review/058_credit_awards.sql (+ 059_credit_check_role.sql) on branch claude/credit-awards-058,
+           commit 3f832e2, of julianibarz/open-math-agents — not merged to main yet; main's
            supabase/migrations/041_account_mail.sql is unrelated) with psql in a READ ONLY transaction. Writes sub_meta
            'credit_check_last'.
   sender   the PR ledger sender's state (merger_handoff.pr_ingest_ledger in the writer database, READ ONLY) and the last
@@ -61,8 +61,8 @@ GH_API = "https://api.github.com"
 PR_INGEST = "pr-ingest.yml"
 LOG_MAX = 64 * 1024 * 1024
 # the award log's counts (credit store, READ ONLY): new awards of the last hour, and whether this role sees ANY row
-# (public.oma_credit_awards, defined in supabase/pending-review/041_credit_awards.sql on branch credit-awards-041-r4,
-# commit 2624562, of julianibarz/open-math-agents — not merged to main yet; backfills every award, so an empty read is
+# (public.oma_credit_awards, defined in supabase/pending-review/058_credit_awards.sql on branch claude/credit-awards-058,
+# commit 3f832e2, of julianibarz/open-math-agents — not merged to main yet; backfills every award, so an empty read is
 # RLS without a SELECT policy for this role, or that migration not applied)
 # (full_view: this login sees every row of the log, credit_check's AWARD_LOG_FULL_VIEW; false: red, award_log_incomplete)
 AWARD_STATS_SQL = """SET TRANSACTION READ ONLY;
@@ -396,7 +396,7 @@ def credit_snapshot(now, since_arg, read_expected=None, read_aw=None, read_stats
         snap["awards_last_hour"] = last_hour
         if not any_row:   # (every receipt would read "no award": no count is given, only the error)
             log_empty = True
-            note("award_log_empty", "the award log reads empty (no SELECT policy for this role, or credit-awards-041-r4 migration not applied)")
+            note("award_log_empty", "the award log reads empty (no SELECT policy for this role, or claude/credit-awards-058 migration not applied)")
         elif not full:
             snap["awards_last_hour"] = None   # (a partial view undercounts)
             note("award_log_incomplete", "this login does not see every row of the award log")

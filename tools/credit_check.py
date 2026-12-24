@@ -44,8 +44,8 @@ The check (Julian's SQL, CHECK_SQL below; real_credits = those award rows, NOTHI
   --mode shadow (OMA_ACCEPT_CREDIT "0": nothing is credited at acceptance) checks the same rows against the REAL awards
   only (the receipt landing the normal way gives the award it would have had at acceptance): a would-credit receipt
   that never got its award (rejected, refused later, still owed) can never pass.
-  The awards come from the award log (public.oma_credit_awards, defined in supabase/pending-review/041_credit_awards.sql
-  (+ 042_credit_check_role.sql) on branch credit-awards-041-r4, commit 2624562, of julianibarz/open-math-agents — not
+  The awards come from the award log (public.oma_credit_awards, defined in supabase/pending-review/058_credit_awards.sql
+  (+ 059_credit_check_role.sql) on branch claude/credit-awards-058, commit 3f832e2, of julianibarz/open-math-agents — not
   merged to main yet; main's supabase/migrations/041_account_mail.sql is unrelated; append-only, one row per award event,
   a skipped double included). Without it (awards-sql --from tables: the current rows of oma_solutions, oma_reductions,
   oma_events) a double reduction and a withdrawn award cannot be seen, so the result never passes (exit 3).
@@ -586,8 +586,8 @@ AWARD_LOG_FULL_VIEW = f"""(SELECT c.relkind IN ('r', 'p') AND (
 def awards_sql(paths, source="log", since=None):
     """One read-only SELECT over the credit store's award rows, for the problems of these paths (and, when `since` is
     provided, every problem/reduction with a non-shorter award created at or after `since`) in Supabase Postgres.
-    source 'log': the award log (public.oma_credit_awards, defined in supabase/pending-review/041_credit_awards.sql
-    (+ 042_credit_check_role.sql) on branch credit-awards-041-r4, commit 2624562, of julianibarz/open-math-agents — not
+    source 'log': the award log (public.oma_credit_awards, defined in supabase/pending-review/058_credit_awards.sql
+    (+ 059_credit_check_role.sql) on branch claude/credit-awards-058, commit 3f832e2, of julianibarz/open-math-agents — not
     merged to main yet; main's supabase/migrations/041_account_mail.sql is unrelated), every award event, a skipped
     double and a withdrawn award included, plus one marker row (source 'origin', problem_id 'log') saying the export
     came from the log. 'tables': the award tables' current rows (no marker: such a result never passes).
@@ -833,7 +833,7 @@ def main(argv=None):
             p.add_argument("--d1-sqlite")
         if name == "awards-sql":
             p.add_argument("--from", dest="source", choices=["log", "tables"], default="log",
-                           help="log: the award log (public.oma_credit_awards, branch credit-awards-041-r4, not on main yet); tables: the award tables (never passes)")
+                           help="log: the award log (public.oma_credit_awards, branch claude/credit-awards-058, not on main yet); tables: the award tables (never passes)")
         if name == "check":
             p.add_argument("--mode", choices=["live", "shadow"], required=True)
             p.add_argument("--awards", required=True, help="the awards-sql result: CSV with a header, or a JSON array")
@@ -877,7 +877,7 @@ def _run(a):
     n_p = len(rows) - n_r
     empty = n_r == 0
     verdict = ("NOT credited exactly once" if bad else "NOT settled: pending rows (run again later)" if pend
-               else "NOT proven: the awards are not from the award log (public.oma_credit_awards, branch credit-awards-041-r4)" if not from_log
+               else "NOT proven: the awards are not from the award log (public.oma_credit_awards, branch claude/credit-awards-058)" if not from_log
                else "NOT proven: no expected receipt in the window" if empty else "clean")
     print(f"credit_check ({a.mode}, since {a.since}): {n_r} receipt rows, {n_p} path rows, {len(bad)} bad, {len(pend)} pending,"
           f" award log {'yes' if from_log else 'NO'}: {verdict}", file=sys.stderr)
