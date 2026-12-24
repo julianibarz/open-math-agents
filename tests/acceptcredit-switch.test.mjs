@@ -19,14 +19,21 @@ const STUBS = {
     export const verdict2 = args => globalThis.__creditFixture.creditSink(args);
     export const logEvent = async () => ({ok:true});
     export const registerReduction = async () => {throw Error('unexpected reduction');};
-    export const getStepsStrict = async () => [];`,
+    export const getStepsStrict = async () => [];
+    export const deskCall = async () => null, deskAside = async () => null, getLeaderboard2 = async () => [],
+      getLeaderboardRead = async () => ({ok:true, value:[]}), getProfileRead = async () => ({ok:true, value:null}),
+      getSolvedWhole = async () => [];`,
   "@/lib/team": "export const creditCandidates = async () => []; export const verdict3 = async () => {throw Error('unexpected team credit');};",
   "@/lib/stepinfo": "export const reductionFile = async () => null;",
   "@/lib/deskoffline": "export const dbDown = () => false;",
-  "@/lib/site": 'export const REPO = "o/r", SITE = "https://site.test";',
+  "@/lib/site": 'export const REPO = "o/r", REPO_URL = "https://github.com/o/r", SITE = "https://site.test";',
   "next/server": "export const NextResponse = {json: (b, init) => Response.json(b, init)};",
-  "@/lib/submissions": "export const getPrList = async () => null;",
-  "@/lib/edgecache": "export const cachedJSON = async (_k, _t, f) => f();",
+  "@/lib/submissions": "export const getPrList = async () => null; export const submissionsOf = async () => ({items:[], ledgerAvailable:true});",
+  "@/lib/otherprs": "export const othersOf = async () => ({rows:[]});",
+  "@/lib/pending-snapshot": "export const readSnapshot = async () => null;",
+  "@/lib/pendingprs": "export const PENDING_KEY = 'pending:v1', pendingKv = () => null;",
+  "@/lib/tokenenv": "export const publicTokens = () => ({});",
+  "@/lib/edgecache": "export const cachedJSON = async (_k, _t, f) => f(), edgeCache = () => null, inBackground = () => {}, joinFlight = () => null, jsonCacheRequest = k => new Request('https://site.test/' + k);",
   "@/lib/submitenv": `export const submitStore = () => globalThis.__creditFixture.store;
     export const submitLive = async () => true; export const submitLiveStrict = submitLive;
     export const submitRestoreGuard = async () => ({closed:false, checkpoint:null});
@@ -60,6 +67,8 @@ const { ledgerStatusEnv } = await import("../lib/ledgerstatusenv.ts");
 const { d1CreditBatch, DESK_D1_SCHEMA } = await import("../lib/deskd1.ts");
 const { applyProfileSlice } = await import("../lib/ledgercore.ts");
 const { takenView } = await import("../lib/taken-core.ts");
+const { acceptedMessage, CREDITED_ACCEPT_SQL, CREDITED_MIRROR_SQL } = await import("../lib/mailcore.ts");
+const { HOURS_ACCEPT_SQL, HOURS_MIRROR_SQL, MINE_ACCEPT_SQL, MINE_MIRROR_SQL, siteMine } = await import("../lib/work.ts");
 const verdictRoute = await import("../app/api/verdict/route.ts");
 const queueRoute = await import("../app/api/queue/route.ts");
 const receiptRoute = await import("../app/r/[seq]/route.ts");
@@ -489,4 +498,89 @@ test(`provisional same-path receipts pay only the first landing: ${order}`, asyn
   assert.equal(awards.length, 1, "distinct receipt URLs cannot both reach the points service");
   assert.deepEqual(await owed(), []);
   assert.equal(f.profile().points, 19);
+});
+
+test("disabling FINAL (1 -> 0) never double-pays a pending provisional row after another receipt landed the path", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[6], true);
+  assert.equal((await f.accept()).body.results[0].credited, false);
+  const id1 = mirrorAcceptances(f.db, [1]);
+  // Ordinary receipt r2 lands the same bytes at the same path and earns credit before r1 mirrors.
+  f.db.exec(`INSERT INTO sub_receipts SELECT 2, received_at, 'bob', path, git_blob, sha256, submission,
+    sig_digest, prev_hash, entry_hash FROM sub_receipts WHERE seq = 1`);
+  f.db.prepare("INSERT INTO sub_queue (seq, submission, state, claim, claim_until, landed_sha, landed_at, credit, updated_at) VALUES (2, 'sub1', 'landed', NULL, NULL, ?, ?, 'owed', ?)")
+    .run(MIRROR, LANDED, LANDED);
+  t.mock.timers.setTime(Date.parse(LANDED));
+  const awards = [], creditSink = f.creditSink;
+  f.creditSink = args => {awards.push(args); return creditSink(args);};
+  const r2v = await verdictRoute.POST(new Request("https://site.test/api/verdict", {
+    method:"POST", body:JSON.stringify({receipt:2, oidc:"batch", mergeSha:MIRROR}),
+  }));
+  assert.equal(r2v.status, 200);
+  assert.equal((await queue("credit", {results:[{seq:2, credit:"ok"}]})).body.updated, 1);
+  assert.equal(awards.length, 1);
+  // Operator switches OMA_ACCEPT_CREDIT_FINAL from 1 -> 0 (keeping OMA_ACCEPT_CREDIT=1).
+  globalThis.__creditEnv.OMA_ACCEPT_CREDIT_FINAL = "0";
+  f.store = (await import(`../lib/submitenv.ts?credit-switch=${++storeModule}`)).submitStore();
+  assert.equal(acceptCreditAtAcceptance(), true);
+  // mirror_pending still marks r1 credited: false (persisted provenance).
+  const pending = await queue("mirror_pending");
+  assert.equal(pending.body.creditFinal, false);
+  assert.deepEqual(pending.body.files.map(x => [x.seq, x.credited]), [[1, false]]);
+  // Even if an older caller reports mirrored { already: true } on provisional r1 with FINAL off, unowned still blocks payment.
+  // Also seed a stale unpaid provisional label to verify duplicate cleanup runs unconditionally.
+  f.db.prepare("UPDATE sub_queue SET credit = 'owed' WHERE seq = 1").run();
+  assert.equal((await queue("mirrored", {seqs:[1], acceptances:id1, mirror_sha:MIRROR, mergedAt:LANDED, already:true})).body.updated, 1);
+  assert.deepEqual({...f.db.prepare("SELECT credit, landed_at, landed_sha FROM sub_queue WHERE seq = 1").get()},
+    {credit:null, landed_at:null, landed_sha:null});
+  assert.equal(f.db.prepare("SELECT credited_at FROM sub_accept WHERE seq = 1").get().credited_at, null);
+  assert.deepEqual(await owed(), []);
+  assert.deepEqual((await verdict(MIRROR)).body, {ok:true, already_credited:true});
+  assert.equal(awards.length, 1, "provisional r1 must never pay a second solve when FINAL is switched off");
+});
+
+test("FINAL-off requeue of a leftover provisional row clears sub_accept_double and would_credit", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[6], true);
+  await f.accept();
+  const id1 = mirrorAcceptances(f.db, [1]);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM sub_accept_double WHERE seq = 1").get().n, 1);
+  globalThis.__creditEnv.OMA_ACCEPT_CREDIT_FINAL = "0";
+  f.store = (await import(`../lib/submitenv.ts?credit-switch=${++storeModule}`)).submitStore();
+  assert.equal((await queue("mirror_requeue", {seqs:[1], acceptances:id1, reason:"already_proved:main"})).body.updated, 1);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM sub_accept_double WHERE seq = 1").get().n, 0);
+  assert.deepEqual({...f.db.prepare("SELECT would_credit, would_credit_sans_ledger FROM sub_accept WHERE seq = 1").get()},
+    {would_credit:0, would_credit_sans_ledger:0});
+});
+
+test("FINAL-off mail and work queries include unmirrored at-acceptance credits and exclude provisional rows", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[3], true);
+  await f.accept();
+  await pay(ENV); // seq 1: credited at acceptance (credit='ok', landed_at=ACCEPTED, mirror_state='pending')
+  // Add a surviving provisional row seq 2 (credit=NULL, landed_at=NULL, mirror_state='pending')
+  f.db.prepare("INSERT INTO sub_receipts VALUES (2, ?, 'alice', 'proofs/prov.lean', ?, ?, 'sub1', 'd', 'p', 'h')")
+    .run(RECEIVED, "f".repeat(40), "9".repeat(64));
+  f.db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (2, 'sub1', 'accepted', ?)").run(ACCEPTED);
+  f.db.prepare(`INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state)
+    VALUES (2, 'proofs/prov.lean', ?, ?, ?, 1, 1, 'pending')`).run("9".repeat(64), ACCEPTED, ACCEPTED);
+  // Mail query: CREDITED_ACCEPT_SQL includes seq 1 (on_main=0) and excludes provisional seq 2; CREDITED_MIRROR_SQL holds both.
+  const mailArgs = ["alice", "2026-10-01T00:00:00.000Z", RECEIVED, RECEIVED, 0];
+  assert.deepEqual(f.db.prepare(CREDITED_ACCEPT_SQL).all(...mailArgs).map(r => [r.seq, r.on_main]), [[1, 0]]);
+  assert.deepEqual(f.db.prepare(CREDITED_MIRROR_SQL).all(...mailArgs).map(r => r.seq), []);
+  const baseMsg = acceptedMessage({base:"https://site.test", handle:"alice", total:1, items:[{id:"a", onMain:false}], token:"t"});
+  assert.match(baseMsg.text, /will be copied to the public repository, and is credited to @alice\./);
+  assert.match(baseMsg.text, /which can be zero/);
+  const finalMsg = acceptedMessage({base:"https://site.test", handle:"alice", total:1, items:[{id:"a", onMain:false}], token:"t", creditFinal:true});
+  assert.match(finalMsg.text, /checked, waiting to land/);
+  assert.doesNotMatch(finalMsg.text, /credited|copied/i);
+  // Work & hours queries: MINE_ACCEPT_SQL / HOURS_ACCEPT_SQL show seq 1 as landed and keep provisional seq 2 in waiting.
+  const mineAcc = siteMine(f.db.prepare(MINE_ACCEPT_SQL).all("alice"));
+  assert.deepEqual([mineAcc.counts.landed, mineAcc.counts.waiting], [1, 1]);
+  assert.deepEqual(mineAcc.landed.map(x => x.seq), [1]);
+  assert.deepEqual(mineAcc.waiting.map(x => [x.seq, x.mirrorPending]), [[2, true]]);
+  assert.deepEqual(f.db.prepare(HOURS_ACCEPT_SQL).all(RECEIVED).map(r => [r.k, r.n]), [["l", 1]]);
+  const mineMir = siteMine(f.db.prepare(MINE_MIRROR_SQL).all("alice"));
+  assert.deepEqual([mineMir.counts.landed, mineMir.counts.waiting], [0, 2]);
+  assert.deepEqual(f.db.prepare(HOURS_MIRROR_SQL).all(RECEIVED), []);
 });

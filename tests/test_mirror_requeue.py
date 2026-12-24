@@ -57,7 +57,7 @@ class MirrorRequeueMock(unittest.TestCase):
                     acceptance=acceptance if acceptance is not None else {**self.identity, "seq": seq, "hzSeq": seq},
                     receipt=dict(record=json.dumps(record), sig=sig, key_id="key-a"))
 
-    def run_rows(self, rows):
+    def run_rows(self, rows, *, credit_final=1):
         """Run production row validation/report construction, then replay requests through the real mock handler."""
         (self.site / "mirror.rows").write_text("".join(json.dumps(r) + "\n" for r in rows))
         (self.site / "mirror_pending.json").write_text(json.dumps(rows))
@@ -69,7 +69,7 @@ class MirrorRequeueMock(unittest.TestCase):
         functions += source[source.index("drop_done() {"):source.index("landed() {")]
         script = f"""set -euo pipefail
 BC={shlex.quote(str(self.site))}; G=(git -C {shlex.quote(str(repo))})
-GOT={len(rows)}; MORE=0; REPORT_FAILED=0; KILL_STOP=0; CREDIT_FINAL=1
+GOT={len(rows)}; MORE=0; REPORT_FAILED=0; KILL_STOP=0; CREDIT_FINAL={credit_final}
 SUB_RE='^(proofs|reductions|statements)/[A-Za-z0-9_.-]+[.]lean$'
 SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ACCEPTANCE=(); EXPIRES=(); CREDITED=(); HELD=(); ADD=(); ALREADY=(); CONFLICT=()
 declare -A SKIP_ID=() ROW_HOLD=() RECOVERED=() RECOVERY_UNKNOWN=() REQUEUED=()
@@ -119,6 +119,17 @@ mirror() {{ receipt_holds; drop_done; (( ${{#SEQ[@]}} == 0 )) || printf '%s\\n' 
         result, bodies = self.run_rows([row])
         self.assertEqual(result.stdout, "")
         self.assertEqual(bodies[0]["acceptances"], [row["acceptance"]])
+
+    def test_tristate_credited_keeps_provisional_rows_requeueing_when_credit_final_is_off(self):
+        prov = {**self.row(1, sig=""), "credited": False}
+        cred = {**self.row(2, sig=""), "credited": True}
+        absent = self.row(3, sig="")
+        result, bodies = self.run_rows([prov, cred, absent], credit_final=0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(bodies, [dict(action="mirror_requeue", seqs=[1], acceptances=[prov["acceptance"]],
+                                     reason="receipt_mismatch")])
+        self.assertIn("receipt 2 (proofs/p2.lean): receipt_mismatch: left pending", result.stderr)
+        self.assertIn("receipt 3 (proofs/p3.lean): receipt_mismatch: left pending", result.stderr)
 
     def test_requeue_identity_replay_and_new_acceptance(self):
         for field in ({"claim": "other"}, {"hzKeyId": "other"}, {"hzSeq": 48}, {"acceptedAt": "later"}):

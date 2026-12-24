@@ -317,13 +317,14 @@ class H(BaseHTTPRequestHandler):
                           key=lambda r: r["seq"] if isinstance(r, dict) else 0)
             lim = max(1, int(b.get("limit") or 100))
             out, more, blocked = [], len(rows) > lim, None
+            credit_final = not os.path.exists(os.path.join(D, "mirror_credit_final_off"))
             for r in rows[:lim]:
                 if isinstance(r, dict) and (r["seq"] in unreadable or r.get("unreadable") is True):
                     more = True
                     blocked = {"seq": r["seq"], "acceptance": r.get("acceptance")}
                     break
-                out.append({**r, "credited": bool(r.get("credited", False))} if isinstance(r, dict) else r)
-            resp = {"ok": True, "creditFinal": not os.path.exists(os.path.join(D, "mirror_credit_final_off")), "files": out, "parked": len(parked_set)}
+                out.append({**r, "credited": not credit_final} if isinstance(r, dict) and "credited" not in r else r)
+            resp = {"ok": True, "creditFinal": credit_final, "files": out, "parked": len(parked_set)}
             if more: resp["more"] = True
             if blocked is not None: resp["blocked"] = blocked
             return self.send(200, resp)

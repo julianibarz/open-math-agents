@@ -18,19 +18,27 @@ WITH cur AS (SELECT load_gen FROM main_sync WHERE k = 1),
 waiting AS (
   SELECT a.seq, a.path, a.accepted_at, 'waiting' AS basis, q.state AS qstate, a.mirror_state
   FROM sub_accept a LEFT JOIN sub_queue q ON q.seq = a.seq
-  WHERE (q.state = 'accepted' OR a.mirror_state = 'pending') AND COALESCE(a.mirror_state, '') != 'done'),
+  WHERE (q.state = 'accepted' OR a.mirror_state = 'pending') AND COALESCE(a.mirror_state, '') != 'done'
+    AND NOT (COALESCE(q.state, '') = 'accepted' AND COALESCE(q.credit, '') IN ('owed', 'held', 'withheld', 'ok') AND q.landed_at IS NOT NULL)),
 acc AS (
   SELECT a.seq, a.path, r.git_blob AS blob, a.mirror_state, a.mirror_sha, a.outcome, q.state AS qstate,
-    CASE WHEN a.mirror_state = 'done' THEN 'live' ELSE 'shadow' END AS basis,
+    CASE WHEN a.mirror_state = 'done'
+      OR (COALESCE(q.state, '') = 'accepted' AND COALESCE(q.credit, '') IN ('owed', 'held', 'withheld', 'ok') AND q.landed_at IS NOT NULL)
+      THEN 'live' ELSE 'shadow' END AS basis,
     CASE WHEN a.mirror_state = 'done' THEN COALESCE(a.mirror_at, q.landed_at, a.accepted_at)
+      WHEN COALESCE(q.state, '') = 'accepted' AND COALESCE(q.credit, '') IN ('owed', 'held', 'withheld', 'ok') AND q.landed_at IS NOT NULL
+        THEN q.landed_at
       ELSE COALESCE(d.credit_at, a.accepted_at) END AS credit_at
   FROM sub_accept a JOIN sub_receipts r ON r.seq = a.seq LEFT JOIN sub_queue q ON q.seq = a.seq
     LEFT JOIN sub_accept_double d ON d.seq = a.seq
-  WHERE a.mirror_state = 'done' OR (a.mirror_state IS NULL AND COALESCE(q.state, '') != 'accepted' AND d.seq IS NOT NULL)),
+  WHERE a.mirror_state = 'done'
+    OR (COALESCE(q.state, '') = 'accepted' AND COALESCE(q.credit, '') IN ('owed', 'held', 'withheld', 'ok') AND q.landed_at IS NOT NULL)
+    OR (a.mirror_state IS NULL AND COALESCE(q.state, '') != 'accepted' AND d.seq IS NOT NULL)),
 cred AS (
   SELECT r.path, 'receipt:' || r.seq AS ident FROM sub_receipts r JOIN sub_queue q ON q.seq = r.seq
     WHERE r.path IN (SELECT path FROM acc)
-      AND ((q.state = 'accepted' AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.mirror_state = 'done'))
+      AND ((q.state = 'accepted' AND (EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.mirror_state = 'done')
+            OR (COALESCE(q.credit, '') IN ('owed', 'held', 'withheld', 'ok') AND q.landed_at IS NOT NULL)))
         OR (q.state = 'landed' AND q.credit IN ('owed', 'held', 'withheld', 'ok')))
   UNION ALL
   SELECT path, 'receipt:' || seq FROM acc WHERE basis = 'shadow'
@@ -71,7 +79,8 @@ SELECT 'landing_other_bytes', acc.path, acc.seq, acc.basis, acc.credit_at,
     'receipt ' || o.seq || ' (' || q.state || ') has ' || o.git_blob || ', accepted ' || acc.blob
   FROM acc JOIN sub_receipts o ON o.path = acc.path AND o.seq != acc.seq
     JOIN sub_queue q ON q.seq = o.seq
-      AND (q.state = 'landed' OR (q.state = 'accepted' AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.mirror_state = 'done')))
+      AND (q.state = 'landed' OR (q.state = 'accepted' AND (EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.mirror_state = 'done')
+        OR (COALESCE(q.credit, '') IN ('owed', 'held', 'withheld', 'ok') AND q.landed_at IS NOT NULL))))
     WHERE o.git_blob IS NOT acc.blob
 -- @check external_same_bytes
 -- a landing of the same bytes by someone else: a merged pull request, or another receipt landed or credited.
@@ -88,7 +97,8 @@ SELECT 'external_same_bytes', acc.path, acc.seq, acc.basis, acc.credit_at,
       || ' the ' || CASE acc.basis WHEN 'live' THEN 'final credit' ELSE 'hypothetical credit' END || ')'
   FROM acc JOIN sub_receipts o ON o.path = acc.path AND o.seq != acc.seq AND o.git_blob = acc.blob
     JOIN sub_queue q ON q.seq = o.seq
-      AND (q.state = 'landed' OR (q.state = 'accepted' AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.mirror_state = 'done')))
+      AND (q.state = 'landed' OR (q.state = 'accepted' AND (EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.mirror_state = 'done')
+        OR (COALESCE(q.credit, '') IN ('owed', 'held', 'withheld', 'ok') AND q.landed_at IS NOT NULL))))
 -- @check stats
 -- what was audited (not a violation): the accepted rows per basis, the paths
 SELECT 'stats' AS kind, NULL AS path, NULL AS seq, basis, NULL AS at, COUNT(*) || ' rows, ' || COUNT(DISTINCT path) || ' paths' AS detail

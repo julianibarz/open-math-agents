@@ -780,9 +780,9 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
       [[ $code == 200 || $code == 404 ]] || die "cannot read the site's queue (filing order): tried again later" 4
     fi
     # (a site that is not live has no queue that lands anything: its receipts hold nothing back, whatever it lists.) The
-    # fifth column: "accepted" for a checked receipt waiting to land through the mirror
+    # fifth column: "accepted_pending" for a provisional checked receipt waiting to land, "accepted" for one already credited at acceptance
     jq -r 'if .live == false then empty else ((.earliest // {}) | to_entries[] | [.key, (.value.seq | tostring), .value.handle, .value.receivedAt,
-      (if .value.accepted == true then "accepted" else "" end)] | @tsv) end' "$BC/receipts.json" >> "$BC/receipts.tsv" ||
+      (if .value.accepted == true then (if .value.creditPending == true then "accepted_pending" else "accepted" end) else "" end)] | @tsv) end' "$BC/receipts.json" >> "$BC/receipts.tsv" ||
       die "the site's queue is unreadable (filing order): tried again later" 4
   }
   : > "$BC/receipts.tsv"
@@ -803,11 +803,16 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
       VERDICT[$i]=rejected; REASON[$i]="an earlier open pull request from another author (#$e_pr) is waiting with this problem: it goes first. Send this file again if that one is not merged"
       continue
     fi
-    # A pending acceptance holds this path until the mirror lands it or releases it.
-    r_seq=$(awk -F'\t' -v p="$p" '$1 == p && $5 == "accepted" { print $2; exit }' "$BC/receipts.tsv") || r_seq=""
+    # A pending acceptance holds this path until the mirror lands it or releases it (provisional: defer; credited at acceptance: reject).
+    r_seq=""; r_acc=""
+    read -r r_seq r_acc < <(awk -F'\t' -v p="$p" '$1 == p && ($5 == "accepted_pending" || $5 == "accepted") { print $2, $5; exit }' "$BC/receipts.tsv") || true
     if [[ $r_seq =~ ^[0-9]+$ ]]; then
-      VERDICT[$i]=defer; REASON[$i]="site receipt $r_seq is checked, waiting to land; resend this file if that receipt does not land"
-      unset r_seq; continue
+      if [[ $r_acc == accepted_pending ]]; then
+        VERDICT[$i]=defer; REASON[$i]="site receipt $r_seq is checked, waiting to land; resend this file if that receipt does not land"
+      else
+        VERDICT[$i]=rejected; REASON[$i]="an accepted site submission (receipt $r_seq) has this file: it is waiting to be mirrored to main"
+      fi
+      unset r_seq r_acc; continue
     fi
     read -r r_seq r_at < <(awk -F'\t' -v p="$p" -v me="$me" '$1 == p && tolower($3) != me { print $2, $4; exit }' "$BC/receipts.tsv") || true
     if [[ ${r_seq:-} =~ ^[0-9]+$ ]] && r_t=$(date -u -d "$r_at" +%s 2>/dev/null) && (( r_t < opened )); then

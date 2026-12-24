@@ -217,3 +217,46 @@ for s in ["WITH x AS (SELECT 1) SELECT 1; DELETE FROM sub_queue", "UPDATE sub_qu
   assert.equal(g.status, 0, g.stderr);
   assert.equal(g.stdout, "");
 });
+
+test("FINAL-off unmirrored at-acceptance credits are audited as live credit while provisional rows remain waiting", async () => {
+  const file = await fixture((f) => {
+    // Seq 30: unmirrored at-acceptance credit ('ok', landed_at=OLD) colliding with merged PR (other bytes).
+    f.receipt(30, "proofs/off_pr.lean", B("3"), "accepted", { credit: "ok", landedAt: OLD });
+    f.accept(30, "proofs/off_pr.lean", B("3"), { live: true, mirror: "pending", at: OLD });
+    f.pr("proofs/off_pr.lean", 101, B("9"));
+    f.main("proofs/off_pr.lean", B("9"));
+    // Seq 31: unmirrored at-acceptance credit ('owed', landed_at=OLD) colliding with another landed receipt (same bytes).
+    f.receipt(31, "proofs/off_same.lean", B("4"), "accepted", { credit: "owed", landedAt: OLD });
+    f.accept(31, "proofs/off_same.lean", B("4"), { live: true, mirror: "pending", at: OLD });
+    f.receipt(32, "proofs/off_same.lean", B("4"), "landed", { credit: "ok", landedAt: LATER });
+    f.main("proofs/off_same.lean", B("4"));
+    // Seq 33: unmirrored at-acceptance credit past grace period, absent from main -> accepted_no_landing violation.
+    f.receipt(33, "proofs/off_stale.lean", B("5"), "accepted", { credit: "ok", landedAt: OLD });
+    f.accept(33, "proofs/off_stale.lean", B("5"), { live: true, mirror: "pending", at: OLD });
+    // Seq 34: recent unmirrored at-acceptance credit -> pending as accepted_no_landing (not waiting_to_land).
+    f.receipt(34, "proofs/off_recent.lean", B("6"), "accepted", { credit: "ok", landedAt: RECENT });
+    f.accept(34, "proofs/off_recent.lean", B("6"), { live: true, mirror: "pending", at: RECENT });
+    // Seq 35: provisional pending row (credit=NULL, landed_at=NULL) alongside a merged PR -> stays in waiting, no violation.
+    f.receipt(35, "proofs/prov_wait.lean", B("7"), "accepted");
+    f.accept(35, "proofs/prov_wait.lean", B("7"), { live: true, mirror: "pending", at: OLD });
+    f.pr("proofs/prov_wait.lean", 102, B("7"));
+    f.main("proofs/prov_wait.lean", B("7"));
+  });
+  const r = run(["--sqlite", file]);
+  assert.equal(r.code, 1);
+  assert.equal(r.out.ok, false);
+  const v = flags(r.out);
+  assert.ok(v.some(([k, p]) => k === "multi_credit" && p === "proofs/off_pr.lean"), JSON.stringify(v));
+  assert.ok(v.some(([k, p, s]) => k === "landing_other_bytes" && p === "proofs/off_pr.lean" && s === 30), JSON.stringify(v));
+  assert.ok(v.some(([k, p, s]) => k === "accepted_no_landing" && p === "proofs/off_pr.lean" && s === 30), JSON.stringify(v));
+  assert.ok(v.some(([k, p]) => k === "multi_credit" && p === "proofs/off_same.lean"), JSON.stringify(v));
+  assert.ok(v.some(([k, p, s]) => k === "external_same_bytes" && p === "proofs/off_same.lean" && s === 31), JSON.stringify(v));
+  assert.ok(v.some(([k, p, s]) => k === "accepted_no_landing" && p === "proofs/off_stale.lean" && s === 33), JSON.stringify(v));
+  assert.ok(!v.some(([, p]) => p === "proofs/prov_wait.lean" || p === "proofs/off_recent.lean"), JSON.stringify(v));
+  assert.deepEqual(r.out.pending.map((x) => [x.kind, x.seq, x.basis]), [
+    ["accepted_no_landing", 34, "live"],
+    ["waiting_to_land", 35, "waiting"],
+  ]);
+  assert.equal(r.out.stats.live, "5 rows, 5 paths");
+  assert.equal(r.out.stats.waiting, "1 rows, 1 paths");
+});

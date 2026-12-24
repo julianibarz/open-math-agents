@@ -281,11 +281,14 @@ GROUP=(" 40 "); mirror_prereq_same 0 statements/other.lean "$LANDING"; echo $?
         source = (ROOT / "tools/batch_pr.sh").read_text()
         start = source.index('    if [[ $r_seq =~ ^[0-9]+$ ]]; then')
         branch = source[start:source.index("    read -r r_seq r_at", start)]
-        script = 'i=0; r_seq=40; VERDICT=(); REASON=(); for _ in once; do\n' + branch + '\ndone\nprintf "%s|%s" "${VERDICT[0]}" "${REASON[0]}"'
+        script = 'i=0; r_seq=40; r_acc=accepted_pending; VERDICT=(); REASON=(); for _ in once; do\n' + branch + '\ndone\nprintf "%s|%s" "${VERDICT[0]}" "${REASON[0]}"'
         result = subprocess.run(["bash"], input=script, text=True, capture_output=True, check=True)
         self.assertTrue(result.stdout.startswith("defer|"))
         self.assertIn("checked, waiting to land", result.stdout)
         self.assertNotRegex(result.stdout, r"credited|final")
+        script_base = 'i=0; r_seq=40; r_acc=accepted; VERDICT=(); REASON=(); for _ in once; do\n' + branch + '\ndone\nprintf "%s|%s" "${VERDICT[0]}" "${REASON[0]}"'
+        result_base = subprocess.run(["bash"], input=script_base, text=True, capture_output=True, check=True)
+        self.assertTrue(result_base.stdout.startswith("rejected|"))
         for file, start_text, end_text in (
             ("tools/batch_pr.sh", "    elif (( PUSH_FAILED && RESERVE_HELD )); then", "    elif (( PUSH_FAILED )); then"),
             ("tools/verdict_one.sh", "      elif [[ $SITE_RECEIPT == accepted", "      elif [[ $SITE_RECEIPT == earlier"),

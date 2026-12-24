@@ -9,11 +9,11 @@ import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
-const T = globalThis.__work = { calls: [], session: null, down: new Set(), db: null, bio: null, board: null, desk: null, kv: null, colo: null, take: () => 0 };
+const T = globalThis.__work = { calls: [], session: null, down: new Set(), db: null, bio: null, board: null, desk: null, kv: null, colo: null, env: {}, take: () => 0 };
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const STUBS = {
   "server-only": "export {};",
-  "cloudflare:workers": "export const env = { get SUBMISSIONS() { return globalThis.__work.db; }, get BIO_DESK_DB() { return globalThis.__work.bio; }, get DESK_KV() { return globalThis.__work.kv; } };",
+  "cloudflare:workers": "export const env = { get SUBMISSIONS() { return globalThis.__work.db; }, get BIO_DESK_DB() { return globalThis.__work.bio; }, get DESK_KV() { return globalThis.__work.kv; }, get OMA_ACCEPT_CREDIT() { return globalThis.__work.env?.OMA_ACCEPT_CREDIT; }, get OMA_ACCEPT_CREDIT_FINAL() { return globalThis.__work.env?.OMA_ACCEPT_CREDIT_FINAL; } };",
   // (joinFlight is the real one)
   "@/lib/edgecache": "export { joinFlight } from '" + new URL("../lib/edgecache.ts", import.meta.url).href + "'; export const cachedJSON = (k, ttl, f) => { globalThis.__work.calls.push(['cache', k]); return f(); }; export const inBackground = () => {}; export const edgeCache = () => globalThis.__work.colo; export const jsonCacheRequest = (k) => new Request('https://lefttosolve.com/__json_cache/' + encodeURIComponent(k));",
   "@/lib/db": `const T = globalThis.__work;
@@ -894,4 +894,41 @@ test("accepted site files wait without credit until the durable mirror latch, in
   assert.equal(queued.credit, undefined);
   assert.equal(queued.reason, "mirror requeued");
   assert.match(read("components/WorkView.tsx"), /f\.mirrorPending \? <span className="queue-note">Checked, waiting to land/);
+});
+
+test("FINAL-off (OMA_ACCEPT_CREDIT=1, OMA_ACCEPT_CREDIT_FINAL=0) shows unmirrored at-acceptance credits as landed while keeping provisional rows waiting", async () => {
+  reset();
+  const d = site();
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  // Seq 700: unmirrored at-acceptance credit (credit='ok', landed_at set) -> landed
+  d.prepare("INSERT INTO sub_submissions VALUES ('acc700', 'ann', '2026-12-20T00:00:00Z')").run();
+  d.prepare("INSERT INTO sub_queue VALUES (700, 'acc700', 'accepted', 'ok', NULL, ?, ?)").run(at, at);
+  d.prepare("INSERT INTO sub_receipts(seq, path) VALUES (700, 'proofs/acc700.lean')").run();
+  // Seq 701: unmirrored at-acceptance credit (credit='held', landed_at set) -> landed + counts.held
+  d.prepare("INSERT INTO sub_submissions VALUES ('acc701', 'ann', '2026-12-20T00:00:00Z')").run();
+  d.prepare("INSERT INTO sub_queue VALUES (701, 'acc701', 'accepted', 'held', NULL, ?, ?)").run(at, at);
+  d.prepare("INSERT INTO sub_receipts(seq, path) VALUES (701, 'proofs/acc701.lean')").run();
+  // Seq 702: surviving provisional row (credit=NULL, landed_at=NULL) -> stays waiting with mirrorPending: true
+  d.prepare("INSERT INTO sub_submissions VALUES ('acc702', 'ann', '2026-12-20T00:00:00Z')").run();
+  d.prepare("INSERT INTO sub_queue VALUES (702, 'acc702', 'accepted', NULL, NULL, NULL, ?)").run(at);
+  d.prepare("INSERT INTO sub_receipts(seq, path) VALUES (702, 'proofs/acc702.lean')").run();
+  d.exec("CREATE TABLE sub_accept(seq INTEGER PRIMARY KEY, mirror_state TEXT, mirror_sha TEXT)");
+  for (const seq of [700, 701, 702]) d.prepare("INSERT INTO sub_accept VALUES (?, 'pending', NULL)").run(seq);
+  T.env = { OMA_ACCEPT_CREDIT: "1", OMA_ACCEPT_CREDIT_FINAL: "0" };
+  try {
+    const w = await W.readWork("ann", "accept-off");
+    assert.equal(w.mine.ok, true);
+    assert.deepEqual([w.mine.value.counts.landed, w.mine.value.counts.waiting, w.mine.value.counts.held], [5, 3, 2]);
+    assert.deepEqual(w.mine.value.landed.filter((f) => f.seq >= 700).map((f) => [f.seq, f.credit]), [[701, "held"], [700, "ok"]]);
+    assert.deepEqual(w.mine.value.waiting.filter((f) => f.seq >= 700).map((f) => [f.seq, f.mirrorPending]), [[702, true]]);
+    assert.equal(w.hours.ok, true);
+    assert.equal(w.hours.value.reduce((n, h) => n + h.landed, 0), 2);
+    d.exec("CREATE INDEX sub_queue_landed_at ON sub_queue(landed_at) WHERE state IN ('landed', 'accepted')");
+    const hoursPlan = d.prepare(`EXPLAIN QUERY PLAN ${W.HOURS_ACCEPT_SQL}`).all("2026-12-21").map((r) => r.detail).join("\n");
+    assert.match(hoursPlan, /SEARCH q USING INDEX sub_queue_landed_at \(landed_at>\?\)/);
+    const minePlan = d.prepare(`EXPLAIN QUERY PLAN ${W.MINE_ACCEPT_SQL}`).all("ann").map((r) => r.detail).join("\n");
+    assert.doesNotMatch(minePlan, /SCAN (s|q|r)\b/);
+  } finally {
+    T.env = {};
+  }
 });

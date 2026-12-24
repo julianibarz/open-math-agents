@@ -1,7 +1,8 @@
 import "server-only";
 import { env } from "cloudflare:workers";
 import { deskAside, deskOnline, deskRpc } from "@/lib/db";
-import { CREDITED_PAGE, CREDITED_SQL, CREDITED_MIRROR_SQL, mergeCredited, mailConfig, mailer, sha256Hex, TOKEN, type Credited, type MailConfig, type Outgoing, type RemoveResult, type RunReport, type SaveResult, type Who } from "@/lib/mailcore";
+import { acceptCreditAtAcceptance } from "@/lib/acceptenv";
+import { CREDITED_ACCEPT_SQL, CREDITED_PAGE, CREDITED_SQL, CREDITED_MIRROR_SQL, mergeCredited, mailConfig, mailer, sha256Hex, TOKEN, type Credited, type MailConfig, type Outgoing, type RemoveResult, type RunReport, type SaveResult, type Who } from "@/lib/mailcore";
 
 /**
  * The site's emails, the Worker side: the settings, Cloudflare's EMAIL binding, the database (oma_api mail_*,
@@ -19,7 +20,7 @@ const bound = () => env as unknown as Bindings;
 export function mailSettings(): MailConfig {
   const c = mailConfig(env as unknown as Record<string, unknown>);
   const there = Boolean(bound().EMAIL) && deskOnline;
-  return { ...c, on: c.on && there, accepted: c.accepted && there && Boolean(bound().SUBMISSIONS) };
+  return { ...c, on: c.on && there, accepted: c.accepted && there && Boolean(bound().SUBMISSIONS), creditAtAcceptance: acceptCreditAtAcceptance() };
 }
 /** True when mail can really be sent. */
 export const mailReady = (): boolean => mailSettings().on;
@@ -99,7 +100,7 @@ const PAGES = 4;
 async function siteCredited(handle: string, since: string, cursor: string): Promise<{ items: Credited[]; more: boolean }> {
   const items: Credited[] = [], iso = (s: string) => new Date(s).toISOString(); // (the queue's own format: compared as text)
   const received = new Date(Date.parse(cursor) - 60 * 86400_000).toISOString();
-  let at = iso(cursor), seq = 0, sql = CREDITED_MIRROR_SQL;
+  let at = iso(cursor), seq = 0, sql = acceptCreditAtAcceptance() ? CREDITED_ACCEPT_SQL : CREDITED_MIRROR_SQL;
   for (let i = 0; i < PAGES; i++) {
     const read = () => bound().SUBMISSIONS!.prepare(sql).bind(handle, received, iso(since), at, seq).all<Row>();
     let results: Row[];

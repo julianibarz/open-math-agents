@@ -5,6 +5,8 @@ import { mirrorAcceptances } from "./mirror_identity.mjs";
 // Run: node --experimental-strip-types --no-warnings --test tests/acceptroute.test.mjs   (Node 22.15+, module.registerHooks)
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { D1SubmitStore } from "../lib/submitstore.ts";
@@ -632,4 +634,51 @@ test("mirror_pending exposes top-level creditFinal and per-file credited; ALREAD
   const [stOwed, owedBody] = await post({ action: "owed", oidc: "good" });
   assert.equal(stOwed, 200);
   assert.deepEqual(owedBody.files.map((f) => [f.seq, f.state]), [[5, "accepted"]]);
+});
+
+test("earliest view marks provisional accepts with creditPending and batch_pr.sh rejects credited accepts while deferring provisional ones", async () => {
+  const { db, dbx } = await setup({ creditFinal: false });
+  const { GET } = await import("../app/api/queue/route.ts");
+  for (const q of ACCEPT_SCHEMA) db.exec(q);
+  // Seq 5: credited at acceptance (credit='owed', landed_at set) -> no creditPending
+  db.prepare("UPDATE sub_queue SET state = 'accepted', claim = NULL, claim_until = NULL, credit = 'owed', landed_at = ? WHERE seq = 5").run(ISO(-60_000));
+  db.prepare(`INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state)
+    VALUES (5, 'proofs/a.lean', ?, ?, ?, 1, 1, 'pending')`).run("1".repeat(64), ISO(-60_000), ISO(-60_000));
+  // Seq 6: provisional acceptance (credit=NULL, landed_at=NULL) -> creditPending: true even with FINAL off
+  db.prepare("INSERT INTO sub_receipts VALUES (6, ?, 'alice', 'proofs/b.lean', ?, ?, 'sub1', 'd', 'p', 'h')").run(ISO(-30_000), "2".repeat(40), "2".repeat(64));
+  db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (6, 'sub1', 'accepted', ?)").run(ISO(-30_000));
+  db.prepare(`INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state)
+    VALUES (6, 'proofs/b.lean', ?, ?, ?, 1, 1, 'pending')`).run("2".repeat(64), ISO(-30_000), ISO(-30_000));
+  globalThis.__acc = acc(dbx, { credit: true, creditFinal: false });
+  globalThis.__hold = undefined;
+  const byView = await (await GET(new Request("https://x.y/api/queue?view=earliest&paths=proofs/a.lean,proofs/b.lean&by=bob"))).json();
+  assert.equal(byView.earliest["proofs/a.lean"].accepted, true);
+  assert.equal(byView.earliest["proofs/a.lean"].creditPending, undefined);
+  assert.equal(byView.earliest["proofs/b.lean"].accepted, true);
+  assert.equal(byView.earliest["proofs/b.lean"].creditPending, true);
+  const allView = await (await GET(new Request("https://x.y/api/queue?view=earliest&paths=proofs/a.lean,proofs/b.lean"))).json();
+  assert.equal(allView.earliest["proofs/a.lean"].creditPending, undefined);
+  assert.equal(allView.earliest["proofs/a.lean"].other.creditPending, undefined);
+  assert.equal(allView.earliest["proofs/b.lean"].creditPending, true);
+  assert.equal(allView.earliest["proofs/b.lean"].other.creditPending, true);
+  // Run batch_pr.sh's exact jq + awk + verdict selection against byView.
+  const src = readFileSync(new URL("../tools/batch_pr.sh", import.meta.url), "utf8");
+  const jqStart = src.indexOf("jq -r 'if .live == false");
+  const jqLine = src.slice(jqStart, src.indexOf("die \"the site's queue", jqStart)).replace(/\|\|\s*$/, "");
+  const chkStart = src.indexOf('    r_seq=""; r_acc=""');
+  const chkBlock = src.slice(chkStart, src.indexOf("    read -r r_seq r_at", chkStart));
+  const script = `set -euo pipefail
+BC=$(mktemp -d); trap 'rm -rf "$BC"' EXIT
+cat > "$BC/receipts.json"
+: > "$BC/receipts.tsv"
+${jqLine}
+PATHS=(proofs/a.lean proofs/b.lean); VERDICT=("" ""); REASON=("" "")
+for i in 0 1; do
+  p=\${PATHS[$i]}
+${chkBlock}
+done
+printf '%s\\t%s\\n%s\\t%s\\n' "\${VERDICT[0]}" "\${REASON[0]}" "\${VERDICT[1]}" "\${REASON[1]}"`;
+  const out = execFileSync("bash", ["-c", script], { input: JSON.stringify(byView), encoding: "utf8" }).trim().split("\n");
+  assert.ok(out[0].startsWith("rejected\t"), out[0]);
+  assert.ok(out[1].startsWith("defer\t") && out[1].includes("checked, waiting to land"), out[1]);
 });

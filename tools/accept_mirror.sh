@@ -217,7 +217,7 @@ mirror_history() {
   if [[ ${1:-} == --push ]]; then any_target=true; shift
   elif (( $# == 0 && ${#SENV[@]} )); then set -- "${SENV[@]}"; fi
   HISTORY_FILE="$BC/mirror.history/$LIVE.json"
-  wanted=$(printf '%s\n' "$@" | jq -Rsc 'split("\n")[:-1]') || return 2
+  wanted=$(printf '%s\n' "$@" | jq -Rsc 'split("\n")[:-1] | map(select(test("^[0-9a-f]{40}$")))') || return 2
   mkdir -p "$BC/mirror.history" || return 2
   [[ ! -f $BC/mirror.history/live ]] || read -r old < "$BC/mirror.history/live"
   if [[ ! -f $HISTORY_FILE && $old =~ ^[0-9a-f]{40}$ && $old != "$LIVE" && -f $BC/mirror.history/$old.json ]] && basis_compare "$old"; then
@@ -515,7 +515,7 @@ round_rows() {
           ($r.git_blob | s), (($r.snapshot_commit // $r.env_commit // .envCommit // .env_commit) | s), ($r.env_commit | s),
           (.sha256 | s), ((.gitBlob // .git_blob) | s),
           (((.acceptedAt // .accepted_at) | strings | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601? | floor | tostring) // ""),
-          ($r.prereqs | prereqs), (if .credited == true then "1" else "0" end), "END" ]
+          ($r.prereqs | prereqs), (if .credited == true then "1" elif .credited == false then "0" else "" end), "END" ]
       | map(gsub("[\u001f\n\r]"; " ")) | join("\u001f")
     ) catch "-"' "$BC/mirror.rows" > "$BC/mirror.fields" || { log "the rows could not be read: nothing mirrored"; return 1; }
   # (mirror.rows and mirror.fields line by line together: one row each, jq -c output holds no newline)
@@ -657,9 +657,10 @@ expiry_on_live() {
 }
 
 # Recovery precedes every receipt mismatch and every saved requeue retry.
-# Credit-final requeue routing applies only when CREDIT_FINAL==1 and CREDITED[$i]==0.
+# Per-row provenance governs provisional routing: credited == "0" is provisional,
+# credited == "1" is credited at acceptance, and absent "" falls back to CREDIT_FINAL == 1.
 receipt_holds() {
-  local i reason retry saved
+  local i reason retry saved skip_r
   local -A done=()
   for i in "${ALREADY[@]}"; do done[$i]=1; done
   for (( i=0; i<${#SEQ[@]}; i++ )); do
@@ -672,9 +673,17 @@ receipt_holds() {
         "$BC/mirror.already-proved.jsonl") || return 1
       if [[ -n $saved ]]; then reason=$saved; retry=retry; fi
     fi
+    if [[ -z $reason ]] && ! [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]] && [[ -s $BC/mirror.skip ]] && declare -F skip_reason >/dev/null; then
+      skip_r=$(skip_reason "${SEQ[$i]}" "${BLOB[$i]}")
+      if [[ $skip_r == mirror_conflict || $skip_r == mirror_conflict_pr_merged ]]; then
+        HELD+=("$i")
+        log "receipt ${SEQ[$i]} (${PATHS[$i]}): $skip_r: left pending"
+        continue
+      fi
+    fi
     [[ -n $reason ]] || continue
     HELD+=("$i")
-    if ! (( ${CREDIT_FINAL:-1} == 1 && ${CREDITED[$i]:-0} == 0 )) && [[ $reason == receipt_mismatch || $reason == mirror_conflict || $reason == mirror_conflict_pr_merged || $reason == pending_conflict ]]; then
+    if ! [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]] && [[ $reason == receipt_mismatch || $reason == mirror_conflict || $reason == mirror_conflict_pr_merged || $reason == pending_conflict ]]; then
       log "receipt ${SEQ[$i]} (${PATHS[$i]}): $reason: left pending"
       continue
     fi
@@ -693,9 +702,13 @@ declare -A RECOVERED=() RECOVERY_UNKNOWN=() REQUEUED=()
 recover_landings() {
   local i seq path sha c parent blob before meta author email committer cemail subject complete=0
   local -A wanted=() history=() checked=()
+  local -a history_targets=()
   RECOVERED=(); RECOVERY_UNKNOWN=()
-  for (( i=0; i<${#SEQ[@]}; i++ )); do wanted[${SEQ[$i]}]=$i; done
-  if ! mirror_history "${SENV[@]}"; then
+  for (( i=0; i<${#SEQ[@]}; i++ )); do
+    wanted[${SEQ[$i]}]=$i
+    [[ ${SENV[$i]:-} =~ ^[0-9a-f]{40}$ ]] && history_targets+=("${SENV[$i]}")
+  done
+  if ! mirror_history ${history_targets[@]+"${history_targets[@]}"}; then
     for (( i=0; i<${#SEQ[@]}; i++ )); do
       [[ ${SENV[$i]} == "$LIVE" ]] || RECOVERY_UNKNOWN[$i]=1
     done
@@ -772,9 +785,9 @@ plan_on_live() {
   done < <(for i in "${ALREADY[@]}"; do echo "${RECOVERED[$i]}"; done | sort -u)
   (( ! KILL_STOP && ! REPORT_FAILED )) || { C=""; rm -f "$idx"; return 0; }
   # With FINAL off or for rows already credited at acceptance, exact bytes already on main route to ALREADY
-  # (base A0 behavior), skipping basis/expiry/recheck requeues for them.
+  # (base A0 behavior), skipping basis/expiry/recheck requeues for them. Persisted credited: false stays provisional.
   for (( i=0; i<${#SEQ[@]}; i++ )); do
-    if ! (( ${CREDIT_FINAL:-1} == 1 && ${CREDITED[$i]:-0} == 0 )) && [[ -z ${RECOVERED[$i]:-} && -z ${ROW_HOLD[$i]:-} && ${MB[${PATHS[$i]}]:-} == "${BLOB[$i]}" ]]; then
+    if ! [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]] && [[ -z ${RECOVERED[$i]:-} && -z ${ROW_HOLD[$i]:-} && ${MB[${PATHS[$i]}]:-} == "${BLOB[$i]}" ]]; then
       ALREADY+=("$i")
     fi
   done
@@ -796,7 +809,7 @@ plan_on_live() {
     r=$(skip_reason "${SEQ[$i]}" "${BLOB[$i]}")
     if [[ -n $r ]]; then HELD+=("$i"); continue; fi
     if [[ -n ${bypath[${PATHS[$i]}]+x} ]]; then
-      if (( ${CREDIT_FINAL:-1} == 1 && ${CREDITED[$i]:-0} == 0 )) && [[ -z ${RECOVERY_UNKNOWN[$i]:-} ]]; then skip_note "${SEQ[$i]}" "${BLOB[$i]}" pending_conflict; fi
+      if [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]] && [[ -z ${RECOVERY_UNKNOWN[$i]:-} ]]; then skip_note "${SEQ[$i]}" "${BLOB[$i]}" pending_conflict; fi
       HELD+=("$i"); continue
     fi
     bypath[${PATHS[$i]}]=$i
@@ -888,7 +901,7 @@ recheck_on_live() {
   while IFS=$'\t' read -r i winner; do
     HELD+=("$i")
     if [[ ${PATHS[$i]} == "${PATHS[$winner]}" ]]; then
-      if (( ${CREDIT_FINAL:-1} == 1 && ${CREDITED[$i]:-0} == 0 )); then
+      if [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]]; then
         if [[ -z ${RECOVERY_UNKNOWN[$i]:-} ]]; then
           skip_note "${SEQ[$i]}" "${BLOB[$i]}" pending_conflict
           log "receipt ${SEQ[$i]} (${PATHS[$i]}): duplicate pending path: returning to the queue without credit"
@@ -1535,7 +1548,7 @@ mirror() {
     if (( ${#CONFLICT[@]} )); then
       local c_requeue=0 c_hold=0 action_msg
       for i in "${CONFLICT[@]}"; do
-        if (( ${CREDIT_FINAL:-1} == 1 && ${CREDITED[$i]:-0} == 0 )); then action_msg="returning to the queue"; c_requeue=$(( c_requeue + 1 ))
+        if [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]]; then action_msg="returning to the queue"; c_requeue=$(( c_requeue + 1 ))
         else action_msg="left pending"; c_hold=$(( c_hold + 1 )); fi
         conflict_origin "${PATHS[$i]}"; kind=${ORIGIN_R%%$'\t'*}; r=${ORIGIN_R#*$'\t'}
         if [[ $kind == pr ]]; then
@@ -1566,7 +1579,7 @@ mirror() {
     (( ! KILL_STOP )) || return 4
     (( ! REPORT_FAILED )) || { log "a report failed: nothing more pushed in this call"; return 0; }
     for i in "${CONFLICT[@]}" "${HELD[@]}"; do
-      (( ${CREDIT_FINAL:-1} == 1 && ${CREDITED[$i]:-0} == 0 )) || continue
+      [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]] || continue
       [[ -z ${RECOVERY_UNKNOWN[$i]:-} && -z ${REQUEUED[$i]:-} ]] || continue
       r=$(skip_reason "${SEQ[$i]}" "${BLOB[$i]}")
       # Inconclusive holds have no skip entry and remain pending.
@@ -1641,7 +1654,7 @@ drop_done() {  # the files reported already on main, and the conflicts, are not 
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
     [[ -n ${al[$i]:-} ]] && continue
     [[ -z ${RECOVERY_UNKNOWN[$i]:-} ]] || unknown[${#s[@]}]=1
-    to[$i]=${#s[@]}; s+=("${SEQ[$i]}"); p+=("${PATHS[$i]}"); b+=("${BLOB[$i]}"); h+=("${SHA[$i]}"); e+=("${ENV[$i]}"); se+=("${SENV[$i]}"); pr+=("${PREREQS[$i]}"); t+=("${ACC[$i]}"); ac+=("${ACCEPTANCE[$i]}"); ex+=("${EXPIRES[$i]}"); cr+=("${CREDITED[$i]:-0}")
+    to[$i]=${#s[@]}; s+=("${SEQ[$i]}"); p+=("${PATHS[$i]}"); b+=("${BLOB[$i]}"); h+=("${SHA[$i]}"); e+=("${ENV[$i]}"); se+=("${SENV[$i]}"); pr+=("${PREREQS[$i]}"); t+=("${ACC[$i]}"); ac+=("${ACCEPTANCE[$i]}"); ex+=("${EXPIRES[$i]}"); cr+=("${CREDITED[$i]:-}")
   done
   for i in "${ADD[@]}"; do [[ -n ${to[$i]:-} ]] && a+=("${to[$i]}"); done
   SEQ=("${s[@]}"); PATHS=("${p[@]}"); BLOB=("${b[@]}"); SHA=("${h[@]}"); ENV=("${e[@]}"); SENV=("${se[@]}"); PREREQS=("${pr[@]}"); ACC=("${t[@]}"); ACCEPTANCE=("${ac[@]}"); EXPIRES=("${ex[@]}"); CREDITED=("${cr[@]}"); RECOVERED=(); RECOVERY_UNKNOWN=()

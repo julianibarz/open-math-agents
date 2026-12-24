@@ -944,7 +944,7 @@ export interface QueueStore {
   /** A maintainer's release of a quarantined receipt (its submission's quarantined receipts): the receipts released. */
   releaseQuarantine(seq: number, now: Date): Promise<number[]>;
   /** For each path, the earliest receipt not yet landed or rejected, from a handle other than `by`. */
-  earliestOutstanding(paths: string[], by: string, withAccepted?: boolean): Promise<Map<string, { seq: number; handle: string; receivedAt: string; accepted?: true }>>;
+  earliestOutstanding(paths: string[], by: string, withAccepted?: boolean): Promise<Map<string, { seq: number; handle: string; receivedAt: string; accepted?: true; creditPending?: true }>>;
   /** The desk's holds (B(2), lib/deskholds.ts): the shared set of final ones (accepted for mirroring, or accepted by the
    * checking server and still open), the window's start, and per path and handle the earliest receipt of the window. */
   deskFinalHolds(withAccepted: boolean, limit?: number): Promise<{ holds: Map<string, DeskHold>; truncated: boolean }>;
@@ -953,7 +953,7 @@ export interface QueueStore {
   /** For each path, the earliest receipt not yet landed or rejected and ("other") the earliest from another handle. */
   /** The open batches (pull request numbers) that queued receipts wait behind, most receipts first. */
   blockingBatches(limit: number): Promise<{ pr: number; files: number; authors: number }[]>;
-  earliestOutstandingAll(paths: string[], withAccepted?: boolean): Promise<Map<string, { seq: number; handle: string; receivedAt: string; accepted?: true; other?: { seq: number; handle: string; receivedAt: string; accepted?: true } }>>;
+  earliestOutstandingAll(paths: string[], withAccepted?: boolean): Promise<Map<string, { seq: number; handle: string; receivedAt: string; accepted?: true; creditPending?: true; other?: { seq: number; handle: string; receivedAt: string; accepted?: true; creditPending?: true } }>>;
   /** Credit states of landed files. */
   credit(results: CreditState[], now: Date): Promise<number>;
   /** Landed files whose credit is still owed: never sent or not recorded, withheld (flags change), or held and now due

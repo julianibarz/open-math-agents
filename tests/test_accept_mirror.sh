@@ -1405,6 +1405,85 @@ EOF_GIT
   owed_json=$(cat "$fx/owed.out")
   jq -e '.ok == true and (.files | map(.seq)) == [10]' <<< "$owed_json" >/dev/null ||
     fail "legacy credited (b): seq 10 no longer returned by owed: $owed_json"
+
+  # (c) Blocker 1: disabling FINAL (creditFinal: false) with a pending provisional row (credited: false)
+  # whose bytes are already on main must still requeue the provisional row (never route to ALREADY/mirrored),
+  # while credited: true and absent credited (legacy server under FINAL=0) route to ALREADY.
+  setup
+  touch "$MOCK_SITE/mirror_credit_final_off"
+  printf 'provisional already on main\n' > "$fx/seed/proofs/prov_off.lean"
+  printf 'legacy absent credited on main\n' > "$fx/seed/proofs/absent_off.lean"
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "external landings for final 1->0"
+  git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  before=$(omain)
+  ENV0=$before row 20 proofs/prov_off.lean $'provisional already on main\n' . '.credited = false'
+  ENV0=$before row 21 proofs/old.lean $'old proof\n' . '.credited = true'
+  ENV0=$before row 22 proofs/absent_off.lean $'legacy absent credited on main\n' . '.credited = null'
+  publish
+  run
+  [[ $RC == 0 && $(omain) == "$before" ]] ||
+    fail "final-off provisional (c): unexpected exit or commit ($RC): $(tail -6 "$fx/err")"
+  jq -es 'length == 1 and (.[0].seqs | sort) == [21,22] and .[0].already == true' "$MOCK_SITE/mirrored.log" >/dev/null ||
+    fail "final-off provisional (c): expected [21,22] ALREADY only: $(cat "$MOCK_SITE/mirrored.log" 2>/dev/null)"
+  jq -es 'length == 1 and .[0].seqs == [20] and (.[0].reason | startswith("already_proved:"))' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+    fail "final-off provisional (c): provisional seq 20 must requeue, not mirror: $(cat "$MOCK_SITE/mirror_requeued.log" 2>/dev/null)"
+
+  # (d) Blocker 2a: Pass-2 on previously skipped mirror_conflict / mirror_conflict_pr_merged non-provisional rows
+  # must still hold them pending (never requeue) even after a watched basis file changes, a shorter proof lands,
+  # and the receipts expire before Pass 2.
+  setup
+  touch "$MOCK_SITE/mirror_credit_final_off"
+  printf 'a sufficiently long proof landed by a merged pull request\n' > "$fx/seed/proofs/pr3.lean"
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "Prove pr3 (#789)"
+  git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  git -C "$fx/ws" fetch -q --depth=2 origin main
+  mkdir -p "$fx/bin"
+  cat > "$fx/bin/git" <<EOF_GIT
+#!/usr/bin/env bash
+args=()
+for a in "\$@"; do [[ \$a == --depth=1 ]] || args+=("\$a"); done
+exec "$REALGIT" "\${args[@]}"
+EOF_GIT
+  chmod +x "$fx/bin/git"
+  before=$(omain)
+  ENV0=$before row 30 statements/a.lean "conflict diff" . '.credited = true'
+  ENV0=$before row 31 proofs/pr3.lean "short" . '.credited = true'
+  publish
+  PATH="$fx/bin:$PATH" run; rm -rf "${fx:?}/bin"
+  [[ $RC == 0 && ! -s $MOCK_SITE/mirror_requeued.log ]] &&
+    grep -q 'mirror_conflict' "$fx/bc/mirror.skip" &&
+    grep -q 'mirror_conflict_pr_merged' "$fx/bc/mirror.skip" ||
+    fail "pass-2 conflict hold (d) pass 1: conflicts not skipped ($RC): $(tail -6 "$fx/err")"
+  # Before Pass 2: mutate watched basis file, land an even shorter proof at proofs/pr3.lean, and advance clock past expiry.
+  printf '\n# basis edit before pass 2\n' >> "$fx/seed/tools/lint.py"
+  printf 'x\n' > "$fx/seed/proofs/pr3.lean"
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "basis + shorter proof before pass 2"
+  git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  local realpython future
+  realpython=$(command -v python3); future=$(( ($(date +%s) + 172800) * 1000 ))
+  cat >> "$fx/repo/tools/batch_lib.sh" <<EOF_P2CLOCK
+python3() {
+  if [[ \$* == '-I -c import time; print(time.time_ns() // 1000000)' ]]; then echo $future; return 0; fi
+  "$realpython" "\$@"
+}
+EOF_P2CLOCK
+  run
+  [[ $RC == 0 && ! -s $MOCK_SITE/mirror_requeued.log ]] &&
+    grep -q 'receipt 30 (statements/a.lean): mirror_conflict: left pending' "$fx/err" &&
+    grep -q 'receipt 31 (proofs/pr3.lean): mirror_conflict_pr_merged: left pending' "$fx/err" ||
+    fail "pass-2 conflict hold (d) pass 2: skipped conflicts were requeued ($RC): $(cat "$MOCK_SITE/mirror_requeued.log" 2>/dev/null) / $(tail -6 "$fx/err")"
+
+  # (e) Blocker 2b: receipt_mismatch rows with empty/non-40-hex env_commit must not burn 10 history pages.
+  setup
+  touch "$MOCK_SITE/mirror_credit_final_off"
+  advance_main 110
+  before=$(omain)
+  row 40 proofs/bad_env_empty.lean "empty env" '.env_commit = null'
+  row 41 proofs/bad_env_malformed.lean "bad env" '.env_commit = "not-a-sha"'
+  publish
+  run
+  [[ $RC == 0 && ! -s $MOCK_SITE/mirror_requeued.log && $(wc -l < "$fx/history-calls") == 1 ]] ||
+    fail "malformed env history burn (e): RC=$RC calls=$(wc -l < "$fx/history-calls" 2>/dev/null || echo 0): $(tail -6 "$fx/err")"
   echo "credit-final-off / legacy-credited flow tests finished ($FAILS failures)"
 }
 

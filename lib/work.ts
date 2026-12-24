@@ -1,5 +1,6 @@
 import "server-only";
 import { env } from "cloudflare:workers";
+import { acceptCreditAtAcceptance } from "@/lib/acceptenv";
 import { sha256Hex, type AuthConfig, type StoredIdentity } from "@/lib/authcore";
 import { cachedJSON, edgeCache, inBackground, joinFlight, jsonCacheRequest, type Flight } from "@/lib/edgecache";
 import { deskAside, getLeaderboardRead, getProfileRead, getSolvedWhole, type Leader2, type Profile } from "@/lib/db";
@@ -193,7 +194,7 @@ UNION ALL SELECT 'f', w.seq, w.state, w.credit, CASE WHEN w.state IN ('landed', 
   CASE WHEN w.state IN ('landed', 'accepted') THEN w.landed_at WHEN w.state = 'rejected' THEN w.updated_at END, r.path
   FROM (SELECT * FROM mine ORDER BY state NOT IN ('queued', 'claimed', 'accepted'), seq DESC LIMIT ${MINE_ROWS}) w LEFT JOIN sub_receipts r ON r.seq = w.seq`;
 /** Without the optional accept table, an accepted row has no verifiable landing and stays waiting. */
-export const MINE_SQL = mineSql("0"), MINE_MIRROR_SQL = mineSql(mirrorFinal);
+export const MINE_SQL = mineSql("0"), MINE_ACCEPT_SQL = mineSql("q.landed_at IS NOT NULL"), MINE_MIRROR_SQL = mineSql(mirrorFinal);
 type Row = { k: string; seq: number; state: string; credit: string | null; reason: string | null; received: string | null; decided: string | null; path: string | null };
 
 const CREDITS = ["owed", "held", "withheld", "refused"] as const;
@@ -236,7 +237,11 @@ async function mirrorRead<T>(sql: string, fallback: string, ...args: unknown[]):
     return (await db().prepare(fallback).bind(...args).all<T>()).results;
   }
 }
-const readMine = async (handle: string) => siteMine(await mirrorRead<Row>(MINE_MIRROR_SQL, MINE_SQL, handle));
+const readMine = async (handle: string) => siteMine(
+  acceptCreditAtAcceptance()
+    ? (await db().prepare(MINE_ACCEPT_SQL).bind(handle).all<Row>()).results
+    : await mirrorRead<Row>(MINE_MIRROR_SQL, MINE_SQL, handle),
+);
 
 /** The waiting files of the site per block of receipt numbers. */
 export const LINE_SQL = `SELECT seq / ${SITE_BUCKET} AS b, COUNT(*) AS n FROM sub_queue WHERE state = ?1 GROUP BY 1 ORDER BY 1`;
@@ -248,18 +253,23 @@ const readLine = () => cachedJSON<SiteLine>("work-site-line:v1", 600, async () =
 const hoursSql = (final: string) => `SELECT 'l' AS k, substr(landed_at, 1, 13) AS hour, COUNT(*) AS n FROM sub_queue q
   WHERE state IN ('landed', 'accepted') AND (state = 'landed' OR ${final}) AND landed_at >= ?1 GROUP BY 2
 UNION ALL SELECT 'r', substr(updated_at, 1, 13), COUNT(*) FROM sub_queue WHERE state = 'rejected' AND updated_at >= ?1 GROUP BY 2`;
-export const HOURS_SQL = hoursSql("0"), HOURS_MIRROR_SQL = hoursSql(mirrorFinal);
-const readHours = () => cachedJSON<SiteHour[]>("work-site-hours:v2", 600, async () => {
-  const now = Date.now(), from = new Date((Math.floor(now / 3600_000) - 24) * 3600_000).toISOString();
-  const results = await mirrorRead<{ k: string; hour: string; n: number }>(HOURS_MIRROR_SQL, HOURS_SQL, from);
-  const by = new Map<string, SiteHour>();
-  for (const r of results) {
-    const h = by.get(r.hour) ?? { hour: r.hour, landed: 0, rejected: 0 };
-    h[r.k === "l" ? "landed" : "rejected"] += r.n;
-    by.set(r.hour, h);
-  }
-  return fillHours([...by.values()], now);
-}, { staleFor: 1800, global: true });
+export const HOURS_SQL = hoursSql("0"), HOURS_ACCEPT_SQL = hoursSql("q.landed_at IS NOT NULL"), HOURS_MIRROR_SQL = hoursSql(mirrorFinal);
+const readHours = () => {
+  const accept = acceptCreditAtAcceptance();
+  return cachedJSON<SiteHour[]>(accept ? "work-site-hours:accept-v2" : "work-site-hours:v2", 600, async () => {
+    const now = Date.now(), from = new Date((Math.floor(now / 3600_000) - 24) * 3600_000).toISOString();
+    const results = accept
+      ? (await db().prepare(HOURS_ACCEPT_SQL).bind(from).all<{ k: string; hour: string; n: number }>()).results
+      : await mirrorRead<{ k: string; hour: string; n: number }>(HOURS_MIRROR_SQL, HOURS_SQL, from);
+    const by = new Map<string, SiteHour>();
+    for (const r of results) {
+      const h = by.get(r.hour) ?? { hour: r.hour, landed: 0, rejected: 0 };
+      h[r.k === "l" ? "landed" : "rejected"] += r.n;
+      by.set(r.hour, h);
+    }
+    return fillHours([...by.values()], now);
+  }, { staleFor: 1800, global: true });
+};
 
 // --- what an open pull request waits for (lib/waitcore.ts) -----------------------------------------------------------------
 /** After a refusal this isolate asks GitHub nothing for 5 minutes, however many people open their page. */
@@ -451,7 +461,7 @@ export async function readWork(handle: string, account: string, read = part, wai
     profileP,
     boardP,
     part("list", async () => { const l = await getPrList(); if (!l) throw new Error("no list"); return l; }),
-    part("mine", () => ownFor("mine-final-v2", account, handle, () => readMine(handle))),
+    part("mine", () => ownFor(acceptCreditAtAcceptance() ? "mine-accept-v2" : "mine-final-v2", account, handle, () => readMine(handle))),
     part("line", readLine),
     part("hours", readHours),
     part("recheck", readRecheck),
