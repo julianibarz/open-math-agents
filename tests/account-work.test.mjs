@@ -190,6 +190,8 @@ test("the place in the site queue counts the files received before", async () =>
   function d2(r) { return r.map((x) => [x.b, x.n]); }
 });
 
+
+
 // --- the desk's sessions ------------------------------------------------------------------------------------------------
 const H = 3600_000;
 function bio(t0) {
@@ -511,7 +513,7 @@ test("the export: the linked handle only, never stored, no parameter names a per
   assert.equal(x.siteFiles.counts.waiting, 2);
   assert.doesNotMatch(JSON.stringify([x, T.calls]), /bob/);
   // Nothing about one person goes into the shared cache from here.
-  assert.deepEqual(T.calls.filter((c) => c[0] === "cache").map((c) => c[1]).sort(), ["work-ranks:v2", "work-recheck:v1", "work-round-files:v1", "work-site-hours:v1", "work-site-line:v1"]);
+  assert.deepEqual(T.calls.filter((c) => c[0] === "cache").map((c) => c[1]).sort(), ["work-ranks:v2", "work-recheck:v1", "work-round-files:v1", "work-site-hours:v2", "work-site-line:v1"]);
   const csv = await (await get("?format=csv")).text();
   assert.match(csv, /pull request,X,/);
   assert.match(csv, /proof,P,/);
@@ -826,4 +828,70 @@ test("both addresses are outside the page cache, and the page checks the setting
   // The address only turns the pages of the list: it is read once, and not by what decides whose data is read.
   assert.equal(page.match(/await searchParams/g).length, 1);
   assert.match(page, /<WorkView w=\{await readWork\(handle, account\.account\)\} q=\{await query\} \/>/);
+});
+
+test("accepted site files wait without credit until the durable mirror latch, including after credit is switched off", async () => {
+  reset();
+  const d = site();
+  const at = "2026-12-21T00:00:00.000Z";
+  for (const seq of [600, 601, 602]) {
+    d.prepare("INSERT INTO sub_submissions VALUES (?, 'ann', '2026-12-20T00:00:00Z')").run(`mirror${seq}`);
+    d.prepare("INSERT INTO sub_queue VALUES (?, ?, 'accepted', 'held', 'old reason', ?, ?)").run(seq, `mirror${seq}`, at, at);
+    d.prepare("INSERT INTO sub_receipts(seq, path) VALUES (?, ?)").run(seq, `proofs/mirror${seq}.lean`);
+  }
+  // Off-mode schema: no table, no migration, and even a legacy pending row with timestamps/credit stays waiting.
+  const absent = await W.readWork("ann", "mirror-absent");
+  assert.equal(absent.mine.ok, true);
+  assert.equal(absent.mine.value.counts.waiting, 5);
+  assert.equal(absent.mine.value.counts.held, 1);
+  assert.deepEqual(absent.mine.value.waiting.filter((f) => f.seq >= 600).map((f) => [f.seq, f.mirrorPending, f.reason]),
+    [[600, true, null], [601, true, null], [602, true, null]]);
+  assert.equal(d.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'sub_accept'").get().n, 0);
+
+  d.exec("CREATE TABLE sub_accept(seq INTEGER PRIMARY KEY, mirror_state TEXT, mirror_sha TEXT)");
+  d.prepare("INSERT INTO sub_accept VALUES (?, ?, ?)").run(600, "pending", null);
+  d.prepare("INSERT INTO sub_accept VALUES (?, ?, ?)").run(601, "done", "a".repeat(40));
+  d.prepare("INSERT INTO sub_accept VALUES (?, ?, ?)").run(602, "done", null); // incomplete latch is not final
+  const m = W.siteMine(d.prepare(W.MINE_MIRROR_SQL).all("ann"));
+  assert.deepEqual([m.counts.waiting, m.counts.landed, m.counts.held], [4, 4, 2]);
+  assert.deepEqual(m.waiting.filter((f) => f.seq >= 600).map((f) => f.seq), [600, 602]);
+  assert.equal(m.landed.find((f) => f.seq === 601).credit, "held");
+  const rows = C.proofRows({ solutions: [], merged: [], waiting: [], site: m,
+    line: { buckets: [[0, 100]], total: 100 }, listed: at, now: Date.now(), known: true });
+  const pending = rows.find((r) => r.key === "s600");
+  assert.deepEqual([pending.show, pending.state, pending.note, pending.points, pending.place, pending.of],
+    ["waiting", "Checked, waiting to land", null, null, null, null]);
+  assert.doesNotMatch(JSON.stringify(pending), /[Cc]redit|[Mm]erged|[Ff]inal/);
+  const c = C.waitCtx(absent), f = m.waiting.find((f) => f.seq === 600);
+  assert.deepEqual(K.saysFile({ ...f, busy: true, reason: "old reason" }, c),
+    { why: ["Checked, waiting to land."], time: "Waiting for the mirror", range: null });
+  const withContext = C.proofRows({ solutions: [], merged: [], waiting: [], site: m,
+    line: c.line, ctx: c, listed: at, now: absent.at, known: true }).find((r) => r.key === "s600");
+  assert.deepEqual([withContext.note, withContext.wait, withContext.place, withContext.of],
+    [null, "Waiting for the mirror", null, null]);
+  assert.equal(rows.find((r) => r.key === "s601").show, "merged");
+  const final = await W.readWork("ann", "mirror-present");
+  assert.equal(final.mine.value.counts.landed, 4);
+  const exported = C.exportOf(final), exportedPending = exported.siteFiles.waiting.find((f) => f.seq === 600);
+  assert.deepEqual([exportedPending.why, exportedPending.wait], ["Checked, waiting to land.", "Waiting for the mirror"]);
+  assert.match(C.exportCsv(exported), /"Checked, waiting to land"/);
+  assert.deepEqual(d.prepare(W.HOURS_SQL).all("2026-12-21").map((r) => [r.k, r.n]), [["r", 2]]);
+  assert.deepEqual(d.prepare(W.HOURS_MIRROR_SQL).all("2026-12-21").map((r) => [r.k, r.n]), [["l", 1], ["r", 2]]);
+  d.exec("CREATE INDEX sub_queue_landed_at ON sub_queue(landed_at) WHERE state IN ('landed', 'accepted')");
+  for (const sql of [W.HOURS_SQL, W.HOURS_MIRROR_SQL]) {
+    const hoursPlan = d.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("2026-12-21").map(r => r.detail).join("\n");
+    assert.match(hoursPlan, /SEARCH q USING INDEX sub_queue_landed_at \(landed_at>\?\)/);
+  }
+  const plan = d.prepare(`EXPLAIN QUERY PLAN ${W.MINE_MIRROR_SQL}`).all("ann").map((r) => r.detail).join("\n");
+  assert.match(plan, /SEARCH a USING INTEGER PRIMARY KEY/);
+  assert.doesNotMatch(plan, /SCAN (s|q|r|a)\b/);
+  // Requeue clears acceptance: even stale credit and a stale done latch cannot make a queued row credited.
+  d.prepare("UPDATE sub_queue SET state = 'queued', reason = 'mirror requeued' WHERE seq = 601").run();
+  const requeued = W.siteMine(d.prepare(W.MINE_MIRROR_SQL).all("ann"));
+  assert.deepEqual([requeued.counts.waiting, requeued.counts.landed, requeued.counts.held], [5, 3, 1]);
+  const queued = requeued.waiting.find((f) => f.seq === 601);
+  assert.equal(queued.mirrorPending, undefined);
+  assert.equal(queued.credit, undefined);
+  assert.equal(queued.reason, "mirror requeued");
+  assert.match(read("components/WorkView.tsx"), /f\.mirrorPending \? <span className="queue-note">Checked, waiting to land/);
 });

@@ -265,11 +265,16 @@ export const CREDITED_PAGE = 500;
  * The proofs of a handle whose credit is recorded (sub_queue credit 'ok': docs/account-mail.md "When"), by the submission
  * index of the handle: never a scan of the queue. received_at bounds it to what was sent in the 60 days before the cursor.
  */
-export const CREDITED_SQL = `SELECT q.seq AS seq, r.path AS path, q.state AS state, q.updated_at AS at
+const creditedSql = (final: string) => `SELECT q.seq AS seq, r.path AS path, q.state AS state, 1 AS on_main, q.updated_at AS at
   FROM sub_submissions s CROSS JOIN sub_queue q INDEXED BY sub_queue_submission ON q.submission = s.id CROSS JOIN sub_receipts r ON r.seq = q.seq
-  WHERE s.handle = ?1 COLLATE NOCASE AND s.received_at >= ?2 AND q.credit = 'ok' AND q.state IN ('landed', 'accepted')
+  WHERE s.handle = ?1 COLLATE NOCASE AND s.received_at >= ?2 AND q.credit = 'ok'
+    AND (q.state = 'landed' OR (q.state = 'accepted' AND ${final}))
     AND q.landed_at >= ?3 AND (q.updated_at > ?4 OR (q.updated_at = ?4 AND q.seq > ?5)) AND r.path >= 'proofs/' AND r.path < 'proofs0'
   ORDER BY q.updated_at, q.seq LIMIT ${CREDITED_PAGE}`;
+/** No accept table is needed for ordinary landings. Accepted rows need the durable mirror latch, even with credit off. */
+export const CREDITED_SQL = creditedSql("0");
+export const CREDITED_MIRROR_SQL = creditedSql(`EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq
+  AND a.mirror_state = 'done' AND a.mirror_sha IS NOT NULL)`);
 
 type Page = { items: Credited[]; more: boolean };
 /**
@@ -396,11 +401,13 @@ export function acceptedMessage(o: { base: string; handle: string; total: number
   const title = one ? `Your ${what} is accepted` : `${n} of your ${what}s are accepted`;
   const profile = `${o.base}/a/${encodeURIComponent(o.handle)}`, stop = `${o.base}/account/email?stop=${o.token}`;
   const pageOf = (i: AcceptedItem) => `${o.base}/p/${encodeURIComponent(i.reduction ? i.id.replace(/\.R\d{1,2}$/, "") : i.id)}`;
+  // A staged message from older code can still contain an unlanded row. Never describe it as credited.
   const later = items.some((i) => !i.onMain), allLater = items.every((i) => !i.onMain);
   const it = one ? "It" : "They", is = one ? "is" : "are";
   const where = !later ? `${it} passed the Lean check, ${is} in the public repository, and ${is} credited to @${o.handle}.`
-    : `${it} passed the Lean check and ${is} credited to @${o.handle}. ${one || allLater ? `${it} will be copied to` : "Some will be copied to"} the public repository later.`;
-  const points = `Your profile shows the points ${one ? "it counts" : "they count"} for, which can be zero. It can take a few minutes to catch up.`;
+    : `${one || allLater ? `${it} ${is}` : "Some are"} checked, waiting to land in the public repository.`;
+  const points = later ? "Your profile shows progress as each proof lands."
+    : `Your profile shows the points ${one ? "it counts" : "they count"} for, which can be zero. It can take a few minutes to catch up.`;
   const rest = total - items.length, more = rest > 0 ? `and ${rest.toLocaleString("en-US")} more, on your profile` : "";
   const why = "You get this because you asked for it on your account page. At most one message every 6 hours.";
   const subject = one && items[0] && items[0].id.length <= 80 ? `${title}: ${items[0].id}` : title;

@@ -5,9 +5,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { registerHooks } from "node:module";
 import { test } from "node:test";
 import {
-  acceptedMessage, cleanEmail, confirmLink, confirmMessage, CREDITED_SQL, idOfPath, loginMessage, mailboxOf, mailConfig, mailer, mergeCredited, newToken, noticeMessage, outcomeOf, resetLink, resetMessage, roomMessage, sha256Hex, TOKEN,
+  acceptedMessage, cleanEmail, confirmLink, confirmMessage, CREDITED_SQL, CREDITED_MIRROR_SQL, idOfPath, loginMessage, mailboxOf, mailConfig, mailer, mergeCredited, newToken, noticeMessage, outcomeOf, resetLink, resetMessage, roomMessage, sha256Hex, TOKEN,
 } from "../lib/mailcore.ts";
 
 const ON = { MAIL_ENABLED: "1", MAIL_ACCEPTED: "1", MAIL_FROM: "notifications@mail.example.org", NEXT_PUBLIC_SITE_URL: "https://lefttosolve.com" };
@@ -214,10 +215,11 @@ test("the accepted email: what is known, no number of points, one-click unsubscr
   const { token, one, many, later, mixed, confirm, reset } = all();
   assert.equal(one.subject, "Your proof is accepted: Erdos3.erdos_3");
   assert.match(one.text, /passed the Lean check, is in the public repository, and is credited to @octocat\./);
-  assert.match(later.text, /is credited to @octocat\. It will be copied to the public repository later\./);
-  assert.match(mixed.text, /are credited to @octocat\. Some will be copied/);
+  assert.match(later.text, /checked, waiting to land/);
+  assert.match(mixed.text, /Some are checked, waiting to land/);
+  for (const m of [later, mixed]) assert.doesNotMatch(m.text + m.html, /credited|copied|final/i);
   for (const m of [one, many, later, mixed]) {
-    assert.match(m.text, /which can be zero/);
+    if (m === one || m === many) assert.match(m.text, /which can be zero/);
     assert.ok(!/\d+ points?/.test(m.text));
     assert.deepEqual(m.headers, { "List-Unsubscribe": `<https://lefttosolve.com/api/mail/unsubscribe?t=${token}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" });
     assert.ok(m.text.includes(`/account/email?stop=${token}`) && m.html.includes(`/account/email?stop=${token}`));
@@ -274,7 +276,7 @@ test("the queue's query: this handle's credited proofs only, by the submission i
     db.prepare("INSERT INTO sub_queue VALUES (?, ?, ?, ?, ?, NULL, ?)").run(seq, `s${seq}`, state, landed, credit, updated);
   };
   add("OctoCat", "proofs/A.lean", "landed", "ok", day(21), day(21));     // 1: told
-  add("octocat", "proofs/B.lean", "accepted", "ok", day(21), day(22));   // 2: told
+  add("octocat", "proofs/B.lean", "accepted", "ok", day(21), day(22));   // 2: told only with a mirror latch
   add("octocat", "proofs/C.lean", "landed", "owed", day(21), day(21));   // credit not recorded
   add("octocat", "proofs/D.lean", "landed", "refused", day(21), day(21));
   add("octocat", "proofs/E.lean", "landed", "withheld", day(21), day(21));
@@ -284,12 +286,27 @@ test("the queue's query: this handle's credited proofs only, by the submission i
   add("octocat", "reductions/I.lean", "landed", "ok", day(21), day(21));
   add("someone", "proofs/J.lean", "landed", "ok", day(21), day(21));
   const args = ["octocat", "2026-10-21T00:00:00.000Z", day(20), day(20), 0];
-  assert.deepEqual(db.prepare(CREDITED_SQL).all(...args).map((r) => r.seq), [1, 2]);
-  assert.deepEqual(db.prepare(CREDITED_SQL).all("octocat", args[1], day(20), day(21), 1).map((r) => r.seq), [2], "the next page starts after the last row");
+  assert.deepEqual(db.prepare(CREDITED_SQL).all(...args).map((r) => [r.seq, r.on_main]), [[1, 1]], "off schema reads ordinary landings only");
+  db.exec("CREATE TABLE sub_accept (seq INTEGER PRIMARY KEY, mirror_state TEXT, mirror_sha TEXT)");
+  db.prepare("INSERT INTO sub_accept VALUES (2, 'pending', NULL)").run();
+  assert.deepEqual(db.prepare(CREDITED_MIRROR_SQL).all(...args).map((r) => r.seq), [1], "legacy credit/timestamp cannot notify a pending acceptance");
+  db.exec("UPDATE sub_accept SET mirror_state = 'done'");
+  assert.deepEqual(db.prepare(CREDITED_MIRROR_SQL).all(...args).map((r) => r.seq), [1], "incomplete latch is not final");
+  db.prepare("UPDATE sub_accept SET mirror_sha = ?").run("a".repeat(40));
+  assert.deepEqual(db.prepare(CREDITED_MIRROR_SQL).all(...args).map((r) => [r.seq, r.on_main]), [[1, 1], [2, 1]]);
+  assert.deepEqual(db.prepare(CREDITED_MIRROR_SQL).all("octocat", args[1], day(20), day(21), 1).map((r) => r.seq), [2], "the next page starts after the last row");
+  const mirrored = db.prepare(CREDITED_MIRROR_SQL).all(...args).find((r) => r.seq === 2);
+  const message = acceptedMessage({ base: ON.NEXT_PUBLIC_SITE_URL, handle: "octocat", total: 1,
+    items: [{ id: idOfPath(mirrored.path), onMain: mirrored.on_main === 1 }], token: newToken() });
+  assert.match(message.text, /in the public repository, and is credited/);
+  assert.doesNotMatch(message.text, /copied|waiting to land/);
   const plan = db.prepare(`EXPLAIN QUERY PLAN ${CREDITED_SQL}`).all(...args).map((r) => r.detail).join("\n");
   assert.match(plan, /SEARCH s USING INDEX s_h/);
   assert.match(plan, /SEARCH q USING INDEX sub_queue_submission/);
   assert.ok(!/SCAN/.test(plan), plan);
+  const mirrorPlan = db.prepare(`EXPLAIN QUERY PLAN ${CREDITED_MIRROR_SQL}`).all(...args).map((r) => r.detail).join("\n");
+  assert.match(mirrorPlan, /SEARCH a USING INTEGER PRIMARY KEY/);
+  assert.ok(!/SCAN/.test(mirrorPlan), mirrorPlan);
 });
 
 test("links act on a POST only, the reader's pages are never cached, and no route takes an account id", () => {
@@ -308,4 +325,61 @@ test("links act on a POST only, the reader's pages are never cached, and no rout
   assert.match(back, /tellLogin/);
   assert.match(source("app/api/auth/unlink/route.ts"), /unlinkIdentity[\s\S]*tellLogin/);
   assert.match(source("worker/entry.ts"), /const SKIP = [^\n]*api[^\n]*account/);
+});
+
+test("the mail reader tolerates the absent accept schema and marks final mirrored receipts on main", async () => {
+  const d = new DatabaseSync(":memory:"), taken = [], queries = [];
+  d.exec(`CREATE TABLE sub_submissions(id TEXT PRIMARY KEY, handle TEXT, received_at TEXT);
+    CREATE TABLE sub_queue(seq INTEGER PRIMARY KEY, submission TEXT, state TEXT, credit TEXT, landed_at TEXT, updated_at TEXT);
+    CREATE INDEX sub_queue_submission ON sub_queue(submission);
+    CREATE TABLE sub_receipts(seq INTEGER PRIMARY KEY, path TEXT);
+    INSERT INTO sub_submissions VALUES ('s', 'octocat', '2026-12-20T00:00:00.000Z');`);
+  for (const seq of [1, 2, 3]) {
+    d.prepare("INSERT INTO sub_queue VALUES (?, 's', ?, 'ok', '2026-12-21T00:00:00.000Z', '2026-12-21T00:00:00.000Z')").run(seq, seq === 1 ? "landed" : "accepted");
+    d.prepare("INSERT INTO sub_receipts VALUES (?, ?)").run(seq, `proofs/P${seq}.lean`);
+  }
+  const state = globalThis.__mailQueue = {
+    fail: false,
+    env: { ...ON, EMAIL: { send: async () => assert.fail("no mail should be sent") } },
+    rpc: async (fn, args) => {
+      if (fn === "mail_due") return [{ account: "a", handle: "octocat", since: "2026-12-20T00:00:00Z", cursor: "2026-12-20T00:00:00Z" }];
+      if (fn === "mail_prs") return [];
+      if (fn === "mail_take") { taken.push(args); return { waiting: args.items.length }; }
+      assert.equal(fn, "mail_room"); return {};
+    },
+  };
+  state.env.SUBMISSIONS = { prepare: (sql) => ({ bind: (...args) => ({ all: async () => {
+    queries.push(sql);
+    if (state.fail) throw new Error("no such table: unrelated");
+    return { results: d.prepare(sql).all(...args) };
+  } }) }) };
+  const stubs = {
+    "server-only": "export {};",
+    "cloudflare:workers": "export const env = globalThis.__mailQueue.env;",
+    "@/lib/db": "export const deskOnline = true; export const deskRpc = (...a) => globalThis.__mailQueue.rpc(...a); export const deskAside = deskRpc;",
+  };
+  registerHooks({
+    resolve(name, context, next) {
+      if (name in stubs) return { url: `mail-test:${name}`, shortCircuit: true };
+      if (name === "@/lib/mailcore") return next(new URL("../lib/mailcore.ts", import.meta.url).href, context);
+      return next(name, context);
+    },
+    load(url, context, next) {
+      return url.startsWith("mail-test:") ? { source: stubs[url.slice(10)], format: "module", shortCircuit: true } : next(url, context);
+    },
+  });
+  const { runAcceptedMail } = await import("../lib/accountmail.ts");
+  assert.equal((await runAcceptedMail()).failed, 0);
+  assert.deepEqual(taken.pop().items.map((r) => [r.seq, r.on_main]), [[1, true]]);
+  assert.equal(queries.length, 2, "missing optional table uses ordinary-landed fallback");
+  assert.equal(d.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'sub_accept'").get().n, 0);
+  d.exec("CREATE TABLE sub_accept(seq INTEGER PRIMARY KEY, mirror_state TEXT, mirror_sha TEXT); INSERT INTO sub_accept VALUES (2, 'pending', NULL)");
+  d.prepare("INSERT INTO sub_accept VALUES (3, 'done', ?)").run("a".repeat(40));
+  assert.equal((await runAcceptedMail()).failed, 0);
+  assert.deepEqual(taken.pop().items.map((r) => [r.seq, r.on_main]), [[1, true], [3, true]]);
+  state.fail = true;
+  const before = queries.length;
+  assert.equal((await runAcceptedMail()).failed, 1);
+  assert.equal(queries.length, before + 1, "other database errors never use the fallback");
+  assert.equal(taken.length, 0);
 });

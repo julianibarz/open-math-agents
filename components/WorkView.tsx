@@ -391,7 +391,7 @@ export default function WorkView({ w, q = {} }: { w: Work; q?: WorkQuery }) {
               {mine.counts.withheld > 0 && <> · {n(mine.counts.withheld)} merged, credit withheld</>}
               {mine.counts.refused > 0 && <> · {n(mine.counts.refused)} merged, credit refused</>}
             </p>
-            {mine.waiting.length > 0 && <p className="sub">
+            {mine.waiting.some((f) => !f.mirrorPending) && <p className="sub">
               Times are ranges from the files decided in the last 24 hours{hours ? ` (about ${n(Math.round(hours.reduce((a, b) => a + b.landed + b.rejected, 0) / hours.length))} an hour, ${n(Math.round(hours.reduce((a, b) => a + b.landed, 0) / hours.length))} of them merged)` : ""} and the {line ? n(line.total) : "files"} waiting.
               The order is not strictly first come, first served (each person has a share), so a newer file can go first. The place counts files received before yours.{siteTook.length >= 5 && ` Your last ${n(siteTook.length)} merged files took ${duration(median(siteTook)!)} from sending to merge (half of them less).`}
             </p>}
@@ -399,9 +399,11 @@ export default function WorkView({ w, q = {} }: { w: Work; q?: WorkQuery }) {
               const l = fileLabel(f.path), say = saysFile(f, ctx);
               return <div className="history-row" key={f.seq}>
                 <span className="chk">{l.kind}</span>
-                <div><a href={`/r/${f.seq}`}>{l.id}</a><Why time={say.time} bits={say.why} /></div>
+                <div><a href={`/r/${f.seq}`}>{l.id}</a>{f.mirrorPending ? <span className="queue-note">Checked, waiting to land</span>
+                  : <Why time={say.time} bits={say.why} />}</div>
                 <time dateTime={f.at} title={utc(f.at)}>Received {dayOf(f.at)}</time>
-                <span className="profile-points">{line ? <><b>about #{n(sitePlace(line, f.seq))}</b><small>of {n(line.total)} by date received</small></> : <small>Place unavailable</small>}</span>
+                <span className="profile-points">{f.mirrorPending ? <small>Waiting for the mirror</small>
+                  : line ? <><b>about #{n(sitePlace(line, f.seq))}</b><small>of {n(line.total)} by date received</small></> : <small>Place unavailable</small>}</span>
               </div>;
             }} />
           </>}
