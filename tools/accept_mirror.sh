@@ -672,6 +672,19 @@ plan_on_live() {
   for (( i=0; i<${#SEQ[@]}; i++ )); do
     [[ -z ${RECOVERED[$i]:-} ]] || ALREADY+=("$i")
   done
+  # Acknowledge completed landings before any requeue can fail, preserving their original SHA.
+  local landing_sha
+  local -a recovered_indexes=()
+  while read -r landing_sha; do
+    [[ -n $landing_sha ]] || continue
+    recovered_indexes=()
+    for i in "${ALREADY[@]}"; do
+      [[ ${RECOVERED[$i]} != "$landing_sha" ]] || recovered_indexes+=("$i")
+    done
+    report_mirrored "$landing_sha" true "${recovered_indexes[@]}"
+    (( ! REPORT_FAILED )) || break
+  done < <(for i in "${ALREADY[@]}"; do echo "${RECOVERED[$i]}"; done | sort -u)
+  (( ! KILL_STOP && ! REPORT_FAILED )) || { C=""; rm -f "$idx"; return 0; }
   retry_requeues || { rm -f "$idx"; return 1; }
   (( ! KILL_STOP && ! REPORT_FAILED )) || { C=""; rm -f "$idx"; return 0; }
   basis_on_live || { rm -f "$idx"; return 1; }
@@ -703,8 +716,10 @@ plan_on_live() {
 }
 # Return only the observed acceptance to the site queue; never infer a new identity on retry.
 report_already_proved() {  # index, reason, optional retry of saved evidence
-  local i=$1 reason=$2 rc=0
-  if [[ ${3:-} != retry ]]; then
+  local i=$1 reason rc=0
+  reason=$(jq -rn --arg reason "$2" '$reason[:240]') || return 1
+  # Save exactly what is sent, including retries of older, unbounded evidence.
+  if [[ ${3:-} != retry || $reason != "$2" ]]; then
     jq -nc --argjson seq "${SEQ[$i]}" --arg path "${PATHS[$i]}" --arg blob "${BLOB[$i]}" --arg reason "$reason" --arg main "$LIVE" --argjson acceptance "${ACCEPTANCE[$i]}" \
     '{seq:$seq,path:$path,blob:$blob,reason:$reason,main:$main,acceptance:$acceptance}' >> "$BC/mirror.already-proved.jsonl" || return 1
   fi
@@ -1332,18 +1347,12 @@ mirror() {
     fi
     (( ${#HELD[@]} == 0 )) || log "${#HELD[@]} file(s) excluded (basis hold or already-proved requeue); ${#ADD[@]} files to add"
     # (reported once; the conflicts and the held noted once: drop_done takes them out before the next attempt)
-    # Preserve the original landing SHA for recovered rows, including deleted/replaced files.
-    local landing_sha
-    local -a recovered_indexes=()
-    while read -r landing_sha; do
-      [[ -n $landing_sha ]] || continue
-      recovered_indexes=()
-      for i in "${ALREADY[@]}"; do
-        [[ ${RECOVERED[$i]:-$LIVE} != "$landing_sha" ]] || recovered_indexes+=("$i")
-      done
-      report_mirrored "$landing_sha" true "${recovered_indexes[@]}"
-      (( ! REPORT_FAILED )) || break
-    done < <(for i in "${ALREADY[@]}"; do echo "${RECOVERED[$i]:-$LIVE}"; done | sort -u)
+    # Recovered landings were acknowledged before planning any requeues.
+    local -a already_indexes=()
+    for i in "${ALREADY[@]}"; do
+      [[ -n ${RECOVERED[$i]:-} ]] || already_indexes+=("$i")
+    done
+    report_mirrored "$LIVE" true "${already_indexes[@]}"
     drop_done
     (( ! KILL_STOP )) || return 4
     (( ! REPORT_FAILED )) || { log "a report failed: nothing more pushed in this call"; return 0; }

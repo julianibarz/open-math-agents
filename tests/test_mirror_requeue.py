@@ -64,6 +64,14 @@ class MirrorRequeueMock(unittest.TestCase):
         (self.site / "mirror_requeue_fail").unlink()
         self.assertEqual(self.report(), [200, dict(ok=True, updated=1)])
 
+    def test_reason_length_limit(self):
+        for reason in ("", " ", "x" * 241):
+            self.assertEqual(self.post(dict(action="mirror_requeue", seqs=[1], acceptances=[self.identity],
+                                            reason=reason)), [400, dict(error="bad_request")])
+        self.assertEqual(len(self.post(dict(action="mirror_pending", limit=10))[1]["files"]), 1)
+        self.assertEqual(self.post(dict(action="mirror_requeue", seqs=[1], acceptances=[self.identity],
+                                       reason="x" * 240)), [200, dict(ok=True, updated=1)])
+
     def test_switches_invalid_identity_and_completed_mirror(self):
         self.assertEqual(self.post(dict(action="mirror_requeue", seqs=[1], reason="test"))[0], 400)
         for marker, code in (("mirror_off", 404), ("mirror_kill", 409)):
