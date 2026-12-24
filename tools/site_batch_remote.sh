@@ -150,15 +150,16 @@ r_try=1800; r_tail=0
 r_synctries=0; r_syncwait=90; r_syncnext=0; r_envfetch=180
 # (RSRV: the newest env_commit a verdict was read against, a commit of main the server's checkout held: r_srv_has)
 RSRV=""; R_GHS=""; R_NTIPS=()
-# r_budget <seconds>: <seconds> cut at the time left (the run's deadline less SITE_REMOTE_TAIL, r_tail: the tail is
+# r_budget <seconds> [call cutoff]: <seconds> cut at the time left (the run's deadline less SITE_REMOTE_TAIL, r_tail: the tail is
 # never spent on a request; while remote_checks waits for verdicts, also its SITE_REMOTE_WAIT_MAX, r_until); 0 or less:
 # the budget is spent. A request never reaches into the tail: now + budget <= deadline - r_tail. The loops test the
 # same bound (time_left "$((r_tail + 1))", true exactly when the budget is at least 1 s), so they never go round once
 # more with no budget
 r_budget() {
-  local b=$1 now; now=$(date +%s)
+  local b=$1 now cut=${2:-0}; now=$(date +%s)
   (( deadline > 0 && deadline - r_tail - now < b )) && b=$(( deadline - r_tail - now ))
   (( r_until > 0 && r_until - now < b )) && b=$(( r_until - now ))
+  (( cut > 0 && cut - now < b )) && b=$(( cut - now ))
   echo "$b"
 }
 # r_lf <seconds> <step> <arg>...: tools/leanfast.py, cut at <seconds> and at the time left (r_budget). Once the budget
@@ -167,7 +168,7 @@ r_budget() {
 # is then 125 when the budget cut it, 126 when it was not made: not the server's silence (r_poll does not count it)
 r_lf() {
   local want=$1 b rc; shift
-  b=$(r_budget "$want")
+  b=$(r_budget "$want" "${R_CALL_UNTIL:-0}")   # one request only; verdict handling retains r_until
   (( b >= 1 )) || return 126
   timeout -k 2 "$b" "${LF[@]}" "$@"; rc=$?
   (( b < want && ( rc == 124 || rc == 137 ) )) && return 125
@@ -1072,22 +1073,35 @@ r_reconcile() {
 # them), so a result that comes in the wait's last seconds is still read; then, or under 2 s left, a pause to the end. The call itself is cut at the time left (r_lf, r_budget: never into
 # the deadline's tail). One the budget cut short (r_lf 125) is not the server's silence; after a server error, a pause
 # of 5 s, or of what is left of the wait (never a spin)
+# Optional $2 cuts only these polls and pauses (coalescing), never verdict handling or sync retries.
 r_poll() {
-  local b out st w open=() id ev k nxt t0 rest now rc polled=0 drain=${1:-}
+  local b out st w open=() id ev k nxt t0 rest now rc polled=0 drain=${1:-} cut=${2:-0}
   for b in "${RB[@]}"; do [[ -n ${RDONE[$b]:-} ]] || open+=("$b"); done
-  (( ${#open[@]} )) || { [[ -n $drain ]] || sleep 2; return 0; }
+  if (( ! ${#open[@]} )); then
+    if [[ -z $drain ]]; then
+      if (( cut > 0 )); then rest=$(r_budget 2 "$cut"); (( rest <= 0 )) || sleep "$rest"
+      else sleep 2; fi
+    fi
+    return 0
+  fi
   for b in "${open[@]}"; do
     now=$(date +%s)
     [[ -z $drain ]] && (( r_until > 0 && now >= r_until )) && return 0
+    (( cut > 0 && now >= cut )) && return 0
     (( r_silent > r_lost )) && return 0
     time_left "$(( r_tail + 1 ))" || return 0
     w=20; (( ${#open[@]} > 1 )) && w=5; [[ -n $drain ]] && w=1
-    if [[ -n $drain ]]; then local u=$r_until; r_until=0; rest=$(r_budget 86400); r_until=$u; else rest=$(r_budget 86400); fi   # (the time left: r_until, the run's deadline less the tail)
+    if [[ -n $drain ]]; then local u=$r_until; r_until=0; rest=$(r_budget 86400); r_until=$u; else rest=$(r_budget 86400 "$cut"); fi   # (the time left: r_until, the run's deadline less the tail)
+    # A coalescing cutoff ends this wait only: do not consume the batch's final poll (RFIN).
+    if (( cut > 0 && rest <= 2 && (r_until == 0 || cut < r_until) && (deadline == 0 || cut < deadline - r_tail) )); then
+      (( rest <= 0 )) || sleep "$rest"; return 0
+    fi
     (( rest >= 2 )) || { sleep $(( rest < 1 ? 1 : rest )); return 0; }   # (no poll fits: the rest of the wait, not a spin)
     (( rest - 2 < w )) && w=$(( rest - 2 ))
     if (( w <= 0 )); then [[ -n ${RFIN[$b]:-} ]] && continue; RFIN[$b]=1; fi   # (its last poll made: no more)
     polled=1; t0=$(date +%s)
     if [[ -n $drain ]]; then local u=$r_until; r_until=0; out=$(r_lf $(( w + 25 )) events "$b" "${RAFTER[$b]}" "$w" 2>/dev/null); rc=$?; r_until=$u
+    elif (( cut > 0 )); then out=$(R_CALL_UNTIL=$cut r_lf $(( w + 25 )) events "$b" "${RAFTER[$b]}" "$w" 2>/dev/null); rc=$?
     else out=$(r_lf $(( w + 25 )) events "$b" "${RAFTER[$b]}" "$w" 2>/dev/null); rc=$?; fi
     (( rc == 125 || rc == 126 )) && return 0   # (the budget cut it: no answer, but not the server's silence)
     st=$(jq -r '.status // 0' <<< "$out" 2>/dev/null) || st=0; [[ $st =~ ^[0-9]+$ ]] || st=0
@@ -1099,7 +1113,7 @@ r_poll() {
       log "the checking server's events (batch $b): HTTP $st"
       r_silent=$(( r_silent + $(date +%s) - t0 ))
       # (a pause before the next: 5 s, or what is left of the wait's budget; none left: the main loop ends the wait)
-      rest=$(r_budget 5); (( rest >= 1 )) && { sleep "$rest"; r_silent=$(( r_silent + rest )); }
+      rest=$(r_budget 5 "$cut"); (( rest >= 1 )) && { sleep "$rest"; r_silent=$(( r_silent + rest )); }
       continue
     fi
     r_ok
@@ -1122,7 +1136,7 @@ r_poll() {
     fi
   done
   # (every open batch had its last poll: a pause to the end of the wait, not a spin; never in a drain)
-  [[ -n $drain ]] || (( polled )) || { rest=$(r_budget 86400); (( rest >= 1 )) && sleep "$rest"; }
+  [[ -n $drain ]] || (( polled )) || { rest=$(r_budget 86400 "$cut"); (( rest >= 1 )) && sleep "$rest"; }
   return 0
 }
 # r_drain: one short read of every open batch's events right after a wave, past the wait's end (r_until) too, within

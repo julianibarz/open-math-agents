@@ -3352,6 +3352,54 @@ lu_fetch() {  # main fetched into refs/batch/main (BATCH_MAIN_REF), cut at land_
   else git_told "$BC.main.err" "${G[@]}" fetch -q --no-tags --refmap= "${MAIN_TIPS[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}"; fi &&
     LAND_REFUSED=0 LAND_WAITED=0   # (main read: the next refusal is a first one, land_pause)
 }
+# One opt-in, from main's tree only: exactly the regular 100644 blob "on\n" or "on".
+# No working-tree switch, whitespace trimming, executable file or lazy fetch.
+land_coalesce_on() {
+  local row
+  row=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree "$1" -- .github/site-land-coalesce 2>/dev/null) || return 1
+  [[ $row == $'100644 blob b3d86404ab540b6e27a80c1e6db0d9c0113e2ddd\t.github/site-land-coalesce' ||
+     $row == $'100644 blob e8fd903040e47074997a7e14b6fcb3e41f6606d6\t.github/site-land-coalesce' ]]
+}
+# Wait once per landing for already claimed files' checks to become ready. Polling stays live; no new claim is
+# acquired here. The run, wave, remote-check and landing bounds, and the known lease less its margin, all apply.
+COALESCE_END=0
+land_coalesce_wait() {
+  land_coalesce_on "$MAIN_REF" || return 0
+  (( ${REMOTE:-0} && ! LAND_FINAL )) || return 0
+  (( $(r_inflight) > 0 )) || return 0
+  local min=${SITE_COALESCE_MIN_FILES:-8} mins=${SITE_COALESCE_WAIT_MIN:-10} margin=${SITE_LEASE_MARGIN:-120}
+  local now end bound count k announced=0
+  [[ $min =~ ^[0-9]{1,6}$ ]] || min=8
+  [[ $mins =~ ^[0-9]{1,4}$ ]] || mins=10
+  [[ $margin =~ ^[0-9]{1,5}$ ]] || margin=120
+  min=$(( 10#$min )); mins=$(( 10#$mins * 60 )); margin=$(( 10#$margin ))
+  (( margin >= 120 )) || margin=120
+  now=$(date +%s); end=${COALESCE_END:-0}; (( end > 0 )) || end=$(( now + mins ))
+  (( mins > 0 )) || return 0
+  (( now < end )) || return 0   # a wave cut after its wait never starts another wait for the same files
+  for bound in "$deadline" "$land_until" "${r_until:-0}"; do
+    (( bound == 0 || end + margin <= bound )) || return 0
+  done
+  land_wait_reaches "$(( mins + margin ))" && return 0
+  bound=$(lease_until)
+  (( bound > 0 && end + margin <= bound )) && [[ ! -e $BC/lease.gone ]] || return 0
+  COALESCE_END=$end
+  while (( ! lapsed )) && [[ -z $stop && ! -e $BC/lease.gone ]]; do
+    count=0
+    for (( k = 0; k < N; k++ )); do
+      [[ ${VERDICT[$k]} == accepted && -z ${LANDED_AT[$k]:-} ]] && count=$(( count + 1 ))
+    done
+    (( count > 0 && count < min )) || break
+    now=$(date +%s); bound=$(lease_until)
+    (( now < end && now + margin < bound )) || break
+    (( $(r_inflight) > 0 && r_silent <= r_lost )) || break
+    (( r_until == 0 || now < r_until )) && time_left "$(( r_tail + 1 ))" || break
+    if (( ! announced )); then log "coalesce: $count ready files (< $min): waiting up to ${mins}s"; announced=1; fi
+    r_poll "" "$end"
+  done
+  (( ! announced )) || log "coalesce: waiting ended; landing ready files"
+  return 0
+}
 # retip (land_accepted, right before a push): main moved since this landing was planned (the plan's renewal, review
 # flags and checks take tens of seconds; the merger and the other lanes push to main every few seconds, so the push of
 # a commit on the main fetched before them was refused as a race, attempt after attempt: 8 Dec, site-0 run 48232095370,
@@ -3363,12 +3411,18 @@ lu_fetch() {  # main fetched into refs/batch/main (BATCH_MAIN_REF), cut at land_
 # landing within BATCH_PUSH_GAP, or a diff/build that failed): never pushed (a commit known to be stale is never pushed:
 # on a main that went back it would bring back what was removed), the caller plans again.
 retip() {
-  local new ch i p pre watch=$'content/open_review.json\ncontent/community_review.json' t c rc w
+  local new=${1:-} ch i p pre watch=$'content/open_review.json\ncontent/community_review.json' t c rc w coalesce=0
+  if [[ -z $new ]]; then
   main_tips
   if (( land_until > 0 )); then lu_fetch 2> "${OVL_GE:-/dev/null}" || { { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }; return 1; }
   else timeout -k 2 30 "${G[@]}" fetch -q --no-tags --refmap= "${MAIN_TIPS[@]}" origin "+refs/heads/main:${BATCH_MAIN_REF:-refs/batch/main}" 2> "${OVL_GE:-/dev/null}" || { { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }; return 1; }; fi
   { [[ ${OVL_GE:-/dev/null} == /dev/null ]] || ovl_gitwarn; }
   new=$("${G[@]}" rev-parse -q --verify ${BATCH_MAIN_REF:-refs/batch/main}) || return 1
+  else
+    # A refused push's plan may be reused only while both local tips opt in. No fetch in this branch.
+    land_coalesce_on "$LIVE" && land_coalesce_on "$new" || return 2
+    coalesce=1
+  fi
   [[ $new != "$LIVE" ]] || return 0
   if ! GIT_NO_LAZY_FETCH=1 "${G[@]}" merge-base --is-ancestor "$LIVE" "$new" 2> /dev/null; then
     log "main went back (or was rewritten) since the plan: planned again"; return 2
@@ -3377,6 +3431,13 @@ retip() {
   w=$(gap_wait_for "$new"); [[ $w =~ ^[0-9]+$ ]] || w=1
   if (( w > 0 && ${gap_waits:-0} < 40 )); then log "main moved since the plan, with another landing: planned again after the push gap"; return 2; fi
   ch=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" diff-tree -r --no-renames --name-only "$LIVE" "$new" 2> /dev/null) || return 2
+  if (( coalesce )) || land_coalesce_on "$LIVE"; then
+    # An endpoint diff alone misses a changed-then-restored prerequisite (including on a merged side branch).
+    # Every intervening commit must be readable locally. Policy/tool changes are doubts too.
+    [[ $(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse --is-shallow-repository) == false ]] || return 2
+    ch=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" log --format= --no-renames --name-only -m "$LIVE..$new" 2>/dev/null) || return 2
+    if grep -qE '^(tools/|\.github/|lean-toolchain$|lakefile\.|lake-manifest\.json$)' <<< "$ch"; then return 2; fi
+  fi
   for p in "${proof_rules[@]}"; do watch+=$'\n'"$p"; done
   # (the land audit's stop: on the new main, or reaching it since the plan, plan() decides again: a checking server's
   # accept never lands on a main that has it)
@@ -3778,9 +3839,11 @@ lane_land_site() {
   return 0
 }
 land_accepted() {
+local coalesce_base="" coalesce_new="" coalesce_reused=0
 [[ $SPLIT != work ]] || split_forbidden "a landing was about to start"
 recheck_report mismatch   # (RECHECK_ONE_IN > 0 only: a mismatch here, and any the recheck outbox holds, to the site
 # BEFORE any acceptance: the kill switch; never fails, waits at most its 3 tries)
+land_coalesce_wait
 accept_shadow   # (SITE_ACCEPT_SHADOW=1 only: the site's record of the checking server's accepts, and with the site's
 # OMA_ACCEPT_CREDIT the files it credited then, taken out of this landing; never fails, never waits past its cut; none
 # from a runner that saw a mismatch)
@@ -3915,11 +3978,24 @@ if (( has_accepted )); then
     done
     # (under land_until plan() is reached only with the flags cached, and reads only the cache: never an unbounded
     # read of a review file past the time kept; not read in time, the wave stops and the rest lands after the checks)
+    coalesce_reused=0
+    if [[ -n $coalesce_base ]]; then
+      # Renewal above still owns every file in the saved plan; otherwise plan the remaining files normally.
+      coalesce_new=$LIVE; LIVE=$coalesce_base; rt=0
+      [[ $coalesce_new != "$coalesce_base" ]] || rt=2
+      for i in "${LANDED[@]}"; do [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] || rt=2; done
+      if (( rt == 0 )); then retip "$coalesce_new" || rt=$?; fi
+      LIVE=$coalesce_new; coalesce_base=""
+      if (( rt == 0 )); then coalesce_reused=1; log "coalesce: disjoint main move after push race: reused the landing plan"
+      else log "coalesce: main move overlaps or is uncertain: planned again"; fi
+    fi
+    if (( ! coalesce_reused )); then
     if ! lu_flags "$LIVE"; then lu_stop "the review flags not read in time"; return 0; fi
     if lu_over; then lu_stop "the review flags' read cut"; return 0; fi
     FLAGS_CACHE_ONLY=$(( land_until > 0 )) plan "$LIVE"   # (for plan() only: tools/batch_lib.sh flags_of reads it)
     if (( FLAGS_UNKNOWN )); then log "the review flags could not be read: again"; pushes=$(( pushes + 1 )); lu_sleep $(( 5 + 5 * (pushes % 4) )); continue; fi
     if (( ! ${#LANDED[@]} )); then drop_head; requeue_postponed; continue; fi
+    fi
     # (a receipt this runner offered to the publisher under another claim, not decided yet (the outbox, its durable
     # record): never pushed here, whatever the switch says now: the publisher may still land that row (it lands rows
     # queued before the switch went off), and the receipt would land twice. It keeps its place; planned again without it)
@@ -3933,12 +4009,14 @@ if (( has_accepted )); then
       done
       (( lo )) && continue
     fi
+    if (( ! coalesce_reused )); then
     tree=$(with_files "$LIVE" "${LANDED[@]}") || die "cannot build the landing commit"
     C=$(GIT_AUTHOR_NAME=$BOT_NAME GIT_AUTHOR_EMAIL=$BOT_EMAIL GIT_COMMITTER_NAME=$BOT_NAME GIT_COMMITTER_EMAIL=$BOT_EMAIL \
          "${G[@]}" commit-tree "$tree" -p "$LIVE" -m "$(message)") || die "cannot commit"
     # (SITE_SPLIT=land: the commit's diff against main, checked before it is pushed: the gated files, added (a replacing
     # proof: modified), nothing else)
     [[ $SPLIT != land ]] || split_diff_ok "$LIVE" "$C" "${LANDED[@]}" || die "the landing commit is not exactly the gated files: nothing pushed"
+    fi
     # (main as it is now, when it moved only elsewhere: the push not refused as a race; moved otherwise: planned again,
     # nothing pushed, no push counted; the loop's iters bound it)
     rt=0; retip || rt=$?
@@ -3976,6 +4054,7 @@ if (( has_accepted )); then
       drop_head; requeue_postponed
       [[ -z ${BATCH_PUSH_STAMP:-} ]] || date +%s > "$BATCH_PUSH_STAMP"
       log "landed ${#LANDED[@]} files in $C"
+      COALESCE_END=0
       gap_waits=0; yield_waits=0; yield_t0=0   # (the next landing waits its gap and turn again: past a cap, one push, never a burst)
       continue
     fi
@@ -3991,7 +4070,8 @@ if (( has_accepted )); then
     [[ -n $msg ]] || msg="exit $rc"
     log "push $pushes refused (${#LANDED[@]} files, $kind): $msg"
     case $kind in
-      race) lu_sleep $(( 1 + RANDOM % 3 )); continue ;;
+      race) if (( ! coalesce_reused )) && land_coalesce_on "$LIVE"; then coalesce_base=$LIVE; fi
+        lu_sleep $(( 1 + RANDOM % 3 )); continue ;;
       closed) stop=closed; last_refusal=$msg; log "main refuses every push for a reason no file controls: no file is blamed"; break ;;
       transient)
         last_refusal=$msg
