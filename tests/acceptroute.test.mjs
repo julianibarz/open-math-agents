@@ -92,6 +92,17 @@ test("every switch off: the accept actions answer 404 and nothing is written; ow
   assert.deepEqual(await post({ action: "owed", oidc: "good" }), [200, { ok: true, files: [] }]);
 });
 
+test("binding present, every switch off, no accepted row: owed makes no accept schema (upstream's owed)", async () => {
+  const { db, dbx } = await setup();
+  globalThis.__acc = null; globalThis.__hold = { db: dbx, credit: false, kill: false };
+  try {
+    const { POST } = await import("../app/api/queue/route.ts");
+    const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify({ action: "owed", oidc: "good" }) }));
+    assert.deepEqual([r.status, await r.json()], [200, { ok: true, files: [] }]);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'sub_accept'").get().n, 0, "no table made");
+  } finally { globalThis.__hold = undefined; }
+});
+
 test("the kill switch refuses every accept write and the mirror; credit off still allows draining", async () => {
   const { db, dbx } = await setup();
   const { POST } = await import("../app/api/queue/route.ts");

@@ -277,7 +277,11 @@ async function post(req: Request) {
     case "owed": {
       // Existing acceptance credits remain payable during drain, landedSha their env_commit.
       const sh = (await acceptEnv())?.acceptHoldsEnv();
-      const withAccepted = !!sh && !sh.kill && (await acceptKillRecord(sh.db)) === null;
+      // (only when credit is on or an unpaid accepted row exists: with every switch off and none, owed is upstream's,
+      // with no accept schema made; the probe is exactly the rows owed(..., true) adds)
+      const unpaidAccepted = async () => (await sh!.db.prepare(
+        "SELECT 1 AS x FROM sub_queue WHERE state = 'accepted' AND credit IN ('owed', 'withheld', 'held') LIMIT 1").first()) !== null;
+      const withAccepted = !!sh && !sh.kill && (sh.credit || (await unpaidAccepted())) && (await acceptKillRecord(sh.db)) === null;
       if (withAccepted) await ensureAcceptSchema(sh!.db);
       const limit = Math.min(200, Math.max(1, Math.floor(Number(b.limit) || 100)));
       return json({ ok: true, files: await (withAccepted ? store.owed(now, limit, true) : store.owed(now, limit)) });
