@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   base:
-    if: ${{ github.repository == 'lefttosolve2/open-math-agents' && (github.event_name == 'workflow_dispatch' || vars.OMA_MIRROR_URL != '') }}
+    if: ${{ github.repository == 'lefttosolve2/open-math-agents' && (github.event_name == 'workflow_dispatch' || vars.OMA_MIRROR_URL != '' || vars.OMA_PUBLISHER_MIRROR_URL != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 210
     env:
