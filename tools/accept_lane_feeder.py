@@ -21,7 +21,6 @@ import urllib.error
 # (queue/route.ts and SubmitStore.claim/renew). Allow the full HTTP timeout too.
 SITE_LEASE = 3600
 SITE_TIMEOUT = 60
-SETTLEMENT_MARGIN = 120
 ABANDON_WINDOW = 96 * 3600
 ABANDON_LIMIT = 2
 
@@ -269,32 +268,37 @@ class Feeder:
         for claim, v in self.data["pending"].items():
             # Upgrade the old journal conservatively once; persist before any HTTP.
             if isinstance(v, dict) and set(v) == {"seqs", "mode"}:
-                claim_started = None  # No original send time survives in this schema.
                 v.update(intent_until=time.time() + SITE_TIMEOUT + SITE_LEASE if not v["seqs"] else 0,
                          lease_until=time.time() + SITE_TIMEOUT + SITE_LEASE, renew_until=None, batch=None)
-            else:
-                claim_started = (v.get("intent_until", 0) - SITE_TIMEOUT - SITE_LEASE
-                                 if isinstance(v, dict) and type(v.get("intent_until")) in (int, float)
-                                 and v["intent_until"] >= SITE_TIMEOUT + SITE_LEASE else None)
             if isinstance(v, dict) and set(v) == {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch"}:
                 v["reserved"] = 200 if v["intent_until"] else 0
             if isinstance(v, dict) and set(v) == {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch", "reserved"}:
-                v["confirmed"] = bool(v["seqs"]) or not v["intent_until"]
+                v["settled"] = False
                 # Old versions counted at the renewal cutoff, before any lapse.
                 # Pending ownership must instead be evaluated at lease expiry.
                 abandoned["claims"].pop(claim, None)
-            if isinstance(v, dict) and set(v) == {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch", "reserved", "confirmed"}:
-                v["claim_started"] = claim_started
+            legacy = {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch", "reserved", "confirmed"}
+            if isinstance(v, dict) and set(v) in (legacy, legacy | {"claim_started"}):
+                started = v.get("claim_started")
+                if (type(v["confirmed"]) is not bool or (started is not None
+                        and (type(started) not in (int, float) or not math.isfinite(started) or started < 0))):
+                    raise ValueError("invalid legacy pending claim")
+                # Old confirmation may come solely from an empty renew reply.
+                # It is not durable evidence of a claim reply or acknowledged release.
+                del v["confirmed"]
+                v.pop("claim_started", None)
+                v["settled"] = False
             if (not re.fullmatch(r"c[0-9]{14}hzl[0-9a-f]{8,16}", claim) or not isinstance(v, dict)
-                    or set(v) != {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch", "reserved", "confirmed", "claim_started"}
+                    or set(v) != {"seqs", "mode", "intent_until", "lease_until", "renew_until", "batch", "reserved", "settled"}
                     or v["mode"] not in ("live", "shadow")
-                    or type(v["confirmed"]) is not bool
+                    or type(v["settled"]) is not bool
                     or type(v["reserved"]) is not int or not 0 <= v["reserved"] <= 200
-                    or not isinstance(v["seqs"], list) or any(type(n) is not int for n in v["seqs"])):
+                    or not isinstance(v["seqs"], list) or any(type(n) is not int for n in v["seqs"])
+                    or (v["settled"] and v["seqs"])):
                 raise ValueError("invalid pending claim")
-            for key in ("intent_until", "lease_until", "renew_until", "claim_started"):
+            for key in ("intent_until", "lease_until", "renew_until"):
                 n = v[key]
-                if key in ("renew_until", "claim_started") and n is None:
+                if key == "renew_until" and n is None:
                     continue
                 if type(n) not in (int, float) or not math.isfinite(n) or n < 0:
                     raise ValueError("invalid pending deadline")
@@ -374,9 +378,9 @@ class Feeder:
             if row["batch"] or time.time() < until:
                 return False
             # Count and forget in ONE durable write; a crash cannot lose the count.
-            # A confirmed empty/released claim cannot lapse. With no ownership
-            # response throughout the lease, conservatively assume it could.
-            if row["seqs"] or not row["confirmed"]:
+            # Only a received claim reply with all files reported, or an
+            # acknowledged release, settles a claim. Empty renew replies never do.
+            if not row["settled"]:
                 self._abandon(claim, until)
             else:
                 self._resolved(claim)
@@ -448,17 +452,16 @@ class Feeder:
     def remember(self, claim, mode, seqs, uncertain=False, reserved=200):
         with self.lock:
             if uncertain and self.blocked():
-                raise Stopped()  # Admission and the latch share this lock, before claim HTTP.
+                raise Stopped()  # Admission and the gate share this lock, before claim HTTP.
             now = time.time()
             row = self.data["pending"].setdefault(claim, {
                 "mode": mode, "seqs": [], "intent_until": 0,
-                "lease_until": now + SITE_TIMEOUT + SITE_LEASE, "renew_until": None, "batch": None,
-                "claim_started": now})
+                "lease_until": now + SITE_TIMEOUT + SITE_LEASE, "renew_until": None, "batch": None})
             row["seqs"] = list(seqs)
             row["intent_until"] = now + SITE_TIMEOUT + SITE_LEASE if uncertain else 0
             row["reserved"] = reserved if uncertain else 0
-            row["confirmed"] = not uncertain
-            if not uncertain:
+            row["settled"] = not uncertain and not row["seqs"]
+            if row["settled"]:
                 self._resolved(claim)
             self._save()
 
@@ -485,34 +488,32 @@ class Feeder:
             self._save()
             return True
 
-    def reconciled(self, claim, held, request_started):
+    def reconciled(self, claim, held):
+        if not held:
+            return  # Empty ownership can precede assignment or follow a lapse.
         with self.lock:
             row = self.data["pending"][claim]
-            # Empty ownership also means the lease lapsed. Only a query sent
-            # safely within the ORIGINAL lease can establish empty settlement;
-            # renew()'s maximum possible deadline cannot establish that fact.
-            if not held and (row["claim_started"] is None
-                             or request_started >= row["claim_started"] + SITE_LEASE - SETTLEMENT_MARGIN):
-                return  # Keep prior settlement or unresolved receipts for expiry/release.
-            row["seqs"] = list(held)
-            row["confirmed"] = True
-            self._resolved(claim)
+            # Discovery adds release targets; it cannot erase unacknowledged files.
+            row["seqs"] = sorted(set(row["seqs"]) | set(held))
+            row["settled"] = False
             if time.time() >= row["intent_until"]:
                 # The original request can no longer assign live receipts later.
                 row["intent_until"] = 0
                 row["reserved"] = 0
             self._save()
-        self.released(claim, [])
 
     def released(self, claim, seqs):
         with self.lock:
             row = self.data["pending"].get(claim)
             if row is None:
                 return
-            row["seqs"] = [s for s in row["seqs"] if s not in seqs]
-            if row["confirmed"] and not row["seqs"]:
+            acknowledged = set(row["seqs"]).intersection(seqs)
+            row["seqs"] = [s for s in row["seqs"] if s not in acknowledged]
+            if acknowledged and not row["seqs"]:
+                row["settled"] = True
+            if row["settled"]:
                 self._resolved(claim)
-            if not row["seqs"] and not row["batch"] and not row["intent_until"]:
+            if row["settled"] and not row["batch"] and not row["intent_until"]:
                 del self.data["pending"][claim]
             try:
                 self._save()
