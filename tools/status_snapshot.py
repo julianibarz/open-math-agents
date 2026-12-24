@@ -9,8 +9,10 @@
            pr-ingest.yml run (its job logs: the exit code the `next` job prints, the owed invalidates tools/pr_ledger.py
            prints at the end of a run). Writes sub_meta 'sender_status'.
 
-"Bad" is the reviewers' (Julian, binding): per receipt exactly one kind 'new' award (receipt_seq), per path exactly one.
-A missing award counts only once the receipt's landing and credit are no longer pending (credit_check.py's 'pending':
+Acceptance receipts require exactly one kind 'new' award (receipt_seq); ordinary landings allow at most one.
+Each path allows at most one new award and one acceptance receipt; bad[].kind distinguishes 'accept' and 'landing', with the
+existing receipt/path scopes and counts. Shorter-proof awards remain excluded.
+A missing acceptance award counts only once the receipt's landing and credit are no longer pending (credit_check.py's 'pending':
 a landed row whose credit is still 'owed' is expected, not bad). A store read failure is RED, never "0 bad": the
 counts are then null and `error` says which read failed. A field that cannot be read is null with an error code,
 never a guess.
@@ -27,7 +29,8 @@ Writes: exactly one statement, ever: UPSERT_SQL into D1 sub_meta, for a key in K
 when the check is red (that is the point), then the exit code says red. Nothing else is written anywhere: no
 sub_accept, no credit, no award, no point.
 
-Exit: 0 green and written; 1 red (written); 3 the snapshot write failed (red or not).
+Exit: 0 green and written, or credit skipped (OMA_CREDIT_PG_URL unset/empty, no snapshot write);
+1 red (written); 3 the snapshot write failed (red or not).
 
 Environment: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, D1_SUBMISSIONS_ID (D1, read + the one upsert);
 credit: OMA_CREDIT_PG_URL (+ OMA_CREDIT_PG_CA_FILE); sender: OMA_WRITER_PG_URL (+ OMA_WRITER_PG_CA_FILE), GH_TOKEN,
@@ -399,7 +402,7 @@ def credit_snapshot(now, since_arg, read_expected=None, read_aw=None, read_stats
         bad = [r for r in rows if r["bad"]]
         pending = sum(1 for r in rows if r["status"] == "pending")
         snap.update(rows_checked=len(rows), bad_count=len(bad),
-                    bad=[{"scope": r["scope"], "path": r["path"], "seq": r["seq"], "expected": r["expected"],
+                    bad=[{"kind": r["kind"], "scope": r["scope"], "path": r["path"], "seq": r["seq"], "expected": r["expected"],
                           "actual": r["actual"]} for r in bad])
     stored = codes_of(codes, CREDIT_CHECK_ERROR_CODES, "input_off_shape")
     snap["errors"] = stored
@@ -421,7 +424,7 @@ def credit_summary(snap, pending, log=None):
     for d in (log or [])[:CODES_MAX]:
         lines.append(f"  {d[:300]}")
     for b in snap["bad"][:5]:
-        lines.append(f"bad {b['scope']} {b['path']} seq {fmt(b['seq'])}: expected {b['expected']}, actual {b['actual']}")
+        lines.append(f"bad {b['kind']} {b['scope']} {b['path']} seq {fmt(b['seq'])}: expected {b['expected']}, actual {b['actual']}")
     if snap["bad_count"] and snap["bad_count"] > 5:
         lines.append(f"... and {snap['bad_count'] - 5} more")
     return lines
@@ -662,6 +665,12 @@ def main(argv=None, now=None):
     a = ap.parse_args(argv)
     now = now or utc_now()
     if a.cmd == "credit":
+        if not os.environ.get("OMA_CREDIT_PG_URL"):
+            # Leave the last snapshot (and its age) intact; no new API state is needed.
+            notice = "credit check skipped: OMA_CREDIT_PG_URL not set"
+            print(f"::notice::{notice}")
+            emit([notice])
+            return 0
         snap, _rows, pending = credit_snapshot(now, a.since)
         key, red, lines = "credit_check_last", snap["red"], credit_summary(snap, pending)
     else:

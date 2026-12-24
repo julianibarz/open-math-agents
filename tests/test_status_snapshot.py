@@ -7,6 +7,7 @@ the sender's fields and the pr-ingest log parsing. Problem ids and links: EXAMPL
 Run: python3 -I tests/test_status_snapshot.py
 """
 import contextlib, datetime as dt, io, json, os, re, sys, tempfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "tools"))
@@ -36,7 +37,12 @@ def ok(cond, msg, detail=""):
 def exp(seq, path, state="landed", credit="ok"):
     """a D1_SQL row: a receipt credited at acceptance inside the window"""
     return {"seq": seq, "path": path, "would_credit": 1, "accepted_at": IN, "credit_at": IN, "state": state, "credit": credit,
-            "n_total": None, "base_tables": 3}
+            "kind": "accept", "n_total": None, "base_tables": 4}
+
+
+def landing(seq, path, credit="ok"):
+    """a D1_SQL ordinary landing row: credit_at is the queue's landed_at"""
+    return {**exp(seq, path, credit=credit), "would_credit": None, "accepted_at": None, "kind": "landing"}
 
 
 def win(rows):
@@ -78,7 +84,7 @@ ok(set(s) == CREDIT_KEYS and not s["red"] and s["bad_count"] == 0 and s["rows_ch
 twice = [award(1, 1, "beta"), {"award_id": "log:2", "source": "solution", "problem_id": "beta",
                                 "link": "https://github.com/example/open-math-agents/pull/9"}]
 s, rows, _ = snap_of([exp(1, "proofs/beta.lean")], twice)
-ok(s["red"] and s["bad_count"] == 1 and s["bad"] == [{"scope": "path", "path": "proofs/beta.lean", "seq": None,
+ok(s["red"] and s["bad_count"] == 1 and s["bad"] == [{"kind": "accept", "scope": "path", "path": "proofs/beta.lean", "seq": None,
                                                        "expected": 1, "actual": 2}] and s["error"] is None,
    "a path credited twice is red, with its bad row", s)
 s, _, _ = snap_of([exp(1, "proofs/gamma.lean")], [award(1, 1, "gamma"), award(2, 1, "gamma", "closed")])
@@ -94,8 +100,56 @@ ok(not s["red"] and s["bad_count"] == 0 and pend == 6 and s["rows_checked"] == 6
    "landed with credit 'owed', claimed and queued: pending, not bad (green)", (s, pend))
 ok(any("6 pending" in x for x in ss.credit_summary(s, pend)), "the summary shows the pending count", ss.credit_summary(s, pend))
 s, _, _ = snap_of([{"seq": 9, "path": "proofs/theta.lean", "would_credit": 1, "accepted_at": IN, "credit_at": None,
-                    "state": None, "credit": None, "n_total": 1, "base_tables": 3}], [])
+                    "state": None, "credit": None, "kind": "accept", "n_total": 1, "base_tables": 4}], [])
 ok(s["red"] and s["bad_count"] == 2, "a receipt with no sub_queue row (unknown) counts bad", s)
+
+# --- ordinary landings: at most one new award per receipt/path, shorter awards still excluded -----------------------
+s, rows, pend = snap_of([landing(20, "proofs/ordinary.lean")], [award(20, 20, "ordinary")])
+ok(not s["red"] and s["rows_checked"] == 2 and s["bad_count"] == 0 and pend == 0
+   and all(r["kind"] == "landing" for r in rows), "an ordinary landing with one new award is green", s)
+s, rows, _ = snap_of([landing(20, "proofs/ordinary.lean")], [award(20, 20, "ordinary"), award(21, 20, "ordinary")])
+ok(s["red"] and s["bad_count"] == 2 and all(b["kind"] == "landing" and b["actual"] == 2 for b in s["bad"])
+   and {b["scope"] for b in s["bad"]} == {"receipt", "path"} and s["errors"] == [],
+   "a twice-awarded ordinary receipt has distinct landing bad rows, no new error code", s)
+ok(any("bad landing receipt" in line for line in ss.credit_summary(s, 0)), "the summary identifies the landing rule")
+s, rows, _ = snap_of([landing(20, "proofs/ordinary.lean"), landing(21, "proofs/ordinary.lean")],
+                     [award(20, 20, "ordinary"), award(21, 21, "ordinary")])
+ok(s["red"] and s["bad"] == [{"kind": "landing", "scope": "path", "path": "proofs/ordinary.lean", "seq": None,
+                               "expected": 2, "actual": 2}], "two new awards from ordinary receipts on one path are bad", s)
+s, rows, pend = snap_of([landing(20, "proofs/ordinary.lean", credit="owed")], [])
+ok(not s["red"] and s["bad_count"] == 0 and pend == 2 and all(r["status"] == "pending" for r in rows),
+   "an ordinary landing awaiting credit is pending, not bad", (s, rows))
+s, rows, pend = snap_of([landing(seq, "proofs/ordinary.lean", credit="owed") for seq in (20, 21)], [])
+ok(not s["red"] and s["bad_count"] == 0 and pend == 3 and len(rows) == 3
+   and all(r["status"] == "pending" for r in rows), "two owed landings before any award stay pending, not bad", (s, rows))
+s, rows, pend = snap_of([landing(20, "proofs/ordinary.lean")], [])
+ok(not s["red"] and s["bad_count"] == 0 and pend == 0 and all(r["status"] == "ok" for r in rows),
+   "an ordinary landing marked credit ok may have no new award", s)
+for extra_new in (False, True):
+    aw = [award(21, 20, "ordinary", "shorter")] + ([award(20, 20, "ordinary")] if extra_new else [])
+    s, rows, _ = snap_of([landing(20, "proofs/ordinary.lean")], aw)
+    ok(not s["red"] and s["bad_count"] == 0 and all(r["status"] == "ok" for r in rows),
+       f"shorter is excluded: {'one new award remains clean' if extra_new else 'no new award is allowed'}", s)
+s, rows, pend = snap_of([landing(20, "proofs/ordinary.lean")],
+                        [award(19, 19, "ordinary"), award(20, 20, "ordinary", "shorter")])
+ok(not s["red"] and s["bad_count"] == 0 and pend == 0 and all(r["status"] == "ok" for r in rows),
+   "a shorter-proof landing with the original award on an earlier receipt is green", (s, rows))
+s, rows, _ = snap_of([exp(20, "proofs/ordinary.lean"), landing(21, "proofs/ordinary.lean")],
+                     [award(20, 20, "ordinary"), award(21, 21, "ordinary")])
+ok(s["red"] and s["bad_count"] == 1 and s["bad"][0]["kind"] == "landing" and s["bad"][0]["scope"] == "path",
+   "accept and ordinary receipts share the existing per-path check", s)
+for owner in (20, 21):
+    s, rows, pend = snap_of([exp(20, "proofs/ordinary.lean"), landing(21, "proofs/ordinary.lean")],
+                            [award(20, owner, "ordinary")])
+    ok(s["red"] == (owner == 21) and s["bad_count"] == (2 if owner == 21 else 0) and pend == 0,
+       f"mixed receipts: acceptance still needs its own award (owner {owner})", (s, rows))
+s, rows, pend = snap_of([exp(20, "proofs/ordinary.lean"), landing(21, "proofs/ordinary.lean", credit="owed")], [])
+ok(s["red"] and s["bad_count"] == 2 and pend == 1,
+   "an owed ordinary landing cannot hide a missing settled acceptance award", (s, rows))
+s, rows, pend = snap_of([exp(seq, "proofs/ordinary.lean", credit="owed") for seq in (20, 21)]
+                        + [landing(22, "proofs/ordinary.lean", credit="owed")], [])
+ok(s["red"] and s["bad_count"] == 1 and s["bad"][0]["scope"] == "path" and pend == 3,
+   "an ordinary landing cannot hide multiple pending acceptance receipts on one path", (s, rows))
 
 # --- read failures: red, counts null, never "0 bad" ------------------------------------------------------------------
 s, _, _ = ss.credit_snapshot(NOW, SINCE, raises("d1_unreadable", "D1 HTTP 500"), stub_awards([]), stats())
@@ -157,6 +211,7 @@ for name, rows_in in (("a row without credit_at and would_credit", [whole[0], {k
                       ("a row cut (n_total 2, one row)", whole[:1]),
                       ("a row without n_total", [whole[0], {k: v for k, v in whole[1].items() if k != "n_total"}]),
                       ("a seq of the wrong type", [whole[0], {**whole[1], "seq": "2"}]),
+                      ("only three of four base tables", [{**r, "base_tables": 3} for r in whole]),
                       ("a row that is not an object", [whole[0], None])):
     s, _, _ = ss.credit_snapshot(NOW, SINCE, lambda x, r=rows_in: r, stub_awards([award(1, 1, "a"), award(2, 2, "b")]), stats())
     ok(s["red"] and s["bad_count"] is None and s["rows_checked"] is None and s["error"] == "d1_rows_partial",
@@ -190,6 +245,29 @@ ok(s["bad_count"] == 4000 and 0 < len(s["bad"]) < 4000 and len(v) <= ss.CAP_CHAR
 
 real_read_d1, real_stats, real_awards = ss.read_d1_expected, ss.read_award_stats, ss.read_awards
 
+# --- missing credit URL: notice + success, no reads, no snapshot (including no false zero) ---------------------------
+for missing in (None, ""):
+    with tempfile.TemporaryDirectory() as skip_dir, patch.dict(os.environ):
+        if missing is None:
+            os.environ.pop("OMA_CREDIT_PG_URL", None)
+        else:
+            os.environ["OMA_CREDIT_PG_URL"] = missing
+        skip_summary = os.path.join(skip_dir, "summary.md")
+        os.environ["GITHUB_STEP_SUMMARY"] = skip_summary
+        os.environ["CLOUDFLARE_API_TOKEN"] = "unchanged-fixture-token"
+        output = io.StringIO()
+        with patch.object(ss, "credit_snapshot", side_effect=AssertionError("unexpected credit read")), \
+             patch.object(ss, "write_snapshot", side_effect=AssertionError("unexpected snapshot write")), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            rc = ss.main(["credit", "--since", SINCE], now=NOW)
+        notice = "credit check skipped: OMA_CREDIT_PG_URL not set"
+        with open(skip_summary) as f:
+            summary_text = f.read()
+        ok(rc == 0 and f"::notice::{notice}" in output.getvalue().splitlines()
+           and notice in summary_text.splitlines() and "0 bad" not in output.getvalue() + summary_text
+           and os.environ["CLOUDFLARE_API_TOKEN"] == "unchanged-fixture-token",
+           f"credit URL {'unset' if missing is None else 'empty'}: notice, summary, exit 0, no reads or writes")
+
 # --- the write: one upsert, allowed keys only, written even when red -------------------------------------------------
 calls = []
 real_query = ss.d1_query
@@ -201,6 +279,7 @@ except ValueError:
     print("ok: write_snapshot refuses any other sub_meta key")
 ss.read_d1_expected = raises("d1_unreadable", "D1 HTTP 503")
 ss.read_award_stats = stats()
+os.environ["OMA_CREDIT_PG_URL"] = "postgresql://u:p@h.example/db"
 os.environ.pop("GITHUB_STEP_SUMMARY", None)
 rc = ss.main(["credit", "--since", SINCE], now=NOW)
 ok(rc == 1 and len(calls) == 1 and calls[0][0] == ss.UPSERT_SQL and calls[0][1][0] == "credit_check_last"
@@ -392,6 +471,27 @@ ok(all(ISO_RE.match(t) for x in samples for t in times(x)), "every stored time i
    [list(times(x)) for x in samples])
 ok(all(c in ss.CREDIT_CHECK_ERROR_CODES for c in stored[0]["errors"]) and all(c in ss.SENDER_ERROR_CODES for c in stored[1]["errors"]),
    "only documented codes are stored", stored)
+
+# Missing credit configuration never skips sender work or suppresses its failure.
+with patch.dict(os.environ), patch.object(ss, "read_ledger", raises("writer_store_unreadable")), \
+     patch.object(ss, "read_last_run", raises("github_unreadable")), \
+     patch.object(ss, "d1_query", return_value=[]) as query, contextlib.redirect_stdout(io.StringIO()):
+    os.environ.pop("OMA_CREDIT_PG_URL", None)
+    sender_rc = ss.main(["sender"], now=NOW)
+    sender_params = query.call_args.args[1]
+ok(sender_rc == 1 and query.call_count == 1 and sender_params[0] == "sender_status"
+   and json.loads(sender_params[1])["red"], "missing credit URL still lets sender failure exit 1 and write its snapshot")
+
+# The real psql wrapper opens one READ ONLY transaction; its process is stubbed, no network or live database.
+def capture_psql(args, **kwargs):
+    with open(args[args.index("-f") + 1]) as f:
+        sent_sql = f.read()
+    ok("-1" in args and "-X" in args and "ON_ERROR_STOP=1" in args
+       and sent_sql.startswith("SET TRANSACTION READ ONLY;"), "psql keeps READ ONLY inside its single transaction")
+    return _Out(0, "fixture output")
+with patch.object(ss.subprocess, "run", capture_psql):
+    ok(ss.psql(ss.cc.awards_sql({"proofs/ordinary.lean"}), {}, "credit store", "award_log_unreadable", csv_out=True)
+       == "fixture output", "ordinary awards use the read-only psql wrapper")
 
 if FAILS:
     print(f"{len(FAILS)} failure(s)", file=sys.stderr)

@@ -21,12 +21,17 @@ The check (Julian's SQL, CHECK_SQL below; real_credits = those award rows, NOTHI
             credit: COALESCE(sub_accept_double.credit_at, sub_accept.accepted_at when would_credit = 1) >= --since. A
             receipt first evaluated before the window and credited inside it is in (credit_at); so is one eligible and
             later refused (credit_at is its FIRST eligible evaluation, never cleared).
-  receipt   per expected receipt: exactly 1 'new' award with that receipt_seq and path.
-  path      per path of an expected receipt: exactly 1 expected receipt, exactly 1 'new' award of ANY identity (receipt,
-            pull request, a reduction's '#closed' parent credit, at any time) for that path, and that award its receipt's.
+            Also ordinary sub_queue landings (state 'landed', credit 'ok') with landed_at >= --since, plus landings
+            still awaiting credit so a missing award stays pending. Their path is sub_receipts.path, keyed by seq. A receipt
+            already selected through acceptance is checked only once. Other landings have kind 'landing' (acceptance:
+            'accept'); a path involving either kind of receipt is grouped ONCE, tagged 'landing' if any is a landing.
+  receipt   per acceptance receipt: exactly 1 'new' award with that receipt_seq and path; per ordinary landing: at most 1.
+  path      per path of an expected receipt: at most 1 'new' award of ANY identity (receipt, pull request, a reduction's
+            '#closed' parent credit, at any time). If acceptance receipts are present, exactly 1 acceptance receipt,
+            exactly 1 'new' award, and that award its receipt's. Ordinary landings may have no new award.
   Shorter-proof awards are left out on purpose. Receipt rows and path rows are separate checks (never added up).
-  Each row gets a status: ok; bad (credited 0 times once nothing is pending, or more than once); pending (no award yet
-  while the receipt's landing or credit is still owed: sub_queue state queued/claimed, or landed/accepted with credit
+  Each row gets a status: ok; bad (acceptance credited 0 times once nothing is pending, or credited more than once);
+  pending (no award yet while the receipt's landing or credit is still owed: sub_queue state queued/claimed, or landed/accepted with credit
   not 'ok' or 'refused'); unknown (the receipt has no sub_queue row: nothing can be said, counted as bad).
   --mode shadow (OMA_ACCEPT_CREDIT "0": nothing is credited at acceptance) checks the same rows against the REAL awards
   only (the receipt landing the normal way gives the award it would have had at acceptance): a would-credit receipt
@@ -77,10 +82,10 @@ RECEIPT_URL = re.compile(r"/r/(\d{1,18})#(.+)$")
 PR_URL = re.compile(r"^https://github\.com/[^/]+/[^/]+/pull/(\d+)(?:#(.+))?$")
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 # the columns of every D1_SQL row (n_total: how many rows the statement returned, COUNT(*) OVER ())
-# (base_tables: how many of the three sources are base tables in sqlite_master, review round 3 follow-up: a view swapped
-# in for one of them could hide rows; anything but 3 stops the check)
-D1_COLUMNS = ("seq", "path", "would_credit", "accepted_at", "credit_at", "state", "credit", "n_total", "base_tables")
-D1_SOURCES = ("sub_accept", "sub_accept_double", "sub_queue")
+# (base_tables: how many of the four sources are base tables in sqlite_master, review round 3 follow-up: a view swapped
+# in for one of them could hide rows; anything but 4 stops the check)
+D1_COLUMNS = ("seq", "path", "would_credit", "accepted_at", "credit_at", "state", "credit", "kind", "n_total", "base_tables")
+D1_SOURCES = ("sub_accept", "sub_accept_double", "sub_queue", "sub_receipts")
 
 
 class CheckInputError(ValueError):
@@ -103,22 +108,37 @@ PATH_RE = {
 CREDIT_AT = "COALESCE({d}.credit_at, CASE WHEN {a}.would_credit = 1 THEN {a}.accepted_at END)"
 MS = "CAST(ROUND((julianday({x}) - 2440587.5) * 86400000) AS INTEGER)"
 
-# D1 (oma-submissions): the accept's decisions, read only. sub_accept and sub_accept_double are ACCEPT_SCHEMA's
-# (lib/acceptshadow.ts; both created together); sub_queue is the store's. {since_ms}: an integer (since_ms()). A row
+# D1 (oma-submissions): the accept's decisions and ordinary landings, read only. sub_accept and sub_accept_double are ACCEPT_SCHEMA's
+# (lib/acceptshadow.ts; both created together); sub_queue and sub_receipts are the store's. {since_ms}: an integer
+# (since_ms()). A row
 # whose credit time is set but does not parse is returned too (fail closed: run_check stops on it, naming its seq).
-# n_total (the same statement's row count) lets the reader prove it got every row (check_d1_rows).
-D1_SQL = """SELECT a.seq, a.path, a.would_credit, a.accepted_at, d.credit_at, q.state, q.credit, COUNT(*) OVER () AS n_total,
-       (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sub_accept', 'sub_accept_double', 'sub_queue')) AS base_tables
+# credit_at for kind 'landing' is landed_at (not updated_at, which retries can change). The ordinary branch also keeps
+# credit-pending landings; refused landings are not expected to receive a new award. An invalid/missing landing time
+# or receipt path must reach validation, never disappear. n_total counts the whole union in the same SELECT.
+D1_SQL = """WITH accept_window AS (
+SELECT a.seq, a.path, a.would_credit, a.accepted_at, d.credit_at, q.state, q.credit, 'accept' AS kind
 FROM sub_accept a LEFT JOIN sub_accept_double d ON d.seq = a.seq LEFT JOIN sub_queue q ON q.seq = a.seq
 WHERE """ + MS.format(x=CREDIT_AT.format(d="d", a="a")) + """ >= {since_ms}
    OR (""" + CREDIT_AT.format(d="d", a="a") + """ IS NOT NULL AND julianday(""" + CREDIT_AT.format(d="d", a="a") + """) IS NULL)
-ORDER BY a.seq"""
+), expected AS (
+SELECT * FROM accept_window
+UNION ALL
+SELECT q.seq, (SELECT r.path FROM sub_receipts r WHERE r.seq = q.seq),
+       NULL, NULL, q.landed_at, q.state, q.credit, 'landing'
+FROM sub_queue q
+WHERE q.state = 'landed' AND COALESCE(q.credit, '') <> 'refused'
+  AND (""" + MS.format(x="q.landed_at") + """ >= {since_ms} OR julianday(q.landed_at) IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM accept_window a WHERE a.seq = q.seq)
+)
+SELECT e.*, COUNT(*) OVER () AS n_total,
+       (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sub_accept', 'sub_accept_double', 'sub_queue', 'sub_receipts')) AS base_tables
+FROM expected e ORDER BY e.seq"""
 
 # Julian's SQL (19 Dec 21:09Z) with real_credits bound to the award rows and each row's status (ok, bad, pending,
-# unknown). :since is a bound parameter. No award is synthesized: a receipt without its own award is never ok.
+# unknown). :since is a bound parameter. No award is synthesized: an acceptance receipt without its own award is never ok.
 CHECK_SQL = """
 WITH expected AS (
-  SELECT a.seq, a.path, x.state, x.credit, x.seq IS NULL AS unknown,
+  SELECT a.seq, a.path, a.kind, x.state, x.credit, x.seq IS NULL AS unknown,
          COALESCE(x.state IN ('queued', 'claimed') OR (x.state IN ('landed', 'accepted') AND COALESCE(x.credit, '') NOT IN ('ok', 'refused')), 0) AS pending
   FROM exp_accept a LEFT JOIN exp_double d ON d.seq = a.seq LEFT JOIN exp_queue x ON x.seq = a.seq
   WHERE """ + MS.format(x=CREDIT_AT.format(d="d", a="a")) + """ >= :since_ms
@@ -129,24 +149,28 @@ WITH expected AS (
 ), per_path AS (
   SELECT path, COUNT(*) AS n FROM credits GROUP BY path
 ), receipts AS (
-  SELECT e.seq, e.path, e.pending, e.unknown, COALESCE(c.n, 0) AS n,
+  SELECT e.seq, e.path, e.kind, e.pending, e.unknown, COALESCE(c.n, 0) AS n,
          CASE WHEN e.unknown THEN 'unknown' WHEN COALESCE(c.n, 0) = 1 THEN 'ok' WHEN COALESCE(c.n, 0) > 1 THEN 'bad'
-              WHEN e.pending THEN 'pending' ELSE 'bad' END AS status
+              WHEN e.pending THEN 'pending' WHEN e.kind = 'landing' THEN 'ok' ELSE 'bad' END AS status
   FROM expected e LEFT JOIN per_receipt c ON c.receipt_seq = e.seq AND c.path = e.path
 ), paths AS (
-  SELECT r.path, COUNT(*) AS n, MIN(r.pending) AS all_pending, MAX(r.unknown) AS any_unknown,
-         SUM(r.status = 'ok') AS n_ok, SUM(r.status = 'pending') AS n_pending, COALESCE(MAX(c.n), 0) AS awards
+  SELECT r.path, CASE WHEN MAX(r.kind = 'landing') THEN 'landing' ELSE 'accept' END AS kind,
+         COUNT(*) AS n, MIN(r.pending) AS all_pending, MAX(r.unknown) AS any_unknown,
+         SUM(r.kind = 'accept') AS n_accept, SUM(r.kind = 'accept' AND r.status = 'ok') AS n_accept_ok,
+         SUM(r.kind = 'accept' AND r.status = 'pending') AS n_accept_pending,
+         SUM(r.status = 'pending') AS n_pending, COALESCE(MAX(c.n), 0) AS awards
   FROM receipts r LEFT JOIN per_path c ON c.path = r.path GROUP BY r.path
 )
 SELECT 'receipt' AS scope, r.path, r.seq, 1 AS expected, r.n AS actual, r.pending AS pending, r.status,
-       r.status IN ('bad', 'unknown') AS bad
+       r.status IN ('bad', 'unknown') AS bad, r.kind
 FROM receipts r
 UNION ALL
-SELECT 'path', path, NULL, n, awards, all_pending, status, status IN ('bad', 'unknown')
-FROM (SELECT p.*, CASE WHEN p.n <> 1 OR p.awards > 1 THEN 'bad'
+SELECT 'path', path, NULL, n, awards, all_pending, status, status IN ('bad', 'unknown'), kind
+FROM (SELECT p.*, CASE WHEN p.n_accept > 1 OR p.awards > 1 THEN 'bad'
                        WHEN p.any_unknown THEN 'unknown'
-                       WHEN p.awards = 1 AND p.n_ok = p.n THEN 'ok'
-                       WHEN p.awards = 0 AND p.n_pending > 0 THEN 'pending'
+                       WHEN p.n_accept = 0 OR (p.awards = 1 AND p.n_accept_ok = 1)
+                         THEN CASE WHEN p.n_pending > 0 THEN 'pending' ELSE 'ok' END
+                       WHEN p.awards = 0 AND p.n_accept_pending > 0 THEN 'pending'
                        ELSE 'bad' END AS status FROM paths p)
 ORDER BY 1, 2, 3
 """
@@ -220,6 +244,10 @@ def check_d1_rows(rows):
             raise CheckInputError("d1_rows_partial", f"D1 row seq {seq}: would_credit off shape")
         if not all(_opt_str(r[k]) for k in ("accepted_at", "credit_at", "state", "credit")):
             raise CheckInputError("d1_rows_partial", f"D1 row seq {seq}: a column of the wrong type")
+        if r["kind"] not in ("accept", "landing"):
+            raise CheckInputError("d1_rows_partial", f"D1 row seq {seq}: kind off shape")
+        if r["kind"] == "landing" and (r["state"] != "landed" or r["credit"] == "refused" or ms_of(r["credit_at"]) is None):
+            raise CheckInputError("d1_rows_partial", f"D1 row seq {seq}: landing state or time off shape")
         if not (isinstance(n, int) and not isinstance(n, bool) and n == len(rows)):
             raise CheckInputError("d1_rows_partial", f"D1 export: {len(rows)} rows, the statement counted {str(n)[:20]}")
         if r["base_tables"] != len(D1_SOURCES) or isinstance(r["base_tables"], bool):
@@ -239,6 +267,8 @@ def d1_rows(args):
         con.row_factory = sqlite3.Row
         try:
             return check_d1_rows([dict(r) for r in con.execute(sql)])
+        except sqlite3.Error:
+            raise CheckInputError("d1_unreadable", "D1 SQLite read failed") from None
         finally:
             con.close()
     if args.d1_json:
@@ -465,13 +495,14 @@ def run_check(d1, awards, since):
             raise CheckInputError("d1_rows_partial", f"D1 row seq {str(r.get('seq'))[:20]}: its credit time is not an ISO UTC time")
     con = sqlite3.connect(":memory:")
     con.executescript("""
-      CREATE TABLE exp_accept (seq INTEGER PRIMARY KEY, path TEXT NOT NULL, would_credit INTEGER, accepted_at TEXT);
+      CREATE TABLE exp_accept (seq INTEGER PRIMARY KEY, path TEXT NOT NULL, would_credit INTEGER, accepted_at TEXT, kind TEXT NOT NULL);
       CREATE TABLE exp_double (seq INTEGER PRIMARY KEY, credit_at TEXT);
       CREATE TABLE exp_queue (seq INTEGER PRIMARY KEY, state TEXT, credit TEXT);
       CREATE TABLE real_credits (award_id TEXT PRIMARY KEY, receipt_seq INTEGER, path TEXT NOT NULL, kind TEXT NOT NULL, link TEXT);
     """)
     for r in d1:
-        con.execute("INSERT INTO exp_accept VALUES (?, ?, ?, ?)", (int(r["seq"]), r["path"], r.get("would_credit"), r.get("accepted_at")))
+        con.execute("INSERT INTO exp_accept VALUES (?, ?, ?, ?, ?)",
+                    (int(r["seq"]), r["path"], r.get("would_credit"), r.get("accepted_at"), r["kind"]))
         if r.get("credit_at") is not None:
             con.execute("INSERT INTO exp_double VALUES (?, ?)", (int(r["seq"]), r["credit_at"]))
         # (a receipt with no sub_queue row has no exp_queue row: its status is 'unknown', never pending or clean)
@@ -531,9 +562,9 @@ def _run(a):
         for r in rows:
             print(json.dumps(r, sort_keys=True))
     else:
-        print("scope\tpath\tseq\texpected\tactual\tstatus")
+        print("kind\tscope\tpath\tseq\texpected\tactual\tstatus")
         for r in rows:
-            print("\t".join("" if r[k] is None else str(r[k]) for k in ("scope", "path", "seq", "expected", "actual", "status")))
+            print("\t".join("" if r[k] is None else str(r[k]) for k in ("kind", "scope", "path", "seq", "expected", "actual", "status")))
     n_r = sum(1 for r in rows if r["scope"] == "receipt")
     n_p = len(rows) - n_r
     empty = n_r == 0

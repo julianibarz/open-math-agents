@@ -7,9 +7,20 @@ an optional `since`). It writes the two snapshots `GET /api/ledger-status` passe
 ## What it does
 
 - **credit** — `tools/credit_check.py`'s own check (its `D1_SQL`, `awards_sql`, `load_awards`, `run_check`, imported,
-  not changed) over `[since, now)`. D1 is read through the Cloudflare D1 HTTP API, and the award log
+  reused by the snapshot builder) from `since`. D1 is read through the Cloudflare D1 HTTP API, and the award log
   (`public.oma_credit_awards`, 041) through `psql -1` in a `READ ONLY` transaction. "Bad" is the reviewers' definition:
-  per receipt exactly one `new` award with its `receipt_seq`, and per path exactly one. A missing award counts only
+  per receipt exactly one `new` award with its `receipt_seq` and path, and per path exactly one. This now includes
+  ordinary `sub_queue` landings (`state = 'landed'`, `credit = 'ok'`) with `landed_at >= since`, even without a
+  `sub_accept` row or after an acceptance outside the window. `sub_receipts.path`, keyed by the queue row's `seq`, supplies the path;
+  `updated_at` does not select the window. A receipt already selected through acceptance is checked only once.
+  Landings still awaiting credit are also included to report pending work; refused ordinary landings are excluded.
+  The existing per-path definition is unchanged: group by the canonical file path, with exactly one expected receipt
+  and one `new` award of **any** identity or age (including a PR or a reduction's `#closed` parent credit), belonging
+  to that receipt. No proof-content/hash grouping is added. Acceptance and ordinary receipts share that path check.
+  **`shorter` events remain excluded** from both counts: one `new` plus a `shorter` is good; a `shorter` alone does
+  not fill a missing `new` award. `bad[]` keeps `scope`, `path`, `seq`, `expected`, and `actual`, and adds `kind`:
+  `accept` for the existing rule, `landing` for ordinary landings (also for a path involving both kinds).
+  A missing award counts only
   once the landing and the credit are no longer pending (`queued`/`claimed`, or landed/accepted with the credit not yet
   `ok`/`refused`, for example `owed` until the site lane's claim closes). Pending rows are not bad. **Red** means a bad
   or unknown row, any failed read, or any of the fail-closed codes below. When a read fails, `rows_checked` and
@@ -26,12 +37,14 @@ an optional `since`). It writes the two snapshots `GET /api/ledger-status` passe
   A field that cannot be read is `null`, with a code in `error`. **Any** code makes the sender status red, notes
   included (no exit code, owed doubts unreadable, a value of the wrong kind).
 - **The one write** — `INSERT INTO sub_meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`, only for
-  those two keys. It runs even when the check is red, and then the job fails. Nothing else is written: no
+  those two keys. It runs even when the check is red, and then the job fails. A skipped credit check makes no credit
+  snapshot write (see below). Nothing else is written: no
   `sub_accept`, no award, no credit, no point.
 - **Job summary** — a few lines you can paste into Discord: RED/GREEN, bad count, rows checked, pending count,
   awards in the last hour, the first bad rows, and the sender's line.
 
-Exit codes of `tools/status_snapshot.py`: 0 green and written, 1 red and written, 3 the write failed.
+Exit codes of `tools/status_snapshot.py`: 0 green and written **or credit skipped without a write**, 1 red and written,
+3 the write failed.
 
 ## What is stored: codes and strict times only (review round 2)
 
@@ -39,7 +52,9 @@ Exit codes of `tools/status_snapshot.py`: 0 green and written, 1 red and written
 ([ledger-status.md](ledger-status.md), `lib/ledgerstatus.ts`); no upstream text is ever stored or printed (a psql or
 Cloudflare message can quote a DSN, a host, a user or a token: `pg_error` keeps a fixed category for the job log, and
 `_cf_errors` keeps Cloudflare's numeric codes only). Every time is strict ISO 8601 UTC with milliseconds, or `null`.
-`tests/test_status_snapshot.py` checks both code sets against `lib/ledgerstatus.ts`.
+`tests/test_status_snapshot.py` checks both code sets against `lib/ledgerstatus.ts` when that file is available.
+The ordinary-landing rule and the missing-secret skip introduce **no new error codes**. Invalid landing data uses
+the existing `d1_rows_partial`; the existing `receipt`/`path` scopes are retained.
 
 | code | when (credit_check_last) |
 | --- | --- |
@@ -50,7 +65,7 @@ Cloudflare message can quote a DSN, a host, a user or a token: `pg_error` keeps 
 | `award_log_unmarked` | the export has no marker row (not the award log, or cut before its marker) |
 | `award_log_incomplete` | the marker's `log_rows` differs from the rows received, the marker is not last or not alone, or this login does not see every row (`log_full_view` false: RLS without a full `USING (true)` SELECT policy for it, or a restrictive policy) |
 | `d1_unreadable` | the D1 read failed |
-| `d1_rows_partial` | a D1 row misses a column or has one of the wrong type, a `seq` repeats, the rows differ from the statement's own `n_total` (`COUNT(*) OVER ()`), or a credit time does not parse |
+| `d1_rows_partial` | a D1 row misses a column or has one of the wrong type (including `kind` or the landing's receipt path), a `seq` repeats, the rows differ from the statement's own `n_total` (`COUNT(*) OVER ()` over acceptance and landing rows), one of the four D1 sources is not a base table, or a credit/landing time does not parse |
 | `d1_window_empty` | no expected receipt in the window: nothing is proven, so never green |
 | `input_off_shape` | anything else the check cannot vouch for (a path the store cannot key, a repeated `award_id`) |
 
@@ -78,7 +93,13 @@ numbers); `/api/ledger-status` currently reads those two as times, so it shows `
 | `OMA_CREDIT_PG_CA_PEM` | variable | **new, optional**: that endpoint's root CA (Supabase's), PEM |
 | `CREDIT_CHECK_SINCE` | variable | **new, optional**: a fixed window start (ISO UTC, for example the credit go-live); default is the last 24 h |
 
-Until `OMA_CREDIT_PG_URL` is set, every run is red with `error: "credit store not configured"`. That is on purpose.
+If `OMA_CREDIT_PG_URL` is unset or empty, `tools/status_snapshot.py credit` exits **0**, prints
+`::notice::credit check skipped: OMA_CREDIT_PG_URL not set`, and adds the line
+`credit check skipped: OMA_CREDIT_PG_URL not set` to the GitHub job summary. It performs no credit reads and writes
+**nothing** to `credit_check_last`: an existing snapshot keeps its original timestamp and ages normally; if none
+exists, none is created. It never publishes a misleading "0 bad" result or a new skipped-state shape, so no site
+change is needed for the skip. The sender step still runs and can fail the job. `CLOUDFLARE_API_TOKEN` handling is
+unchanged. A nonempty but invalid credit URL remains a read error, not a skip.
 
 A read-only login for the credit store is for the owner to review and apply; it is not applied here. RLS is on for
 `oma_credit_awards`, and without a policy a login other than the owner reads **zero rows**. The job refuses that case
@@ -95,9 +116,11 @@ create policy oma_credit_check_read on public.oma_credit_awards for select to om
 
 ## Notes
 
-- Each run reads all of `sub_accept`: the window's `COALESCE(...)` cannot use `sub_accept_at`. Expect about 96 full
-  reads a day.
+- Each configured run reads `sub_accept` and ordinary landings in `sub_queue`: the window's `COALESCE(...)` cannot
+  use `sub_accept_at`. Expect about 96 runs a day. Award rows remain unbounded in time for each selected path, as the
+  per-path rule requires.
 - In `sender_status`, `from_sweep` and `caught_up_sweep` are sweep **numbers** (bigint columns in 040), even though
   ledger-status.md's example shows them as ISO. They are stored as integers; the page shows them as `null` until
   `lib/ledgerstatus.ts` reads them as integers. `sender_status` also has `red`, `error` and `errors` (codes).
-- Tests: `python3 -I tests/test_status_snapshot.py` (stubbed reads; no network, no database).
+- Tests: `python3 -I -B tests/test_credit_check.py` and `python3 -I -B tests/test_status_snapshot.py` (self-contained
+  SQLite fixtures and stubbed D1/award reads; no network or live database).

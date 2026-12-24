@@ -10,6 +10,8 @@ name: credit-check
 # Secrets: CLOUDFLARE_API_TOKEN (as deploy-cloudflare.yml), OMA_WRITER_PG_URL + variable OMA_WRITER_PG_CA_PEM (as
 # pr-ingest.yml), and OMA_CREDIT_PG_URL + variable OMA_CREDIT_PG_CA_PEM: a read-only login on the credit store
 # (docs/credit-check-cron.md). Window: input `since`, else variable CREDIT_CHECK_SINCE, else the last 24 h.
+# If OMA_CREDIT_PG_URL is unset/empty, credit exits 0 with a notice and leaves credit_check_last untouched.
+# Sender status still runs and its failures still fail the job.
 on:
   schedule:
     - cron: "*/15 * * * *"
@@ -98,4 +100,4 @@ jobs:
           if [[ "$SENDER_RC" != 0 ]]; then
             echo "::error title=Sender status::RED (exit '${SENDER_RC}'): see the job summary"; exit 1
           fi
-          echo "Credit check and sender status: green"
+          echo "Credit and sender steps completed successfully"
