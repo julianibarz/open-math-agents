@@ -47,6 +47,18 @@ From the ON-fix r2 reviews (fresh Codex LGTM, Neon LGTM; no content, wrong-skip 
 - (P2, Codex) `credit_owed` in the summary (lib/submitstore.ts ~2978) still counts requeued/rejected rows whose
   preserved `credit='owed'` label `owed()` excludes; separate those labels from the payable backlog.
 
+From the round-2 confirm of 4abc0d6 (Codex LGTM; Neon CHANGES 2; last round, not fixed here):
+- (wrong credit, Neon) `ledger-status`'s last-hour `credited`/`would_credit` (lib/ledgerstatus.ts:251-256) treat any
+  `sub_queue.credit IS NOT NULL` as acceptance credit, so a receipt refused at acceptance (or evaluated in shadow
+  mode) that later lands through a normal lane is counted as credited. Display counters only; no award changes.
+  Fix: count retained acceptance credit only for rows whose sub_accept row was credited (would_credit = 1 at
+  acceptance, or a `mirror:` requeue of such a row), not any queue credit.
+- (wrong credit, Neon) a `--sweep` that awards an accepted receipt via `/api/verdict` and posts `credit: "ok"` later
+  in the batch can race `mirror_requeue`: `store.credit` (lib/submitstore.ts:2719-2721) requires state
+  `landed`/`accepted`, so the `ok` is dropped for the now-`queued` row, and a later re-acceptance or landing can award
+  it again. Fix: in `store.credit`, also record `ok` for a row that still holds a credit label
+  (`state IN ('landed','accepted') OR (? = 'ok' AND credit IS NOT NULL)`, and `credit IS NULL OR credit != 'ok'`).
+
 ## Go-live preconditions
 
 The mirror now binds `acceptance.hzSeq` to the signed record counter and `acceptance.hzKeyId` to its key.
