@@ -6,7 +6,7 @@
 # when it is installed. Each case is one claim (ACCEPT_LANE_ONCE=1) unless it says otherwise:
 #   0 the pure-Python signer: RFC 8032 vector 1; the same signatures as `cryptography` (when installed)
 #   1 live, the full loop: health and capacity, main_state (acceptMode live), claim (lane id c<14>hzl<hex>, n = room),
-#     one POST, events, receipts verified here (snapshot_commit != env_commit: still sent), accept (one credited), a
+#     one POST, events, receipts verified here (snapshot_commit != env_commit: still sent), accept (one accepted), a
 #     signed rejection reported "rejected", a Lean timeout given back (slow, delayed)
 #   2 live: ACCEPT_LANE_REJECT=defer gives a rejection back; the site's rejection switch off: the report is refused,
 #     sent again without rejections; an unsigned rejection is given back
@@ -22,7 +22,7 @@
 #   9 a proof whose statement is in the same claim is not sent; a content that does not match its git blob is not sent
 #  10 shadow: a sample (10 files of a room of 120), every file released at once with laneSkip (the site marks it),
 #     would-credit logged; claimed again: the marked files are left out of the claim; a claim of n=10 never gives 11+
-#  11 accept in chunks under the site's body cap (a cap lowered for the test): every file credited, no 413; one
+#  11 accept in chunks under the site's body cap (a cap lowered for the test): every file accepted, no 413; one
 #     unchunked call (a chunk as large as the cap allows) would have met the 413
 #  12 every site 429 logged on its own line with a count, and counted in the status file
 #  13 live: the check bound: a second check's retryAt doubled; at ACCEPT_LANE_MAX_CHECKS released at once with
@@ -145,13 +145,13 @@ grep -q 'hz1 busy [0-9]*% (running' "$fx/out" || fail "1: no busy % logged"
 acc=$(jq -c '[.files[] | {seq, sig: (.receipt.sig | length > 0), snap: .snapshotCommit, env: .envCommit}]' "$MOCK_SITE/accepts.log")
 [[ $(jq -c '[.[].seq]' <<< "$acc") == '[101]' ]] || fail "1: accept sent $acc"
 [[ $(jq -r '.[0].snap != .[0].env' <<< "$acc") == true ]] || fail "1: the receipt's snapshot_commit should differ from env_commit here: $acc"
-[[ -z $(reports 101) ]] || fail "1: the credited file reported"
+[[ -z $(reports 101) ]] || fail "1: the accepted file reported"
 r=$(reports 102); [[ $(jq -r '.outcome + "|" + .reason' <<< "$r") == "rejected|checking server: Lean error" ]] || fail "1: the signed rejection: $r"
 r=$(reports 103); [[ $(jq -r '.outcome + " " + (.slow | tostring)' <<< "$r") == "defer true" ]] || fail "1: the Lean timeout: $r"
 [[ $(jq -r '.retryAt' <<< "$r") > $(date -u -d '+500 seconds' +%Y-%m-%dT%H:%M:%SZ) ]] || fail "1: retryAt"
-grep -q "done: 1 credited, 1 given back, 1 rejected" "$fx/out" || fail "1: summary $(grep done: "$fx/out")"
+grep -q "done: 1 accepted for mirroring, 1 given back, 1 rejected" "$fx/out" || fail "1: summary $(grep done: "$fx/out")"
 no_secrets 1
-(( FAILS == 0 )) && ok "1 live: claim -> batch -> accept (credited; snapshot != env sent), a signed rejection reported, a Lean timeout given back"
+(( FAILS == 0 )) && ok "1 live: claim -> batch -> accept (accepted; snapshot != env sent), a signed rejection reported, a Lean timeout given back"
 
 # --- 2 live rejections: switched off ----------------------------------------------------------------------------
 reset; f0=$FAILS
@@ -178,9 +178,9 @@ echo 30 > "$MOCK_LF/delay"
 lane ACCEPT_LANE_WAIT_MAX=3; st=$?
 [[ $st == 0 ]] || fail "3: exit $st"
 r=$(reports 301); [[ $(jq -r '.outcome + "|" + .reason + "|" + (.slow // false | tostring)' <<< "$r") == "defer|accept lane: no verdict from the checking server in time|false" ]] || fail "3: $r"
-r=$(reports 302); [[ $(jq -r '.outcome + "|" + .reason' <<< "$r") == "defer|accept lane: not credited at acceptance" ]] || fail "3: give-back: $r"
+r=$(reports 302); [[ $(jq -r '.outcome + "|" + .reason' <<< "$r") == "defer|accept lane: not admitted for mirroring" ]] || fail "3: give-back: $r"
 grep -q '"method": "DELETE"' "$MOCK_LF/calls.log" || fail "3: the batch not cancelled"
-(( FAILS == f0 )) && ok "3 live: no verdict within ACCEPT_LANE_WAIT_MAX: given back, batch cancelled; not credited: given back"
+(( FAILS == f0 )) && ok "3 live: no verdict within ACCEPT_LANE_WAIT_MAX: given back, batch cancelled; not accepted: given back"
 
 # --- 4 receipts refused here ----------------------------------------------------------------------------------------
 reset; f0=$FAILS
@@ -311,7 +311,7 @@ lane ACCEPT_LANE_STATE_DIR="$fx/state"; st=$?
 for q in 1001 1002 1003; do r=$(reports $q)
   [[ $(jq -r '.outcome + " " + (.slow // false | tostring) + " " + (.runnerFault // false | tostring)' <<< "$r") == "defer false false" ]] && at_most "$(jq -r .retryAt <<< "$r")" 60 || fail "10: $q: $r"
 done
-grep -q "accept in 1 call(s) (HTTP 200): 0 of 1 credited, 1 would credit (shadow)" "$fx/out" || fail "10: would-credit not logged: $(grep accept "$fx/out")"
+grep -q "accept in 1 call(s) (HTTP 200): 0 of 1 accepted for mirroring, 1 would accept (shadow)" "$fx/out" || fail "10: would-credit not logged: $(grep accept "$fx/out")"
 grep -q "released at once" "$fx/out" || fail "10: summary"
 [[ $(jq -r 'keys | sort | join(",")' "$fx/state/checks.json") == "shadow:1001,shadow:1002,shadow:1003" ]] || fail "10: checks state $(cat "$fx/state/checks.json")"
 ! grep -q "proofs/" "$fx/state/checks.json" || fail "10: a path in the state file"
@@ -345,14 +345,14 @@ lane ACCEPT_LANE_ACCEPT_CHUNK_BYTES=4096; st=$?
 calls=$(jq -s '[.[] | select(.action == "accept")] | length' "$MOCK_SITE/lane.log")
 (( calls > 1 )) || fail "11: $calls accept call(s)"
 [[ $(jq -s '[.[] | select(.action == "accept") | .bytes] | max' "$MOCK_SITE/lane.log") -le 6000 ]] || fail "11: an accept body over the cap"
-grep -q "done: 12 credited, 0 given back" "$fx/out" || fail "11: $(grep done: "$fx/out")"
-(( FAILS == f0 )) && ok "11 accept in $calls chunks under the site's body cap: all 12 credited, no 413"
+grep -q "done: 12 accepted for mirroring, 0 given back" "$fx/out" || fail "11: $(grep done: "$fx/out")"
+(( FAILS == f0 )) && ok "11 accept in $calls chunks under the site's body cap: all 12 accepted, no 413"
 # (r1's single call: the whole accept in one body over the cap -> 413, every file given back)
 reset; f0=$FAILS
 claim "${args[@]}"; seq 1101 1112 | tr '\n' ' ' > "$MOCK_SITE/accept_credit"; echo 6000 > "$MOCK_SITE/body_max"
 lane ACCEPT_LANE_ACCEPT_CHUNK_BYTES=450000; st=$?
-[[ -s $MOCK_SITE/toolarge.log ]] && grep -q "done: 0 credited, 12 given back" "$fx/out" || fail "11: an unchunked accept over the cap should meet the 413: $(cat "$MOCK_SITE/toolarge.log" 2>/dev/null) $(grep -E "accept|done" "$fx/out")"
-(( FAILS == f0 )) && ok "11 one unchunked accept over the cap: 413, nothing credited (what r1 did)"
+[[ -s $MOCK_SITE/toolarge.log ]] && grep -q "done: 0 accepted for mirroring, 12 given back" "$fx/out" || fail "11: an unchunked accept over the cap should meet the 413: $(cat "$MOCK_SITE/toolarge.log" 2>/dev/null) $(grep -E "accept|done" "$fx/out")"
+(( FAILS == f0 )) && ok "11 one unchunked accept over the cap: 413, nothing accepted (what r1 did)"
 
 # --- 12 site 429s visible ----------------------------------------------------------------------------------------
 reset; f0=$FAILS

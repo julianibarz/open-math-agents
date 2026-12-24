@@ -918,6 +918,8 @@ export type CreditState = { seq: number; credit: "ok" | "held" | "withheld" | "o
 /** A receipt as the ledger credits it; landedAt: its first acceptance or landing (ISO, the original score time). */
 export type CreditReceipt = QueueFile & { state: string; landedSha: string | null; landedAt?: string | null;
   credit?: CreditState["credit"] | null;
+  /** FINAL mirror duplicate finalized without a score time; never an ordinary shorter-proof landing. */
+  pathCredited?: boolean;
   /** its body is in the files' bucket (lib/hfbucket.ts) and could not be read now: content is empty, not the file */
   bodyUnavailable?: true };
 export interface QueueStore {
@@ -943,7 +945,7 @@ export interface QueueStore {
   releaseQuarantine(seq: number, now: Date): Promise<number[]>;
   /** For each path, the earliest receipt not yet landed or rejected, from a handle other than `by`. */
   earliestOutstanding(paths: string[], by: string, withAccepted?: boolean): Promise<Map<string, { seq: number; handle: string; receivedAt: string; accepted?: true }>>;
-  /** The desk's holds (B(2), lib/deskholds.ts): the shared set of final ones (credited at acceptance, or accepted by the
+  /** The desk's holds (B(2), lib/deskholds.ts): the shared set of final ones (accepted for mirroring, or accepted by the
    * checking server and still open), the window's start, and per path and handle the earliest receipt of the window. */
   deskFinalHolds(withAccepted: boolean, limit?: number): Promise<{ holds: Map<string, DeskHold>; truncated: boolean }>;
   receiptSeqAtOrAfter(since: string): Promise<number>;
@@ -992,8 +994,8 @@ export type PurgeConfirmResult = { rejected: { seq: number; reason: OnMainReason
  */
 export async function earliestView(store: Pick<QueueStore, "earliestOutstanding" | "earliestOutstandingAll"> | null, live: boolean, paths: string[], by: string, withAccepted = false) {
   if (!store || !live) return { enabled: Boolean(store), live: false, earliest: {} };
-  // (withAccepted, OMA_ACCEPT_CREDIT: a receipt credited at acceptance and not on main yet answers for its path as the
-  // earliest, whoever its author, marked accepted: true; a pull request on that path is solved on main already)
+  // (withAccepted, OMA_ACCEPT_CREDIT: a receipt accepted for mirroring and not on main yet answers for its path as the
+  // earliest, whoever its author, marked accepted: true; a pull request on that path must wait for the mirror)
   // without an author: per path the earliest and the earliest from another handle (one answer for every author)
   if (!by) return { enabled: true, live: true, earliest: Object.fromEntries(await (withAccepted ? store.earliestOutstandingAll(paths, true) : store.earliestOutstandingAll(paths))) };
   return { enabled: true, live: true, earliest: Object.fromEntries(await (withAccepted ? store.earliestOutstanding(paths, by, true) : store.earliestOutstanding(paths, by))) };
