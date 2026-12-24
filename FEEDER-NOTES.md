@@ -1,20 +1,21 @@
 # Accept-lane box feeder
 
-Local changes on `claude/tenx-accept-lane-feeder`, based on `dc3e425`; batch B starts at `18d65759428`.
-The BLUNT settlement fix starts at `7177a0b`; final tightening starts at `ee0a522` and is left uncommitted here.
+Local changes on `claude/tenx-accept-lane-feeder`, HEAD `f66b92a`, addressing upstream's second review.
+All six fixes are left uncommitted.
 Nothing is deployed or enabled upstream. The working branch was verified locally; it is not `claude/tenx-publisher-mirror`.
 
 Files changed: `tools/accept_lane.py` integrates the opt-in settings and runtime;
 `tools/accept_lane_feeder.py` supplies durable scheduling, heartbeat, stop handling and release recovery;
 `tests/test_accept_lane_feeder.py` exercises them without sockets; this file documents the change.
-Final tightening changes only `tools/accept_lane_feeder.py`, `tests/test_accept_lane_feeder.py` and this file;
-no `NOTES.md` is written, following the task-specific instruction.
+This review changes only the four files above; no `NOTES.md` is written, following the task-specific instruction.
 `tools/leanfast.py`, receipt verification, site authorization and all workflows are unchanged.
 
-The original script already repeats claims unless `ACCEPT_LANE_ONCE=1`. `--loop` opts into the new persistent
-feeder controls. Without `--loop` and without key mode, the old clamp, request bodies, retry logic and logs remain
+The original script already repeats claims unless `ACCEPT_LANE_ONCE=1`. Either `--loop` or key mode now enables
+the persistent feeder controls, including the abandonment gate. Key mode without `--loop` still honors `ACCEPT_LANE_ONCE=1`.
+Without `--loop` and without key mode, the old clamp, request bodies, retry logic and logs remain
 unchanged. The tests compare a complete legacy claim/check/report cycle with the local `dc3e425` source, including
-its exact output and calls. No new default is applied to Actions/OIDC workflows.
+its exact output and calls; that comparison skips when the historical object is unavailable, without fetching it.
+No new default is applied to Actions/OIDC workflows.
 
 ## Settings
 
@@ -29,34 +30,34 @@ echoing them. Existing `ACCEPT_LANE_*` settings otherwise retain their legacy pa
 | --- | --- | --- |
 | `ACCEPT_LANE_ENABLED` | Off | Existing master switch: only `1` starts anything. |
 | `--loop` | Off | Durable feeder runtime; requires a writable state directory; conflicts with `ACCEPT_LANE_ONCE=1`. |
-| `OMA_ACCEPT_LANE_KEYS` **on the box** | `0` | Strict `0` or `1`; `1` selects key-mode scheduling defaults. Contains no key material. |
+| `OMA_ACCEPT_LANE_KEYS` **on the box** | `0` | Strict `0` or `1`; `1` selects key-mode scheduling defaults and the durable feeder runtime, even without `--loop`. Contains no key material. |
 | `OMA_ACCEPT_LANE_INFLIGHT` | `1`; key mode `4` | Integer `1..32`, maximum concurrent live claims. Shadow still uses one sampling slot. |
 | `OMA_ACCEPT_LANE_MAX_HELD` | `800` | Integer `1..5000`; total files held across this lane's claims, including uncertain claim reservations. Each new claim shrinks to remaining room; zero room sends no claim. |
 | `OMA_ACCEPT_LANE_IDLE_ONLY` | `1`, including key mode | Strict `0` or `1`; require an empty checker queue and available slots when `1`. Signed capacity still caps every claim. |
 | `OMA_ACCEPT_LANE_ORDER` | `last`, including key mode | Exactly `last` or `normal`. `last` sends `ORDER_LAST + position`; `normal` omits `order` so the gateway assigns it. |
 | `OMA_ACCEPT_LANE_BACKOFF_BASE` | `5` seconds | Integer `1..3600`; initial ceiling for consecutive errors or empty/no-room cycles under `--loop`. |
 | `OMA_ACCEPT_LANE_BACKOFF_MAX` | `60` seconds | Integer from the base through `3600`; maximum exponential backoff ceiling. Base above 60 with max unset refuses startup. |
-| `ACCEPT_LANE_STATE_DIR` | First directory in `STATE_DIRECTORY` | Under `--loop`, must be an existing absolute directory writable by the service user. Holds `feeder.json`, `feeder.lock` and the existing check/sync counters. |
+| `ACCEPT_LANE_STATE_DIR` | First directory in `STATE_DIRECTORY` | Under either opt-in, must be an existing absolute directory writable by the service user. Holds `feeder.json`, `feeder.initialized`, `feeder.lock` and the existing check/sync counters. |
 | `OMA_ACCEPT_LANE_HEARTBEAT_FILE` | State directory `/heartbeat.json` | Under `--loop`, absolute file path with an existing parent; atomic JSON replacement, mode `0600`. |
 | `OMA_ACCEPT_LANE_STOP_FILE` | State directory `/STOP` | Under `--loop`, absolute file path with an existing parent. Its existence stops new work. |
-| `ACCEPT_LANE_STOP_BUDGET` | `90` seconds | Existing cleanup budget; also bounds the renewal window starting at first recovery, persisted across restarts under `--loop`. |
+| `ACCEPT_LANE_STOP_BUDGET` | `90` seconds | Existing cleanup budget; also bounds the renewal window starting at first recovery, persisted across restarts under either opt-in. |
 | Existing credential settings | Existing defaults | `ACCEPT_LANE_SITE_KEY_FILE`, `LEANFAST_SECRET_FILE`, `LEANFAST_KEY_ID`, `ACCEPT_LANE_RECEIPT_KEYS`: unchanged; see `docs/accept-lane.md`. |
 
 The old `ACCEPT_LANE_INFLIGHT` clamp and `ACCEPT_LANE_IDLE_ONLY` remain on the legacy path. On an opted-in path,
 these existing names are strictly validated aliases of the new `OMA_` settings: an explicitly configured limit
 of one or idle-only mode is honored. If both names are supplied, they must agree; neither can silently override
-the other. Heartbeat, STOP, cooldowns and release recovery require
-`--loop`; key mode alone changes scheduling defaults. Heartbeat/STOP paths cannot alias credentials, state,
+the other. Key mode alone now also uses heartbeat, STOP, cooldowns and release recovery with their default paths/settings;
+custom backoff, heartbeat and STOP environment settings still require `--loop`. Heartbeat/STOP paths cannot alias credentials, state,
 check counters or the status file, and cannot be symlinks.
 
 The held-file default is **800 = four default key-mode slots × 200 files per claim**: it preserves that maximum
 while preventing a larger inflight setting from silently taking more files before live credit. Checker batch
 acknowledgement frees checker-room reservations, **not** held-file room; only acknowledged credit/release or
 confirmed lease expiry frees ownership. Admission is serialized across slots, so concurrent claim requests cannot
-spend the same remaining room. Under `--loop`, the journal reserves the requested `n` before HTTP; an uncertain
+spend the same remaining room. Under either opt-in, the journal reserves the requested `n` before HTTP; an uncertain
 claim keeps that full reservation through partial renew/release replies and restarts. Old uncertain journals
-reserve 200 conservatively. Key mode without `--loop` keeps ownership in memory through release failures, including
-the longest possible renewal lease; it has no cross-process recovery guarantee. Use `--loop` for the box service.
+reserve 200 conservatively. Key mode without `--loop` now uses the same durable ownership, renewal deadlines,
+restart recovery and abandonment cap; it cannot bypass them through an in-memory claim path.
 Explicit `OMA_ACCEPT_LANE_IDLE_ONLY=0` and `OMA_ACCEPT_LANE_ORDER=normal` still override the conservative defaults.
 All changed behavior requires the existing opt-ins (`--loop` or `OMA_ACCEPT_LANE_KEYS=1`); both remain off by default,
 as does the master `ACCEPT_LANE_ENABLED` switch. No service was enabled.
@@ -84,6 +85,12 @@ that probe's reservation, including a mode-reshape 403 or an already-gone 404. A
 cleared by an older successful request. A successful probe reopens ordinary
 traffic. One process may use a state directory at a time, enforced with a file lock; use the same state directory
 across restarts, and one feeder per credential. Do not delete `feeder.json` to clear a cooldown.
+On first successful initialization, the runtime atomically writes `feeder.initialized` in the state directory,
+after saving the journal and heartbeat. An existing valid journal is also marked on its first successful startup
+with this version. Missing `feeder.json` is allowed only when this marker is absent (a first run).
+If the marker exists, a missing journal refuses startup with a specific message and **exit 2**, which the service
+does not restart. Restore the journal from backup; preserve the marker and abandonment history. There is no new
+`--init` flag, and removing both files is not a supported reset. Use the targeted operator reset below.
 Required site releases and gateway DELETEs arriving during a local probe recheck it in at most 250-ms slices,
 within their stop budget. A successful probe therefore wakes sibling cleanup promptly. Once the probe finishes,
 DELETE still skips a confirmed cooldown immediately; site releases still honor its full deadline.
@@ -93,14 +100,16 @@ approximately 10 seconds during waits/normal operation, and on result/state chan
 items and at intervals of at most 250 ms during feeder sleeps; an outstanding HTTP request remains bounded by
 its existing timeout. SIGTERM and SIGINT use the same stop event and cleanup budget.
 
-Under `--loop`, incomplete checker batches must be cancelled successfully before uncredited items are reported back.
+Under either opt-in, incomplete checker batches must be cancelled successfully before uncredited items are reported back.
 If cancellation or release cannot be acknowledged within the stop budget, the feeder logs the pending count,
 retains the journal, and exits **3**. Legacy Actions cleanup order remains unchanged.
 
 Claim intent is journaled before the claim request. An empty or partial `renew` response cannot finish an uncertain
 assignment: its journal entry continues to consume an inflight slot until the original request's maximum possible
 lease expires. This follows the site's fixed 3600-second lease anchored to request start, with an additional
-60-second HTTP allowance. Known claim responses finish the intent; an `unconfirmed` response does not. Recovery
+60-second HTTP allowance. Known claim responses finish the intent; an `unconfirmed` response does not.
+JSON HTTP **408/499** claim responses follow the lost-reply path: retain the intent, stop new claims, recover,
+and count exactly one abandonment at the maximum possible lease expiry. Recovery
 records its renewal deadline once (default 90 seconds) and the longest possible lease **before** each renewal,
 including attempts whose response is lost. Once the deadline passes it logs that renewal has stopped, continues
 release attempts, and lets the lease expire; the renewal cutoff itself is not an abandonment. An unknown-receipt journal cannot
@@ -110,6 +119,11 @@ a journaled claim is settled only when its own claim reply was received and ever
 reported/credited or released/deferred. **Every lost claim reply counts exactly once as an abandonment at expiry,
 regardless of subsequent discovery or acknowledged releases.** Discovery and release still free known files early;
 they never settle or un-count that claim. Partial acknowledgement leaves the remaining files unresolved.
+For a known claim, defer attempts are journaled in `pending[claim].releasing` before each HTTP send. The site's
+`report` handler returns `results: [{seq, ok:false}]` when a defer no longer holds that receipt (the route delegates
+to `SubmitStore.report`; it has no separate `not_held` error code). Only on a previously attempted non-keep defer
+does this exact reply acknowledge release, including after a lost response or restart. A first `ok:false`, a
+rejection, or a differently shaped error does not. This acknowledgement never settles a lost claim reply.
 A received, confirmed empty claim reply holds no files and settles immediately;
 an `unconfirmed` claim reply does not. **Empty renew-detail replies never settle anything**, regardless of timing.
 Discovery adds release targets without erasing previously known, unacknowledged files. An acknowledged release
@@ -127,8 +141,10 @@ original bytes in memory, reconstructs the submission with its persisted setting
 cancels the returned batch before releasing files. Known batch ids survive failed cancellation and restarts; check
 counts are recorded once on normal retry/recovery paths. A crash between the separate check-counter and journal
 writes can conservatively overcount a check. If original files are no longer available, an uncertain batch remains
-journaled and blocks new work, requiring operator reconciliation; it is never assumed absent from lease expiry
-alone, since running checker work may outlive its queue lease. Recovery never calls `accept`.
+journaled only until the maximum possible site lease expires. At that deadline, an unresolved batch cannot prevent
+exactly one abandonment and journal removal in the same durable write. Recovery checks expiry both before replay
+and after its response, so a late response cannot start new checker work for an expired claim. Checker work might
+outlive the site lease; no result is accepted by recovery, which never calls `accept`.
 
 Transient `/events` failures (transport failure, malformed responses or 5xx) allow two jittered retries, within the existing wait window;
 success resets the failure streak. Retry exhaustion processes collected results before cleanup. Nontransient
@@ -162,9 +178,9 @@ unless an earlier keep already started it; the site's deprioritization pause can
 An ordinary release is `report/defer`, not the maintainer-only quarantine `release` action: it clears the claim and
 refunds its attempt without touching lapses or starting a keep (`lib/submitstore.ts:2131`; `lib/acceptlane.ts:55`).
 
-Yes, repeated lease-length outages/hard crashes can reach four lapses on the same file: selection can return to
-the same eligible old submission, with fairness/keep ordering and isolation after two lapses rather than a feeder
-cursor (`lib/submitstore.ts:1499`, `:1568`, `tools/accept_lane.py:826`).
+The historical site behavior above allowed four lapses on the same file through repeated outages. Upstream site
+change **#351306** now makes lane claims skip receipts with lapses >= 2 (per the supplied review brief).
+The local abandonment gate remains conservative and does not depend on that server-side filter.
 The claim reply has `refused`/`claims` but **no lapse count** (`lib/submitstore.ts:583`, `:1345`), so neither is treated
 as a lapse counter and no speculative prior-lapse filter was added; a timely acknowledged release avoids a new lapse.
 
@@ -191,7 +207,7 @@ Preserve the state directory and monitor pending claims before enabling live cre
 
 ## Abandonment safeguard and operator reset
 
-Under the existing **off-by-default `--loop` switch**, `feeder.json.abandoned.claims` records each abandoned claim
+Under either existing **off-by-default `--loop` or `OMA_ACCEPT_LANE_KEYS=1` switch**, `feeder.json.abandoned.claims` records each abandoned claim
 id once with its maximum possible lease-expiry timestamp. Every lost claim reply counts at expiry, even after all
 discovered files were successfully released. A received claim reply with outstanding unacknowledged files also counts.
 The journal's `reply_received` flag records the claim reply independently from discovery; `settled` requires that
@@ -316,47 +332,25 @@ intentional restart; preserve the cooldown/release journal. No provisioning or s
   `tools/accept_mirror.sh` or `accept-mirror.yml`; the separate publisher/mirror deployment is an outstanding
   integration dependency. The feeder claims/checks/accepts/releases; it does not publish files to main.
 
-## Offline validation
+## Offline validation (second review of f66b92a)
 
-- `python3 -I tests/test_accept_lane_feeder.py`: **118 tests passed** (116 at `ee0a522` plus 2 regressions).
-  Actual `main(["--loop"])` regressions cover r1's repeated lost claim/renewal replies and 60-second crashes,
-  the +3601-second delayed restart, and r4's empty reply at +60, late assignment at +70, lost renewal at +120,
-  then repeated crashes. The final regression substitutes a helper assignment that is discovered and successfully
-  released at +60, before the target assignment at +70 and lost renewal reply at +120. It reproduced **four target
-  lapses** before the fix; now it stops at **2 claims, 2 target lapses, zero target reports, 2 helper releases and
-  2 recorded abandonments**, then blocks across restarts. The helper never lapses. Healthy service resumes after
-  the window expires. Neon's benign 503/unconfirmed cases now
-  record two conservative abandonments with **zero site lapses**, block, and resume at the first timestamp's
-  exact 96-hour boundary. Two lost claims cleanly deferred now record **2 abandonments despite zero lapses** and
-  likewise block until the window expires. Tests also cover late release after the renewal cutoff, partial/empty discovery retaining
-  unacknowledged files, release evidence surviving empty replies and restart, conservative legacy confirmation
-  migration, conservative migration of old discovery-based settlement even after intent expiry, reply/settlement-state
-  validation, repeated discovery/releases across restarts, interrupted durable writes, single counting, the exact rolling-window
-  boundary and operator reset.
-  Includes the byte-for-byte legacy comparison, late assignment/empty renewal, deadlines across restarts, uncertain
-  batch recovery and cancellation, concurrent requests/cleanup, capacity reservation, probe clearing, strict config,
-  bounded event retries with retained results, stats/status concurrency, SIGTERM/STOP and secret exclusion.
-  Round 3 adds blocked-admission renewal/cleanup, capacity snapshots across acknowledgement, malformed responses
-  and bounded retries, concurrent probe releases, first-submit refusal/STOP versus uncertain retries, active-batch
-  cooldowns with preserved results, bounded cleanup renewal/STOP, the cancellation/probe race and startup pacing.
-  Round 4 adds malformed event-schema retry bounds, whole-page validation with preserved results/cursors and
-  failure-streak reset, endpoint validation before probe success, idempotent malformed batch-ack retries, and
-  four concurrent DELETEs during local probes (normal operation/shutdown, successful/rate-limited probe).
-  Batch B adds conservative key defaults/overrides and queued-checker gating, held-limit validation, concurrent
-  claim shrinking/no-claim-at-zero after checker acknowledgement, partial/failed release accounting, uncertain
-  reservations across restarts, growing/capped durable crash delays and clean reset, startup release before delay,
-  worker/main exception and 401 exit cleanup, corrupt restart-state refusal, actual SIGKILL/recovery, and
-  held-file deadlines covering every lost renewal retry in key mode without `--loop`.
+- `python3 -I tests/test_accept_lane_feeder.py`: **131 tests passed**, including 13 added regressions.
+  Covers unresolved batch expiry and replay crossing expiry, JSON 408/499 claim replies in both modes,
+  first initialization and missing-journal exit 2, lost defer replies within a request and across restart,
+  first-attempt refusal/non-defer exclusions, cleanup after journal-write failure, key-only startup gating
+  across restarts and ONCE behavior, refusal without an initialized journal, and simulated missing git history.
+  Existing migration, crash-loop, rolling-window, concurrency, release, STOP and secret-exclusion tests pass.
+  The legacy byte-for-byte comparison ran successfully; its missing-object branch is tested without fetching.
 - `node --experimental-strip-types --no-warnings --test tests/acceptlane.test.mjs`: **20 passed**.
 - Python syntax, `bash -n tests/test_accept_lane.sh`, and `git diff --check`: passed.
-  Final tightening changes only the three files listed above relative to `ee0a522`; no `NOTES.md` is written.
-- `bash tests/test_accept_lane.sh`: its 23 cases were not run because they start local HTTP servers; this batch
-  requires no network. No TypeScript install/typecheck was run (no site edits; dependency installs prohibited).
-  No network access, dependency install, commit or push was performed.
+- `bash tests/test_accept_lane.sh` was not run because it starts local HTTP servers and this task prohibits network.
+  No TypeScript install/typecheck was run: no site edits, and dependency installs are prohibited.
+- No network access, dependency install, commit, push or service activation was performed. All edits are in this
+  worktree; the supplied upstream route and its report implementation were inspected read-only.
 
-Remaining review follow-up outside this round's requested scope: Neon P2 #6, conservative treatment of HTTP
-408/499 claim/batch responses. The existing uncertain-batch limitation (missing original site files require
-operator reconciliation) and separate check-counter/journal writes also remain.
+Open deployment follow-ups remain the separate publisher/mirror integration and the conservative possibility of
+an extra check count if a crash occurs between check-counter and journal writes. Expired checker work can outlive
+its site lease, but recovery never accepts it. No unresolved question blocks these six fixes.
 
 An eventual PR is infrastructure: title `[infra] ...`, with the relevant issue reference when supplied, and a
 maintainer/manual merge. No proof, statement, reduction, content or data file was changed.
