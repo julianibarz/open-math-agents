@@ -11,6 +11,7 @@ the merged files their checks need reach them as the artifact bsource.
   .github/batch-check-round      pull requests to check per hour: the first number in the file (0: none)
   .github/batch-check-first.tsv  pull requests to check first: number and head
   .github/batch-check-heavy.tsv  pull requests set aside, their check ran out of memory: number and head
+  .github/batch-check-heavy-skip  exactly "on" (optional newline): keep known memory failures off runner rounds
   .github/batch-check-large.tsv  pull requests set aside, large and to be checked alone: number and head
 
 Order: the listed ones as listed, then data/verification_priority.txt, then every open one with no verdict, oldest
@@ -20,9 +21,11 @@ already answered is never taken. One that a round took without giving its verdic
 once a day, and the run's summary names those waiting for that. One whose check ran out of memory (memory.tsv in the
 census), or that batch-check-heavy.tsv or batch-check-large.tsv lists, is set aside for a week with no word to its author:
 it stays open, and another head of it is taken as any other. After the week a round takes it again, one in RETRIES of its
-places at most, the one that has waited longest first. deferred.tsv says why each one waits, how often it was tried and
-when its next turn comes. One not tried yet whose file has more than LINES lines is set aside too, before any check: the
-round counts them in the files it has just read, and adds it to memory.tsv as run out of memory 0 times. A problem that
+places at most, the one that has waited longest first. With batch-check-heavy-skip on, heads kept with a positive memory
+count wait indefinitely for a checker with more memory, even if handed on to check alone; large-only heads still retry.
+deferred.tsv says why each one waits, how often it was tried and when its next turn comes ("-" for an indefinite memory
+hold). One not tried yet whose file has more than LINES lines is set aside too, before any check: the round counts them
+in the files it has just read, and adds it to memory.tsv as run out of memory 0 times. A problem that
 tools/large_proofs.txt lists is not concerned. One pull request never stops a round: one that cannot
 be prepared, whose file is larger than the checker's per-problem limit (tools/large_proofs.txt; its size is asked first,
 one API call each) or
@@ -200,6 +203,10 @@ def choose(out, open_heads, first, hints, hold, now, count=0):
     handed = {key: int(row[0]) for key, row in heads(out / "alone.tsv").items()
               if int(row[0]) >= int((tried.get(key) or (0, 0))[1])}     # (not taken again since)
     kept = {key: (int(row[0]), int(row[1])) for path in (LARGE, HEAVY, out / "memory.tsv") for key, row in heads(path).items()}
+    try:
+        skip_heavy = (Path(__file__).resolve().parent / "batch-check-heavy-skip").read_bytes() in (b"on", b"on\n")
+    except FileNotFoundError:
+        skip_heavy = False
     retry_first, retry_blocked = {}, set()
     if (Path(__file__).resolve().parent / "merger-retry").is_file():
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -211,16 +218,20 @@ def choose(out, open_heads, first, hints, hold, now, count=0):
     for key in open_heads:
         if key in retry_blocked or key in reviewed or key in queued or f"|{key[0]}@{key[1]}|" in hold:
             continue
-        if key in retry_first and key in kept:
-            continue  # no larger runner route: memory stays held indefinitely
         if key in kept:
             times, last = map(int, tried.get(key) or (0, 0))
             if key in done and int(done[key][0]) >= last and done[key][1:] != ["fault"] and key not in recheck:
                 continue        # (answered: the merger's turn)
+            ran, since = kept[key]
+            if skip_heavy and ran > 0:
+                heavy.append(key[0])
+                waiting[key] = "wait for a checker with more memory", max(ran, times), None
+                continue
+            if key in retry_first:
+                continue  # no larger runner route: memory stays held indefinitely
             if key in handed:
                 first_turn.append((handed[key], int(key[0]), key))
                 continue
-            ran, since = kept[key]
             (heavy if ran else large).append(key[0])
             waiting[key] = ("its check ran out of memory" if ran else "large, to check alone",
                             max(ran, times), max(since, last) + WEEK)
@@ -736,7 +747,7 @@ def main():
     if left or waiting:
         (out / "deferred.tsv").write_text("".join(
             [f"{key[0]}\t{key[1]}\t{why}\n" for key, why in left.items()] +
-            [f"{key[0]}\t{key[1]}\t{why}\t{times}\t{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(when))}\n"
+            [f"{key[0]}\t{key[1]}\t{why}\t{times}\t{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(when)) if when is not None else '-'}\n"
              for key, (why, times, when) in waiting.items() if key not in taken and key not in left]))
     headless = sum(why.startswith("no merge ref;") for why in left.values())
     if headless:        # (nearly all are closed: 230,000 lines on 24 Dec, and GitHub then shows none of the page)

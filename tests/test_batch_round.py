@@ -294,6 +294,86 @@ class Round(unittest.TestCase):
         self.assertIn(waits[2], (self.out / "deferred.tsv").read_text())
         self.assertEqual({n for taken in order for n in taken} - {*waits}, {*range(6, 12)})     # the others go on
 
+    def test_heavy_skip_holds_memory_heads_without_new_tries(self):
+        now = int(time.time())
+        since = now - 8 * 86400
+        h = {n: self.pull(n, f"proofs/P{n}.lean") for n in range(1, 5)}
+        self.put(".github/batch-check-heavy.tsv", f"1\t{h[1]}\t1\t{since}\t3000\n")
+        self.put(".github/batch-check-first.tsv", f"1\t{h[1]}\n2\t{h[2]}\n")
+        self.put(".github/batch-check-round", "480\n")
+        memory = f"2\t{h[2]}\t2\t{since}\n4\t{h[4]}\t1\t{now}\n"
+        tried = f"1\t{h[1]}\t3\t{since}\n2\t{h[2]}\t4\t{since}\n4\t{h[4]}\t1\t{now}\n"
+        for switch in ("on", "on\n"):
+            with self.subTest(switch=switch):
+                self.put(".github/batch-check-heavy-skip", switch)
+                git(self.hub, "add", "-A")
+                git(self.hub, "commit", "-qm", "heavy skip")
+                self.census()
+                (self.out / "memory.tsv").write_text(memory)
+                (self.out / "tried.tsv").write_text(tried)
+                (self.out / "round-at").write_text("0\n")
+                # Even a solo handoff must not take a known OOM head again.
+                (self.out / "alone.tsv").write_text(f"1\t{h[1]}\t{since + 1}\n")
+                code, output, log = self.run_round()
+                self.assertEqual((code, output.get("count")), (0, "1"), log)
+                self.assertEqual(self.numbers(), [3])
+                self.assertEqual((self.out / "memory.tsv").read_text(), memory)
+                self.assertEqual("".join(row for row in (self.out / "tried.tsv").read_text().splitlines(True)
+                                         if not row.startswith("3\t")), tried)
+                self.assertEqual({*(self.out / "deferred.tsv").read_text().splitlines()}, {
+                    f"{n}\t{h[n]}\twait for a checker with more memory\t{times}\t-"
+                    for n, times in ((1, 3), (2, 4), (4, 1))})
+                self.assertEqual((self.out / "recheck.tsv").read_text(), "")
+
+    def test_heavy_skip_off_preserves_weekly_retries(self):
+        since = int(time.time()) - 8 * 86400
+        h = {n: self.pull(n, f"proofs/P{n}.lean") for n in range(1, 4)}
+        self.put(".github/batch-check-heavy.tsv", f"1\t{h[1]}\t1\t{since}\t3000\n")
+        self.put(".github/batch-check-round", "480\n")
+        for switch in (None, "off\n", "on \n", "on\n\n", "on\r\n"):
+            with self.subTest(switch=switch):
+                if switch is not None:
+                    (self.hub / ".github/batch-check-heavy-skip").write_bytes(switch.encode())
+                git(self.hub, "add", "-A")
+                git(self.hub, "commit", "-qm", "switch off")
+                self.census()
+                (self.out / "memory.tsv").write_text(f"2\t{h[2]}\t2\t{since}\n")
+                (self.out / "tried.tsv").write_text(f"1\t{h[1]}\t3\t{since}\n2\t{h[2]}\t4\t{since}\n")
+                (self.out / "round-at").write_text("0\n")
+                code, output, log = self.run_round()
+                self.assertEqual((code, output.get("count")), (0, "3"), log)
+                self.assertEqual(self.numbers(), [1, 2, 3])
+                self.assertEqual(self.tries(), {1: 4, 2: 5, 3: 1})
+                self.assertEqual((self.out / "deferred.tsv").read_bytes(), b"")
+
+    def test_heavy_skip_keeps_large_only_weekly_retries(self):
+        now = int(time.time())
+        since = now - 8 * 86400
+        h = {n: self.pull(n, f"proofs/P{n}.lean", text="-- long\n" * 2001) for n in range(1, 5)}
+        self.put(".github/batch-check-large.tsv", f"1\t{h[1]}\t0\t{since}\t2002\n")
+        self.put(".github/batch-check-round", "480\n")
+        results = []
+        for switch in (None, "on\n"):
+            with self.subTest(switch=switch):
+                if switch is not None:
+                    self.put(".github/batch-check-heavy-skip", switch)
+                git(self.hub, "add", "-A")
+                git(self.hub, "commit", "-qm", "large only")
+                self.census()
+                memory = "".join(f"{n}\t{h[n]}\t0\t{when}\n" for n, when in ((2, since), (3, now), (4, now)))
+                (self.out / "memory.tsv").write_text(memory)
+                (self.out / "tried.tsv").write_text("")
+                (self.out / "round-at").write_text("0\n")
+                (self.out / "alone.tsv").write_text(f"4\t{h[4]}\t{now}\n")
+                code, output, log = self.run_round()
+                self.assertEqual((code, output.get("count")), (0, "3"), log)
+                self.assertEqual(self.numbers(), [4, 1, 2])
+                self.assertEqual(self.rows()[0][5:], ["alone"])
+                self.assertEqual(self.tries(), {4: 1, 1: 1, 2: 1})
+                self.assertEqual((self.out / "memory.tsv").read_text(), memory)
+                results.append(((self.out / "round.tsv").read_bytes(), (self.out / "deferred.tsv").read_bytes()))
+        self.assertEqual(results[0], results[1])
+
     def test_one_handed_on_by_a_job_is_first_and_alone(self):
         now = int(time.time())
         for number in range(1, 13):
