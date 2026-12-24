@@ -79,7 +79,10 @@ newest() {  # $1 artifact name, $2 directory: 0 read, 1 failed, 2 no trusted art
         continue
       fi
       rm -rf "$2"; mkdir -p "$2"
-      timeout 120 gh api "repos/$REPO/actions/artifacts/$AID/zip" > "$2/a.zip" && (cd "$2" && unzip -o -q a.zip) && { echo "$1: run $RID"; return 0; }
+      timeout 120 gh api "repos/$REPO/actions/artifacts/$AID/zip" > "$2/a.zip" && (cd "$2" && unzip -o -q a.zip) && {
+        if [[ -f .github/merger-retry ]]; then echo "$RID" > "$2/retry-source-run" || return 1; fi
+        echo "$1: run $RID"; return 0;
+      }
       [[ $STRICT != 1 ]] || return 1   # never substitute an older artifact for an unreadable newest one
     done <<< "$A"
     # Newest-first listings of retired shards can contain hundreds of expired pages.
@@ -325,6 +328,14 @@ read_api_checkpoint() {
   [[ "$STATE_SHA" =~ ^[0-9a-f]{40}$ ]] || { STATE_SHA=""; return 1; }
   timeout 60 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/done.list?ref=$STATE_SHA" > "$T/done.tmp" &&
     mv "$T/done.tmp" "$T/merger-done" || return 1
+  if [[ -f .github/merger-retry ]]; then
+    local listing
+    listing=$(timeout 30 gh api "repos/$REPO/git/trees/$STATE_SHA" --jq '.tree[].path') || return 1
+    : > "$OUT/merger-retry.jsonl"
+    if grep -qx merger-retry.jsonl <<< "$listing"; then
+      timeout 60 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/merger-retry.jsonl?ref=$STATE_SHA" > "$OUT/merger-retry.jsonl" || return 1
+    fi
+  fi
   CHECKPOINT_SAVED=$(date -u -d "$stamp" +%s 2>/dev/null) || CHECKPOINT_SAVED=0
   if recent_checkpoint; then
     timeout 60 gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/queue.tsv?ref=$STATE_SHA" > "$T/queue.tmp" &&
@@ -344,6 +355,12 @@ read_git_checkpoint() {
   [[ -z "$STATE_SHA" || "$STATE_SHA" == "$revision" ]] || return 1
   git -C "$store" cat-file blob "$revision:done.list" > "$T/done.tmp" &&
     mv "$T/done.tmp" "$T/merger-done" || return 1
+  if [[ -f .github/merger-retry ]]; then
+    : > "$OUT/merger-retry.jsonl"
+    if git -C "$store" cat-file -e "$revision:merger-retry.jsonl" 2>/dev/null; then
+      git -C "$store" cat-file blob "$revision:merger-retry.jsonl" > "$OUT/merger-retry.jsonl" || return 1
+    fi
+  fi
   CHECKPOINT_SAVED=$(git -C "$store" show -s --format=%ct "$revision") || CHECKPOINT_SAVED=0
   if recent_checkpoint; then
     git -C "$store" cat-file blob "$revision:queue.tsv" > "$T/queue.tmp" &&
@@ -650,6 +667,9 @@ for when, pr, head in sorted(over):
 with open(path, "w", encoding="utf-8") as f:
     f.writelines(f"{pr}\t{head}\t{times}\t{when}\n" for (pr, head), (times, when) in memory.items())
 seen, lines, now = {}, [], time.time()
+retry_on = os.path.isfile(".github/merger-retry")
+if retry_on:
+    from merger_retry import newer_batch_verdict
 for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
     try:
         d = json.loads(line)
@@ -663,8 +683,11 @@ for line in open(os.path.join(t, "verdicts.jsonl"), encoding="utf-8"):
         # not one, the batch checker's stock recheck of a held accept, so the next census and the merger read that)
         i, kept = seen[k]
         try:
-            newer = (isinstance(kept, dict) and kept.get("checker") == "remote" and d.get("checker") != "remote"
-                     and int(d.get("t", 0)) >= int(kept.get("t", 0)))
+            if retry_on:
+                newer = newer_batch_verdict(d, kept)
+            else:
+                newer = (isinstance(kept, dict) and kept.get("checker") == "remote" and d.get("checker") != "remote"
+                         and int(d.get("t", 0)) >= int(kept.get("t", 0)))
         except (TypeError, ValueError):
             newer = False
         if newer:
@@ -715,6 +738,9 @@ if [[ -n "$DISCOVERY_PID" ]]; then
   fi
   mv "$T/heads.tsv" "$OUT/heads.tsv" && mv "$T/head-routes.tsv" "$OUT/head-routes.tsv" || exit 1
   echo "census: $(wc -l < "$OUT/head-routes.tsv") pull requests with no merge ref described from their heads"
+fi
+if [[ -f .github/merger-retry ]]; then
+  WS="$PWD" python3 -I tools/merger_retry.py batch-reconcile "$OUT" "$T/prev" || exit 1
 fi
 rm -rf "$T"
 if [[ $STRICT == 1 ]]; then

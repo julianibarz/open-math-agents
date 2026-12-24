@@ -176,11 +176,19 @@ def choose(out, open_heads, first, hints, hold, now, count=0):
     rejected = heads(out / "rej.tsv")
     # times each ran out of memory (0: only too long to be tried with the others), since when it waits
     kept = {key: (int(row[0]), int(row[1])) for path in (LARGE, HEAVY, out / "memory.tsv") for key, row in heads(path).items()}
+    retry_first, retry_blocked = {}, set()
+    if (Path(__file__).resolve().parent / "merger-retry").is_file():
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from merger_retry import batch_candidates
+        retry_first, retry_blocked = batch_candidates(out, Path(__file__).resolve().parents[1], now)
+        first = {**first, **retry_first}
     found, given_up, heavy, alone, due = [], [], [], [], []
     waiting.clear()
     for key in open_heads:
-        if key in reviewed or key in queued or f"|{key[0]}@{key[1]}|" in hold:
+        if key in retry_blocked or key in reviewed or key in queued or f"|{key[0]}@{key[1]}|" in hold:
             continue
+        if key in retry_first and key in kept:
+            continue  # no larger runner route: memory stays held indefinitely
         if key in kept:
             times, last = map(int, tried.get(key) or (0, 0))
             if key in done and int(done[key][0]) >= last and done[key][1:] != ["fault"] and key not in recheck:
@@ -199,7 +207,7 @@ def choose(out, open_heads, first, hints, hold, now, count=0):
         if times:
             if when >= last and mark != "fault" and key not in recheck:
                 continue
-            if times >= TIMES and now - last < DAY:
+            if times >= TIMES and key not in retry_first and now - last < DAY:
                 given_up.append(key[0])
                 waiting[key] = "taken with no verdict", times, last + DAY
                 continue
@@ -463,6 +471,10 @@ def read_round(out, count, first, hints, hold, now):
         candidates = candidates[len(again):]
         if resume:
             candidates = resumed(candidates, resume[0][0], first, hints, heads(out / "tried.tsv"))
+        if (Path(__file__).resolve().parent / "merger-retry").is_file():
+            from merger_retry import batch_candidates
+            priority, _ = batch_candidates(out, Path(__file__).resolve().parents[1], now)
+            candidates = [k for k in candidates if k in priority] + [k for k in candidates if k not in priority]
         long.clear()
         candidates = again + candidates     # (before the resume point, else their turn would come after 20,000 others)
         # Head refs can outlive a closed PR. Record their absence of a merge ref without claiming they are open,
@@ -530,6 +542,10 @@ def main():
     last = table(out / "round-at")
     count = size(int(number[1]) if number else 0, int(last[0][0]) if last else 0, now)
     first = {key: place for place, key in enumerate(heads(here / "batch-check-first.tsv"))}
+    if (here / "merger-retry").is_file():
+        from merger_retry import batch_candidates
+        retry_first, _ = batch_candidates(out, here.parent, now)
+        first.update(retry_first)
     rows, used, left = [], [], {}
     if count:
         rows, used, left = read_round(out, count, first, hints(now), os.environ.get("BATCH_HF_HOLD") or "", now)
@@ -550,6 +566,9 @@ def main():
             tried[key] = [str(int((tried.get(key) or [0])[0]) + 1), str(now)]
         (out / "tried.tsv").write_text("".join("\t".join([*key, *value]) + "\n" for key, value in tried.items()))
         (out / "round-at").write_text(f"{now}\n")
+    if (here / "merger-retry").is_file():
+        from merger_retry import reserve_batch
+        reserve_batch(out, here.parent, rows, jobs, now, os.environ.get("GITHUB_RUN_ID", ""))
     if long:
         with open(out / "memory.tsv", "a") as kept:
             kept.writelines(f"{key[0]}\t{key[1]}\t0\t{now}\n" for key in long)
