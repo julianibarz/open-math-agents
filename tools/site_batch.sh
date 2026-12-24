@@ -2349,16 +2349,18 @@ changed_in() {  # <commit> <path>: 0 when the commit holds the file and changed 
 }
 # Filing-order exemption only: reached_main supplied this first-parent commit. Mirror trailers are not ordinary
 # Receipt: credit records. Verify the exact prerequisite bytes and the same submission's receipt number here.
+# Returns 0 for a match, 1 for a definitive mismatch, 2 when Git could not read it (keep the receipt's place).
 mirror_prereq_same() {
-  local i=$1 p=$2 c=$3 meta seq path sha actual
-  meta=$("${G[@]}" log -1 --format='%P%x09%an%x09%ae%x09%cn%x09%ce%x09%s' "$c") || return 1
+  local i=$1 p=$2 c=$3 meta body seq path sha actual
+  meta=$("${G[@]}" log -1 --format='%P%x09%an%x09%ae%x09%cn%x09%ce%x09%s' "$c") || return 2
   awk -F'\t' -v n="$BOT_NAME" -v e="$BOT_EMAIL" '$1 ~ /^[0-9a-f]+$/ && length($1)==40 &&
     $2==n && $3==e && $4==n && $5==e && $6 ~ /^\[site\] [0-9]+ files \(claim m[0-9]+\)$/ { ok=1 } END { exit !ok }' <<< "$meta" || return 1
+  body=$("${G[@]}" log -1 --format=%B "$c") || return 2
   while read -r seq path sha; do
     [[ $seq =~ ^[0-9]+$ && $path == "$p" && ${GROUP[$i]} == *" $seq "* && $sha =~ ^[0-9a-f]{64}$ ]] || continue
-    actual=$("${G[@]}" cat-file blob "$c:$p" | sha256sum | cut -c1-64) || return 1
+    actual=$(timeout -k 2 30 "${G[@]}" cat-file blob "$c:$p" < /dev/null | sha256sum | cut -c1-64) || return 2
     [[ $sha == "$actual" ]] && return 0
-  done < <("${G[@]}" log -1 --format=%B "$c" | sed -n 's/^Mirrored: //p')
+  done < <(sed -n 's/^Mirrored: //p' <<< "$body")
   return 1
 }
 claim_held() {  # <index> <claims, comma-joined>: 0 when one of them held that receipt, as the site recorded it
@@ -2516,8 +2518,12 @@ for (( i = 0; i < N; i++ )); do
         read -r t c <<< "$tc"
         if (( rc == 0 && t > AT[i] )); then
           s=$(awk -v p="$pre" -v c="$c" '$2 == p && $5 == c { print $1; exit }' "$BC/landed-receipts")
-          if [[ ! ( $s =~ ^[0-9]+$ && ${GROUP[$i]} == *" $s "* ) ]] && ! mirror_prereq_same "$i" "$pre" "$c"; then
-            VERDICT[$i]=rejected; REASON[$i]="filed early: received before its prerequisite $pre was on main; send it again now that it is"; continue
+          if [[ ! ( $s =~ ^[0-9]+$ && ${GROUP[$i]} == *" $s "* ) ]]; then
+            mirror_prereq_same "$i" "$pre" "$c"; rc=$?
+            if (( rc == 2 )); then keep_place "$i" "whether $pre reached main through the mirror could not be read (filing order)"; continue; fi
+            if (( rc != 0 )); then
+              VERDICT[$i]=rejected; REASON[$i]="filed early: received before its prerequisite $pre was on main; send it again now that it is"; continue
+            fi
           fi
         fi
       elif (( other )); then   # its prerequisite in this claim, from another submission: on main only with this commit
@@ -2743,7 +2749,7 @@ store_offered_elsewhere() {
   grep -xE '[0-9]{1,18}' <<< "$out"
   return 0
 }
-# a file whose statement or reduction in this claim waits (deferred, waiting, or faulted), waits with it; whole chains,
+# a file whose statement or reduction in this claim waits (including the mirror), waits with it; whole chains,
 # until nothing changes (also before each check phase, below)
 defer_dependents() {
   local pass i j pre moved
@@ -2753,7 +2759,10 @@ defer_dependents() {
       [[ -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] || continue
       pre=$(prerequisite_of "${PATHS[$i]}") || continue
       for (( j = 0; j < N; j++ )); do
-        if [[ ${PATHS[$j]} == "$pre" && ( ${VERDICT[$j]} == defer || ${VERDICT[$j]} == fault || -n ${WAIT[$j]:-} ) ]]; then
+        [[ ${PATHS[$j]} == "$pre" ]] || continue
+        if [[ ${VERDICT[$j]} == mirror_pending || ${VERDICT[$j]} == credited ]]; then
+          VERDICT[$i]=defer; REASON[$i]="its $pre is checked, waiting to land through the mirror"; RETRY[$i]=${RETRY[$j]:-$(( $(date +%s) + 900 ))}; moved=1
+        elif [[ ${VERDICT[$j]} == defer || ${VERDICT[$j]} == fault || -n ${WAIT[$j]:-} ]]; then
           VERDICT[$i]=defer; REASON[$i]="its $pre waits"; RETRY[$i]=${RETRY[$j]:-$(( $(date +%s) + 900 ))}; moved=1
         fi
       done
@@ -2941,6 +2950,7 @@ if (( second_try_ok )); then
 fi
 if (( REMOTE )); then   # (the files accepted so far are on the tip the files left to check here are checked on)
   # (not a file an earlier run landed: on START already, or replaced on main since)
+  # Mirror-owned files stay out: defer_dependents keeps their dependents from checking until they land on main.
   acc=(); for (( i = 0; i < N; i++ )); do
     [[ ${VERDICT[$i]} == accepted ]] || continue
     [[ -n ${LANDED_AT[$i]:-} ]] && "${G[@]}" merge-base --is-ancestor "${LANDED_AT[$i]}" "$START" 2>/dev/null && continue
