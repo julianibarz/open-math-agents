@@ -353,3 +353,25 @@ Offline checks used `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=file`, `OMA_TEST_
 Diff stat: **5 files changed, 195 insertions(+), 7 deletions(-)**.
 
 Not run: PostgreSQL integration (74 skips), five HTTPS-server tests, live-service or Linux validation. Open questions: none for implementation; live fetch performance at 200 heads remains unmeasured. No network access, installation, commit, push or PR creation. An eventual `[infra]` PR requires maintainer/manual merge.
+
+Implemented batch A on `claude/tenx-publisher-on-fixes`; HEAD remains `2d7131e`. No commit or push.
+
+Files changed: `tools/writer_publish.py`, `tests/test_writer_prepare_pool.py`, and `NOTES.md`.
+
+- `tools/writer_publish.py:1834`: unlock, forcibly remove, and rebuild the claimed serial worktree once, with logging; handles present, missing, and incomplete checkouts.
+- `tools/writer_publish.py:2065`: retry only unknown rows serially, preserving result order and known results; keep the pool for subsequent turns.
+- `tools/writer_publish.py:72` and `tools/writer_publish.py:1864`: explicitly pass the serial claim to Git children so it survives publisher SIGKILL until Git exits; heartbeat/psql children do not inherit it.
+- `tools/writer_publish.py:1913`: guard process-group killing with `poll()` so reaped children are not signalled; the reset timeout path is guarded too.
+- `tests/test_writer_prepare_pool.py:267`: regressions cover locked-slot recovery, bounded repair failure, per-row fallback, killed serial reset ownership, and reaped-child signalling.
+
+Switch: all behavior changes require `OMA_PUBLISHER_MIRROR=1`; unset or `0` remains OFF, with legacy behavior tested. No new switches.
+
+Tests ran offline with `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=file`:
+
+- `python3 -B -I tests/test_writer_prepare_pool.py`: **30 passed**.
+- `python3 -B -I tests/run_publisher_offline.py`: **199 passed, 74 skipped (273 total)** on the final run.
+- `git diff --check`: **passed**.
+
+Not run: 74 PostgreSQL-dependent tests were skipped; five HTTPS-server tests were excluded by the offline runner. No network or dependency installation.
+
+Open questions: none. Any resulting `[infra]` PR requires a maintainer/manual merge; no PR was created.
