@@ -128,6 +128,8 @@ if args and args[-1] == 'https://mirror.site.test/api/queue':
     elif action == 'mirror_requeue':
         if (site / 'mirror_requeue_kill').exists():
             status, response = '409', dict(error='accept_killed')
+        elif not isinstance(body.get('reason'), str) or not body['reason'].strip() or len(body['reason']) > 240:
+            status, response = '400', dict(error='bad_request')
         elif (site / 'mirror_requeue_fail').exists():
             status, response = '503', dict(error='unavailable')
         else:
@@ -887,7 +889,7 @@ EOF_GIT
 }
 safety_flow_tests() {
   local -x OMA_SITE=https://mirror.site.test
-  local cbid mutation rule before landing src state exp realpython
+  local cbid mutation rule before landing src state exp realpython watched
   # Production example: the site and hz1 count independently. Both supported batch forms bind.
   for cbid in c20261219000000123-p1 c20261219000000123-r2-p3; do
     setup
@@ -939,6 +941,17 @@ safety_flow_tests() {
     publish; run
     [[ $RC == 0 && $(landed_files "$before" "$(omain)") == 'proofs/new.lean ' ]] || fail "basis requeue: new acceptance stuck"
   done
+  # A 230-character watched path must fit the site's reason limit, with identical saved evidence.
+  setup; watched="statements/$(printf '%0214d' 0).lean"
+  row 1 "proofs/${watched#statements/}" candidate; publish
+  printf 'changed\n' > "$fx/seed/$watched"
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm 'long watched path changed' && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  before=$(omain); run
+  [[ $RC == 0 && $(omain) == "$before" && $(calls mirror_requeue) == 1 && ! -s $MOCK_SITE/mirrored.log ]] &&
+    jq -e --arg why "basis changed: $watched" --slurpfile saved "$fx/bc/mirror.already-proved.jsonl" '
+      .seqs == [1] and .reason == $why[:240] and (.reason | length) == 240 and
+      .reason == $saved[-1].reason and .acceptances == [$saved[-1].acceptance]' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+    fail "long basis reason: rejected, unbounded or saved evidence differs ($RC): $(tail -5 "$fx/err")"
   # Incomplete landing history cannot justify requeue, even with a proven basis change.
   setup; row 1 proofs/new.lean candidate; publish
   printf '\n# changed\n' >> "$fx/seed/tools/lint.py"
@@ -1037,7 +1050,8 @@ EOF_CLOCK
   # A fresh workflow must recover a completed landing before basis changes, deletion and expiry.
   setup; row 1 proofs/landed.lean landed; row 2 proofs/landedtoo.lean unchanged; publish; run; landing=$(omain)
   [[ $RC == 0 && $landing != "$main0" ]] || fail "recovery fixture did not land"
-  rm -f "$MOCK_SITE/mirrored.done" "$MOCK_SITE/mirrored.log"; rm -rf "$fx/bc"
+  row 3 proofs/requeue.lean pending; publish
+  rm -f "$MOCK_SITE/mirrored.done" "$MOCK_SITE/mirrored.log" "$MOCK_SITE/requests.log"; rm -rf "$fx/bc"
   git -C "$fx/seed" fetch -q "file://$fx/origin.git" main && git -C "$fx/seed" reset -q --hard FETCH_HEAD
   rm "$fx/seed/proofs/landed.lean"; printf '\n# changed\n' >> "$fx/seed/tools/lint.py"
   git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm 'delete after landing' && git -C "$fx/seed" push -q "file://$fx/origin.git" main
@@ -1050,9 +1064,22 @@ python3() {
 }
 EOF_CLOCK
   run
-  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirror_requeued.log && ! -s $fx/bc/mirror.skip ]] &&
+  [[ $RC == 0 && $(omain) == "$before" && $(jq -c '.seqs' "$MOCK_SITE/mirror_requeued.log") == '[3]' ]] &&
     jq -e --arg sha "$landing" '.seqs == [1,2] and .mirror_sha == $sha and .already == true' "$MOCK_SITE/mirrored.log" >/dev/null ||
     fail "completed landing: basis/expiry requeued it or original SHA lost ($RC): $(tail -6 "$fx/err")"
+  jq -es '[.[] | .action | select(. == "mirrored" or . == "mirror_requeue")] == ["mirrored", "mirror_requeue"]' \
+    "$MOCK_SITE/requests.log" >/dev/null || fail "completed landing: requeue reported before mirrored"
+  # Retry saved requeue evidence with a failing site: recovery still gets acknowledged first.
+  rm -f "$MOCK_SITE/mirrored.done" "$MOCK_SITE/mirrored.log" "$MOCK_SITE/requests.log" \
+    "$MOCK_SITE/mirror_identities.done" "$MOCK_SITE/mirror_requeued.log"
+  touch "$MOCK_SITE/mirror_requeue_fail"; echo 'sleep() { :; }' >> "$fx/repo/tools/batch_lib.sh"
+  run
+  [[ $RC == 5 && $(omain) == "$before" && ! -s $MOCK_SITE/mirror_requeued.log ]] &&
+    jq -e --arg sha "$landing" '.seqs == [1,2] and .mirror_sha == $sha and .already == true' "$MOCK_SITE/mirrored.log" >/dev/null ||
+    fail "completed landing: failed requeue left recovery unacknowledged ($RC): $(tail -6 "$fx/err")"
+  jq -es '[.[] | .action | select(. == "mirrored" or . == "mirror_requeue")] ==
+    ["mirrored", "mirror_requeue", "mirror_requeue", "mirror_requeue"]' "$MOCK_SITE/requests.log" >/dev/null ||
+    fail "completed landing: saved requeue retried before mirrored"
   # OFF remains the first gate, even with an expired row and no keys or workspace.
   setup; row 1 proofs/off.lean expired '.expires = 1'; publish
   FLAG=0 ACCEPT_MIRROR_KEYS='' run
