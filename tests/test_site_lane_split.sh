@@ -685,9 +685,9 @@ for inp, var, split in (({"lane": "site-0"}, on, True), ({}, on, False), ({"lane
                         ({"lane": "site-0"}, {"SITE_LANE_SPLIT": "1"}, False), ({"lane": "site-0"}, {"SITE_LANE_SPLIT": "true", "RENTED_RUNNER_LABEL": "x"}, False),
                         ({"lane": "site-0"}, {}, False)):
     assert bool(ev(J["batch"]["if"], inp, var)) is (not split) and bool(ev(J["site_claim"]["if"], inp, var)) is split, (inp, var)
-    for j in ("batch", "site_claim", "gate"):   # (a fork: none of them, tests/test_workflow_repository_guard.py)
+    for j in ("batch", "site_claim", "gate", "accept_mirror"):   # (a fork: none of them, tests/test_workflow_repository_guard.py)
         assert not ev(J[j]["if"], inp, var, repo="someone/open-math-agents"), (j, inp, var)
-assert set(J) == {"batch", "setup_retry", "lane_failed", "site_claim", "site_renew", "site_land", "site_final", "gate"}, set(J)
+assert set(J) == {"batch", "setup_retry", "lane_failed", "site_claim", "site_renew", "site_land", "site_final", "gate", "accept_mirror"}, set(J)   # (accept_mirror: tests/test_accept_mirror.sh)
 # (22 Dec) the loop's one restart after a failed setup: never a lane's run, hosted, no secret, may only start a workflow
 sr = J["setup_retry"]
 assert sr["needs"] == "batch" and "!inputs.lane" in sr["if"] and "inputs.after_failure != '1'" in sr["if"], sr["if"]
