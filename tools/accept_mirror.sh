@@ -228,7 +228,7 @@ mirror_history() {
   wanted=$(printf '%s\n' "$@" | jq -Rsc 'split("\n")[:-1]') || return 2
   mkdir -p "$BC/mirror.history" || return 2
   [[ ! -f $BC/mirror.history/live ]] || read -r old < "$BC/mirror.history/live"
-  if [[ $old =~ ^[0-9a-f]{40}$ && $old != "$LIVE" && -f $BC/mirror.history/$old.json ]] && basis_compare "$old"; then
+  if [[ ! -f $HISTORY_FILE && $old =~ ^[0-9a-f]{40}$ && $old != "$LIVE" && -f $BC/mirror.history/$old.json ]] && basis_compare "$old"; then
     previous=("$BC/mirror.history/$old.json")
   fi
   out="$HISTORY_FILE.raw"; headers="$HISTORY_FILE.headers"
@@ -238,6 +238,14 @@ mirror_history() {
       jq -e --argjson wanted "$wanted" '.complete or
         ((.commits | map(.sha)) as $seen | ($wanted - $seen | length) == 0)' "$HISTORY_FILE" >/dev/null && return 0
       head=$(jq -er '.commits[-1].parents[0]' "$HISTORY_FILE") || return 2
+      # The prefix and its still-pending old anchor are saved together. After a
+      # splice, inherit that prefix's anchor rather than restarting at its tip.
+      previous=()
+      old=$(jq -r '.pending // empty' "$HISTORY_FILE") || return 2
+      if [[ -n $old ]]; then
+        [[ $old =~ ^[0-9a-f]{40}$ && -f $BC/mirror.history/$old.json ]] || return 2
+        previous=("$BC/mirror.history/$old.json")
+      fi
     fi
     # A bounded pass must not turn its partial cache into a permanent stopping point.
     (( pages < 10 )) || break
@@ -261,20 +269,18 @@ mirror_history() {
       # Both fragments are validated first-parent chains; reject any overlap/cycle.
       jq -es '.[0] as $old | .[1] as $new |
         select($old.commits[-1].parents[0] == $new.commits[0].sha) |
-        {commits: ($old.commits + $new.commits), complete: $new.complete} |
+        {commits: ($old.commits + $new.commits), complete: $new.complete} +
+          ($new | if has("pending") then {pending} else {} end) |
         select((.commits | map(.sha) | unique | length) == (.commits | length))' \
         "$HISTORY_FILE" "$HISTORY_FILE.page" > "$HISTORY_FILE.tmp" || break
     else
       mv -f "$HISTORY_FILE.page" "$HISTORY_FILE.tmp" || return 2
     fi
     mv -f "$HISTORY_FILE.tmp" "$HISTORY_FILE" || return 2
-    # Until the new prefix reaches the old tip, retain the old anchor across
-    # restarts (and further LIVE changes). Never discard its deeper cursor.
-    if (( ! ${#previous[@]} )) || jq -e --arg old "$old" '.complete or any(.commits[]; .sha == $old)' "$HISTORY_FILE" >/dev/null; then
-      printf '%s\n' "$LIVE" > "$BC/mirror.history/live.tmp" &&
-        mv -f "$BC/mirror.history/live.tmp" "$BC/mirror.history/live" || return 2
-      previous=()
-    fi
+    # Always reuse the newest partial prefix when LIVE moves. Its pending field
+    # retains the older chain until an explicit first-parent link reaches it.
+    printf '%s\n' "$LIVE" > "$BC/mirror.history/live.tmp" &&
+      mv -f "$BC/mirror.history/live.tmp" "$BC/mirror.history/live" || return 2
     rm -f "$out" "$headers" "$HISTORY_FILE.page"
   done
   rm -f "$out" "$headers" "$HISTORY_FILE.page" "$HISTORY_FILE.tmp"

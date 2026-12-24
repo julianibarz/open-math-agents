@@ -51,7 +51,8 @@ def first_parents(live, page, previous=None):
             # only at an explicit parent link to the old tip, never at a side parent.
             if visited.intersection(c["sha"] for c in previous["commits"]):
                 raise ValueError("first-parent cycle across cached chains")
-            return {"commits": chain + previous["commits"], "complete": previous["complete"]}
+            return {"commits": chain + previous["commits"], "complete": previous["complete"],
+                    **({"pending": sha(previous["pending"])} if previous.get("pending") else {})}
         if current in visited:
             raise ValueError("first-parent cycle")
         visited.add(current)
@@ -80,7 +81,9 @@ def first_parents(live, page, previous=None):
         if not parent_shas:
             return {"commits": chain, "complete": True}
         current = parent_shas[0]
-    return {"commits": chain, "complete": False}
+    # Keep the older anchor even when this bounded page cannot reach it. A newer
+    # LIVE can splice this prefix and inherit the same pending anchor/cursor.
+    return {"commits": chain, "complete": False, **({"pending": old_tip} if old_tip else {})}
 
 
 def main():

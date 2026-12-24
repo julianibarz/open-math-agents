@@ -74,6 +74,25 @@ class MirrorHistory(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([c["sha"] for c in json.loads(result.stdout)["commits"]], [LIVE, PARENT])
 
+    def test_partial_prefix_keeps_pending_anchor_across_new_tips(self):
+        old = self.parsed([commit(ROOT_SHA)], ROOT_SHA)
+        partial = self.run_helper([commit(PARENT, [BRANCH])], live=PARENT, previous=old)
+        self.assertEqual(partial.returncode, 0, partial.stderr)
+        prefix = json.loads(partial.stdout)
+        self.assertEqual(prefix["pending"], ROOT_SHA)
+        newer = self.run_helper([commit(LIVE, [PARENT])], previous=prefix)
+        self.assertEqual(newer.returncode, 0, newer.stderr)
+        joined = json.loads(newer.stdout)
+        self.assertEqual([c["sha"] for c in joined["commits"]], [LIVE, PARENT])
+        self.assertEqual(joined["pending"], ROOT_SHA)
+        self.assertFalse(joined["complete"])
+        tail = self.run_helper([commit(BRANCH, [ROOT_SHA])], live=BRANCH, previous=old)
+        self.assertEqual(tail.returncode, 0, tail.stderr)
+        tail = json.loads(tail.stdout)
+        self.assertEqual([c["sha"] for c in tail["commits"]], [BRANCH, ROOT_SHA])
+        self.assertTrue(tail["complete"])
+        self.assertNotIn("pending", tail)
+
     def test_cached_cycle_is_rejected(self):
         old = self.parsed([commit(PARENT, [LIVE]), commit(LIVE, [ROOT_SHA])], PARENT)
         result = self.run_helper([commit(LIVE, [PARENT])], previous=old)

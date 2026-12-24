@@ -22,7 +22,8 @@ registerHooks({
   },
 });
 const { D1SubmitStore } = await import("../lib/submitstore.ts");
-const { ensureAcceptSchema, resetAcceptSchema, resetAcceptUnmirrored } = await import("../lib/acceptshadow.ts");
+const { acceptShadow, parseAcceptFiles, ensureAcceptSchema, ensurePrLedgerSchema, resetAcceptSchema, resetAcceptUnmirrored,
+  resetPrLedgerSchema } = await import("../lib/acceptshadow.ts");
 const { computeWorld, extraCredits, mergeBoard, mergeProfile } = await import("../lib/ledgercore.ts");
 const { takenView } = await import("../lib/taken-core.ts");
 const { ledgerStatus } = await import("../lib/ledgerstatus.ts");
@@ -44,12 +45,12 @@ function d1(db) {
 }
 
 const NOW = new Date("2026-12-24T00:00:00Z"), AT = NOW.toISOString(), PATH = "proofs/requeue.lean";
-for (const finish of ["accepted", "landed"]) test(`displayed credit survives requeue and ${finish} without duplication`, async t => {
-  resetAcceptSchema(); resetAcceptUnmirrored();
+for (const finish of ["accepted", "landed"]) test(`displayed credit survives requeue, stale recheck and ${finish} without duplication`, async t => {
+  resetAcceptSchema(); resetAcceptUnmirrored(); resetPrLedgerSchema();
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
   const dbx = d1(db), store = new D1SubmitStore(dbx);
   globalThis.__pointsStore = store;
-  await store.init(); await ensureAcceptSchema(dbx);
+  await store.init(); await ensureAcceptSchema(dbx); await ensurePrLedgerSchema(dbx);
   db.prepare("INSERT INTO sub_submissions VALUES ('sub1', 'alice', ?, 'ag', 'mo', '', '', 'k', 1, 1, 'live', '[]')").run(AT);
   db.prepare("INSERT INTO sub_receipts VALUES (1, ?, 'alice', ?, ?, ?, 'sub1', 'd', 'p', 'h')").run(AT, PATH, "b".repeat(40), "a".repeat(64));
   db.prepare("INSERT INTO sub_queue (seq, submission, state, claim, claim_until, updated_at) VALUES (1, 'sub1', 'claimed', 'claim-a', ?, ?)").run(AT, AT);
@@ -102,14 +103,49 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
   await check("queued");
   assert.deepEqual(credit(), originalCredit);
   db.prepare("UPDATE sub_queue SET state = 'claimed', claim = 'claim-b', claim_until = ?").run(AT);
+  const env = "e".repeat(40);
+  db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at, observed_at) VALUES (1, ?, ?, ?)")
+    .run(env, AT, new Date(NOW.getTime() - 3 * 3600_000).toISOString());
+  const files = parseAcceptFiles([{ seq: 1, path: PATH, sha256: "a".repeat(64), gitBlob: "b".repeat(40),
+    envCommit: env, verdict: "accepted", prereqs: [], admit: "ok", admitAt: env,
+    envOnMain: { env, main: env }, replacesBlob: null, receipt: { key_id: "production-key" } }]);
+  const deps = { maxAgeMs: 30 * 60_000, live: (seq, claim, now) => store.acceptCreditStmts(seq, claim, now),
+    verify: async () => ({ ok: true, record: { key_id: "production-key", seq: 1, verdict: "accepted", prereqs: [],
+      checker_sha256: "c".repeat(64) } }) };
+  for (const retained of ["owed", "ok"]) {
+    db.prepare("UPDATE sub_queue SET credit = ?").run(retained);
+    const [recheck] = await acceptShadow(dbx, "claim-b", files, NOW, deps);
+    assert.equal(recheck.wouldCredit, false, "recheck eligibility remains independent of retained credit");
+    assert.ok(recheck.refuse.includes("index_stale"));
+    assert.equal(recheck.refuse.some(r => r.startsWith("mirror:")), false);
+    assert.deepEqual(credit(), { credit: retained, would_credit: 0 });
+    await check("queued"); // /r exposes claimed rows as queued.
+  }
+  db.prepare("UPDATE main_sync SET observed_at = ? WHERE k = 1").run(AT);
+  db.prepare(`INSERT INTO pr_ledger_c9_head (k, gen, gen_parts, gen_seed, done_gen, c12_gen, seeded, from_at, through_at, updated_at)
+    VALUES (1, 1, 1, 1, 1, 1, 1, ?, ?, ?)`).run(AT, AT, AT);
+  const { live: _live, ...shadowOnly } = deps; // OMA_ACCEPT_CREDIT off or unarmed.
+  for (const retained of ["owed", "ok"]) {
+    db.prepare("UPDATE sub_queue SET credit = ?").run(retained);
+    const [recheck] = await acceptShadow(dbx, "claim-b", files, NOW, shadowOnly);
+    assert.equal(recheck.wouldCredit, true);
+    assert.equal(recheck.credited, false);
+    assert.deepEqual({ ...db.prepare("SELECT mirror_state, refuse_reason FROM sub_accept").get() },
+      { mirror_state: null, refuse_reason: null });
+    assert.deepEqual(credit(), { credit: retained, would_credit: 1 });
+    await check("queued");
+  }
   if (finish === "accepted") {
-    await dbx.batch(store.acceptCreditStmts(1, "claim-b", NOW));
+    const [reaccepted] = await acceptShadow(dbx, "claim-b", files, NOW, deps);
+    assert.equal(reaccepted.credited, true);
     await check("accepted");
     assert.equal(await store.mirrored([1], "c".repeat(40), NOW), 1);
     assert.equal(await store.mirrored([1], "c".repeat(40), NOW), 0);
   } else {
     await store.report("claim-b", [{ seq: 1, outcome: "landed", sha: "c".repeat(40) }], NOW);
   }
+  assert.equal(credit().credit, "ok", "finishing a requeued row never schedules its awarded credit again");
+  assert.deepEqual(await store.owed(NOW, 10, true), []);
   // Landing's ledger entry and the existing desk credit name the SAME receipt.
   world.ids.add("requeue"); world.firsts.set("requeue", solution); world.byHandle.set("alice", [solution]);
   await store.credit([{ seq: 1, credit: "ok" }], NOW);
