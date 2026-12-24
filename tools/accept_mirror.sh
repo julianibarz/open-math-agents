@@ -447,7 +447,11 @@ round_rows() {
       log "receipt $rseq ($rpath): local hash-object failed: left pending"
       skipped=$(( skipped + 1 )); continue
     fi
-    s=$(sha256sum < "$cf" | cut -c1-64)
+    s=$(sha256sum < "$cf" | cut -c1-64) || s=""
+    if [[ ! $s =~ ^[0-9a-f]{64}$ ]]; then
+      log "receipt $rseq ($rpath): local sha256 failed: left pending"
+      skipped=$(( skipped + 1 )); continue
+    fi
     local identity
     # Echo only identities the queue API accepts; never repair a mismatched row's identity.
     identity=$(jq -ceS '
@@ -462,7 +466,12 @@ round_rows() {
       log "receipt $rseq ($rpath): MISMATCH, never mirrored, left pending: missing or invalid persisted acceptance identity"
       skipped=$(( skipped + 1 )); continue;
     }
-    SKIP_ID[$rseq]=$(printf '%s' "$identity" | sha256sum | cut -c1-64)
+    SKIP_ID[$rseq]=$(printf '%s' "$identity" | sha256sum | cut -c1-64) || SKIP_ID[$rseq]=""
+    if [[ ! ${SKIP_ID[$rseq]} =~ ^[0-9a-f]{64}$ ]]; then
+      unset 'SKIP_ID[$rseq]'
+      log "receipt $rseq ($rpath): local sha256 of its identity failed: left pending"
+      skipped=$(( skipped + 1 )); continue
+    fi
     why=""
     # hz1 has its own counter. Bind it to the persisted claim as lib/hzreceipt.ts does.
     if ! jq -e '(.receipt.record | fromjson) as $r | .acceptance as $a |
