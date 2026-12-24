@@ -1084,6 +1084,36 @@ EOF_CLOCK
   echo "mirror safety flow tests finished ($FAILS failures)"
 }
 
+same_blob_requeue_flow_test() {
+  local -x OMA_SITE=https://mirror.site.test
+  local gate filter reason before
+  # A late accept can leave an ordinary Receipt: landing pending at the mirror.
+  # Identical bytes must only hold while recovery is inconclusive, for either gate.
+  for gate in expiry basis; do
+    setup; filter=.; reason='basis changed: tools/lint.py'
+    if [[ $gate == expiry ]]; then filter='.expires = 1'; reason='receipt expired'; fi
+    row 1 proofs/ordinary.lean ordinary "$filter"; publish
+    printf ordinary > "$fx/seed/proofs/ordinary.lean"
+    [[ $gate != basis ]] || printf '\n# changed\n' >> "$fx/seed/tools/lint.py"
+    git -C "$fx/seed" add -A
+    GIT_AUTHOR_NAME='github-actions[bot]' GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com' \
+      GIT_COMMITTER_NAME='github-actions[bot]' GIT_COMMITTER_EMAIL='41898282+github-actions[bot]@users.noreply.github.com' \
+      git -C "$fx/seed" commit -qm $'[site] 1 files (claim c123)\n\nReceipt: 1 proofs/ordinary.lean fixture'
+    git -C "$fx/seed" push -q "file://$fx/origin.git" main
+    before=$(omain); echo incomplete > "$fx/history-mode"; run
+    [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log &&
+       ! -s $MOCK_SITE/mirror_requeued.log && ! -s $fx/bc/mirror.skip ]] ||
+      fail "same blob ($gate): incomplete recovery did not hold"
+    echo auto > "$fx/history-mode"; advance_main 1; before=$(omain); run
+    [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log ]] &&
+      jq -e '.complete' "$fx/bc/mirror.history/$before.json" >/dev/null &&
+      jq -se --arg why "$reason" --slurpfile rows "$MOCK_SITE/mirror_pending.json" \
+        'length == 1 and .[0].seqs == [1] and .[0].reason == $why and .[0].acceptances == [$rows[0][0].acceptance]' \
+        "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+      fail "same blob ($gate): conclusive recovery did not requeue the ordinary landing"
+  done
+}
+
 partial_recovery_flow_tests() {
   local -x OMA_SITE=https://mirror.site.test
   local gate landing live realpython future
@@ -1151,6 +1181,7 @@ compare_flow_tests
 recheck_flow_tests
 batch_recheck_flow_tests
 safety_flow_tests
+same_blob_requeue_flow_test
 partial_recovery_flow_tests
 if [[ ${1:-} == --offline ]]; then
   (( FAILS == 0 )) || exit 1
@@ -1374,19 +1405,14 @@ m=$(omain)
   [[ $(landed_files "$m^" "$m") == "proofs/K.lean " ]] || fail "race: $(git --git-dir="$fx/origin.git" log --format=%s -3 "$m" | tr '\n' '|') landed $(landed_files "$m^" "$m"): $(tail -8 "$fx/err")"
 grep -q 'receipt 1 (proofs/X.lean): basis_changed, .*content/proposals/X.json' "$fx/err" || fail "race: X not held on the new main"
 
-# A definite unlanded change requeues; identical bytes with unproven provenance must stay pending.
+# Conclusive recovery without a mirror landing requeues changed bases, including identical bytes.
 assert_basis_outcome() {
-  local present=$1 context=$2
-  if [[ $present == new ]]; then
-    [[ $(cut -f4 "$fx/bc/mirror.skip") == basis_changed ]] &&
-      jq -e '.reason | startswith("basis changed: ")' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
-      fail "$context: changed unlanded row not requeued"
-  else
-    [[ ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirror_requeued.log ]] &&
-      grep -q 'earlier landing unresolved' "$fx/err" || fail "$context: unconfirmed identical bytes requeued/skipped"
-  fi
+  local context=$2
+  [[ $(cut -f4 "$fx/bc/mirror.skip") == basis_changed ]] &&
+    jq -e '.reason | startswith("basis changed: ")' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+    fail "$context: changed row without a mirror landing not requeued"
 }
-# transitive prerequisites: each edit/removal holds both a new file and identical bytes already on main
+# transitive prerequisites: each edit/removal requeues both a new file and identical bytes already on main
 for spec in 'proofs/Z.R1.H1.lean:statements/Z.lean:edit' 'proofs/Z.R1.H1.lean:statements/Z.lean:remove' \
             'reductions/Z.R1.H1.R2.lean:statements/Z.lean:edit' 'reductions/Z.R1.H1.R2.lean:statements/Z.lean:remove' \
             'proofs/Z.R1.H1.R2.H1.lean:reductions/Z.R1.lean:edit'; do

@@ -41,6 +41,11 @@ Turning acceptance off pauses settlement of mirrored owed rows until re-enabled;
 
 ## Known issues
 
+Credit-final reuses `OMA_ACCEPT_CREDIT` as its switch; there is no separate finality flag.
+A deployment already running `OMA_ACCEPT_CREDIT=1` moves to deferred (at-landing) credit on upgrade,
+and awards wait while the mirror is stopped. Decision for LtS: add a separate default-off flag before
+upgrading such a deployment.
+
 From the ON-fix r2 reviews (fresh Codex LGTM, Neon LGTM; no content, wrong-skip or OFF P1):
 - (liveness, Codex) the merger-cadence hold's start time is per LIVE, so a main that keeps moving can prolong it.
   Fix: persist the first cadence-only hold time across LIVE changes and passes, and expire it after a bounded

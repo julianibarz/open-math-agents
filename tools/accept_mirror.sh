@@ -592,7 +592,7 @@ expiry_on_live() {
     [[ -z ${held[$i]:-} ]] || continue
     (( ${EXPIRES[$i]:-0} <= now )) || continue
     HELD+=("$i")
-    if [[ -n ${RECOVERY_UNKNOWN[$i]:-} || ${MB[${PATHS[$i]}]:-} == "${BLOB[$i]}" ]]; then
+    if [[ -n ${RECOVERY_UNKNOWN[$i]:-} ]]; then
       log "receipt ${SEQ[$i]}: receipt expired but earlier landing unresolved: left pending"; continue
     fi
     report_already_proved "$i" "receipt expired" || return 1
@@ -1216,7 +1216,7 @@ basis_on_live() {
     if (( changed )); then
       label="basis changed"
       log "receipt ${SEQ[$i]} (${PATHS[$i]}): basis_changed, $why: excluded from landing"
-      if [[ -n ${RECOVERY_UNKNOWN[$i]:-} || ${MB[${PATHS[$i]}]:-} == "${BLOB[$i]}" ]]; then
+      if [[ -n ${RECOVERY_UNKNOWN[$i]:-} ]]; then
         log "receipt ${SEQ[$i]}: basis changed but earlier landing unresolved: left pending"
       else
         skip_note "${SEQ[$i]}" "${BLOB[$i]}" "basis_changed"
