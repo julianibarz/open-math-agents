@@ -591,6 +591,10 @@ r_submit() {
           r_infra "the checking server's answer had no batch: tried again" "${left[@]}"; r_newround=1; return 1
         fi
         for k in "${chunk[@]}"; do RSTATE[$k]=sent; RBASE[$k]=$base; RBAT[$k]=$r_bid; BYID[s${SEQ[$k]}]=$k; done
+        if (( ${STRAGGLERS:-0} )); then
+          local sent_at; sent_at=$(date +%s)
+          for k in "${chunk[@]}"; do STRAGGLER_SENT_AT[$k]=$sent_at; done
+        fi
         RB+=("$r_bid"); RAFTER[$r_bid]=0; printf '%s\n' "$r_bid" >> "$BC/remote.batches"; checked=1
         r_pending_end "$cbid"   # (its batch registered: cancelled at the end if still open)
         log "round $r_round part $(( r_part - 1 )): ${#chunk[@]} files sent to the checking server at once (batch $r_bid, on ${base:0:12}$(jq -r 'if .body.duplicate then ", the same batch again" else "" end' <<< "$r_out" 2>/dev/null))"
@@ -917,6 +921,7 @@ r_sync_retry() {
 # Return 4 if coalescing interrupted processing: r_result leaves it pending for the next poll.
 r_verdict() {
   local i=$1 f="$BC/v.$1.json" v reason to ph ec err rc tos lean
+  [[ -z ${RELEASED[$i]:-} ]] || return 0
   v=$(jq -r '.verdict // "none"' "$f" 2>/dev/null) || v=none
   R_RUNNER_V=$v
   reason=$(jq -r '.reason // ""' "$f" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//' | cut -c1-240)
@@ -1041,6 +1046,7 @@ r_verdict() {
 # r_result <index> <base64 of its result JSON>: recorded and decided (an unreadable or empty result: no verdict)
 r_result() {
   local i=$1 rc
+  [[ -z ${RELEASED[$i]:-} ]] || return 0
   r_work_over && return 4
   RSTATE[$i]=got
   [[ -z ${VERDICT[$i]} ]] || return 0   # (decided meanwhile: it went back with its prerequisite)
@@ -1376,6 +1382,9 @@ remote_checks() {
     fi
     (( ${#held[@]} )) && rs=3   # (files held for a sync: the wait goes on until they are due)
     n=$(r_inflight); unl=$(r_unlanded); now=$(date +%s)
+    # Release a small old tail before another wave or poll. The ordinary final
+    # landing after remote_checks marks landed only when FIFO landing is over.
+    if (( ${STRAGGLERS:-0} )) && stragglers_release remote; then why=stragglers; break; fi
     # (resv: no wave within 30 s of the wait's end, and none lands past it (land_until): the time kept for the checks
     # here is never spent on pushes; what was accepted lands after those checks)
     # (SITE_SPLIT=work, the rented runner: no wave, nothing lands there; its accepted files go to the land job, result.json)
@@ -1407,6 +1416,9 @@ remote_checks() {
     if (( n > 0 )); then r_poll; else r_nap; fi
   done
   r_until=0
+  # A poll can cross both the release age and a wait limit. Release eligible
+  # files before fault routing can reject them under the week rule.
+  if (( ${STRAGGLERS:-0} )); then stragglers_release remote || :; fi
   # The files left undecided, routed before r_settle, so that their dependents follow them (checked here with a
   # prerequisite checked here; back with a prerequisite that went back; rejected with a rejected one):
   #   sent, no verdict    check: checked here (not at the deadline, not once the landing stopped); land: the server
@@ -1447,6 +1459,9 @@ remote_checks() {
   (( ${#cut[@]} )) && r_infra "the checking server did not answer the POST that sent it within the ${r_wait}s wait: tried again" "${cut[@]}"
   (( ${#unsent[@]} )) && r_infra "$([[ $why == lost ]] && echo "the checking server stopped answering before it was sent" || echo "the checking server had no room for it within ${r_wait}s"): tried again" "${unsent[@]}"
   r_settle   # (the dependents follow: a file whose prerequisite is checked here, went back or was rejected)
+  # Faults routed to LOCAL at the end of the wait must get the same opportunity,
+  # before r_hosted or run_phases routes/starts those checks.
+  if (( ${STRAGGLERS:-0} )); then stragglers_release remote || :; fi
   for (( ri = 0; ri < N; ri++ )); do
     [[ -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} ]] || continue
     if [[ -n ${LOCAL[$ri]:-} ]]; then   # (the landing stopped: no check here either; else run_phases checks it. One to be

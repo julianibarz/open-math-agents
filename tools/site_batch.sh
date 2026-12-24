@@ -1717,6 +1717,31 @@ land_hold_until() {
 OVL_AFTER=""; [[ -z $SPLIT && -n ${SITE_LAND_AFTER:-} ]] && OVL_AFTER=$SITE_LAND_AFTER
 prev_landing() { [[ -n $OVL_AFTER && ! -e $OVL_AFTER ]]; }
 ovl_mark() { [[ -z $SPLIT && -n ${1:-} ]] || return 0; : > "$1" 2> /dev/null || log "the lane's marker $1 could not be written"; }
+# Opt-in from the fetched main tree, exactly a regular blob "on" or "on\n".
+# Never consult the checkout or fetch a missing object to read this switch.
+site_stragglers_on() {
+  local row
+  row=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree "$1" -- .github/site-release-stragglers 2>/dev/null) || return 1
+  [[ $row == $'100644 blob b3d86404ab540b6e27a80c1e6db0d9c0113e2ddd\t.github/site-release-stragglers' ||
+     $row == $'100644 blob e8fd903040e47074997a7e14b6fcb3e41f6606d6\t.github/site-release-stragglers' ]]
+}
+STRAGGLERS=0; STRAGGLER_RELEASED=0
+declare -A RELEASED=() STRAGGLER_SENT_AT=()
+stragglers_init() {
+  # SPLIT_AT is the time the claim answer was received, not a receipt's receivedAt,
+  # the claim id's creation time, or the most recent lease renewal. Split jobs keep
+  # their existing handoff: only the unsplit claim owns checks and the final landing.
+  [[ -z $SPLIT ]] && site_stragglers_on "$MAIN_REF" || return 0
+  STRAGGLERS=1
+  straggler_min=${SITE_STRAGGLER_CLAIM_MIN:-20}
+  straggler_max=${SITE_STRAGGLER_MAX:-3}
+  straggler_sent=${SITE_STRAGGLER_SENT_S:-600}
+  [[ $straggler_min =~ ^[0-9]{1,4}$ ]] || straggler_min=20
+  [[ $straggler_max =~ ^[0-9]{1,3}$ ]] || straggler_max=3
+  [[ $straggler_sent =~ ^[0-9]{1,6}$ ]] || straggler_sent=600
+  straggler_min=$(( 10#$straggler_min * 60 ))
+  straggler_max=$(( 10#$straggler_max )); straggler_sent=$(( 10#$straggler_sent ))
+}
 # OVL_GE: where the landing's quiet fetches (retip, a merged commit's fetch) put git's complaints under the overlap, so
 # lock-file and commit-graph ones (two claims' git at once) show in the claim's log: off, /dev/null as before
 OVL_GE=/dev/null; [[ -z $SPLIT && -n ${SITE_LANDED_FILE:-} ]] && OVL_GE="$BC/gitwarn"
@@ -2091,6 +2116,7 @@ ans=$(QA_MARK="$BC/claim.retried" queue_api "$(jq -nc --arg c "$CLAIM" --argjson
   '{action: "claim", claim: $c, n: $n} + (if ($m | test("^[0-9a-f]{40}$")) then {main: $m} else {} end) + (if $nl == 1 then {noLocal: true} else {} end)
    + (if $lo == 1 then {needsLocalOnly: true} else {} end) + (if ($dead | length) > 0 then {dead: $dead} else {} end)')") || die "cannot claim from the site's queue"
 SPLIT_AT=$(date +%s)
+stragglers_init
 LEASE_S=${SITE_LEASE_SECONDS:-}; [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] || LEASE_S=$(jq -r '.leaseSeconds // empty | numbers | floor' <<< "$ans" 2> /dev/null)
 [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] && (( 10#$LEASE_S >= 60 )) && LEASE_S=$(( 10#$LEASE_S )) || LEASE_S=3600
 # Bounded diagnostic from the server. Keep source files and credentials out of Actions logs.
@@ -2205,6 +2231,72 @@ plan_block() {
 keep_place() {  # $1 index, $2 reason, $3 seconds until it is tried again (default 15 minutes)
   VERDICT[$1]=defer; REASON[$1]=$2; RETRY[$1]=$(( $(date +%s) + ${3:-900} ))
 }
+# stragglers_release <remote|local>: called only at a scheduling boundary, never
+# while a local check is running. All undecided, non-filing-order-held files must
+# qualify; an unsent remote prerequisite hold or a young send prevents release.
+# Close the dependency set before changing any verdict (including accepted/WAIT
+# dependents). Already landed/reported/offered files cannot be taken back safely.
+# Success ends checking; the ordinary final landing below retains all its guards.
+stragglers_release() {
+  (( ${STRAGGLERS:-0} && ! STRAGGLER_RELEASED )) || return 1
+  local phase=$1 now i j pre pass moved sent=0 loc=0 timeouts=0 count=0 details="" why
+  local -A back=() reasons=()
+  now=$(date +%s)
+  (( SPLIT_AT > 0 && now - SPLIT_AT >= straggler_min )) || return 1
+  for (( i = 0; i < N; i++ )); do
+    [[ -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] || continue
+    back[$i]=1; count=$(( count + 1 ))
+    (( count <= straggler_max )) || return 1
+    if [[ $phase == local || -n ${LOCAL[$i]:-} ]]; then
+      loc=$(( loc + 1 )); reasons[$i]="before local check (${LOCALWHY[$i]:-local checks})"
+    elif [[ ${RSTATE[$i]:-} == sent && -n ${STRAGGLER_SENT_AT[$i]:-} ]] &&
+         (( now - STRAGGLER_SENT_AT[$i] >= straggler_sent )); then
+      sent=$(( sent + 1 )); reasons[$i]="sent $(( now - STRAGGLER_SENT_AT[$i] ))s ago, still undecided"
+    else return 1; fi
+  done
+  (( count > 0 )) || return 1
+  for (( pass = 0; pass < N; pass++ )); do
+    moved=0
+    for (( i = 0; i < N; i++ )); do
+      [[ -z ${back[$i]:-} ]] || continue
+      pre=$(prerequisite_of "${PATHS[$i]}") || continue
+      for (( j = 0; j < N; j++ )); do
+        if [[ ${PATHS[$j]} == "$pre" && -n ${back[$j]:-} ]]; then
+          back[$i]=1; reasons[$i]="released prerequisite $pre"; moved=1; break
+        fi
+      done
+    done
+    (( moved )) || break
+  done
+  for i in "${!back[@]}"; do
+    [[ -z ${LANDED_AT[$i]:-}${REPORTED[$i]:-}${ASHADOW[$i]:-}${LANE_KEY[$i]:-} ]] || return 1
+    [[ " ${LANE_PEND_IDX:-} " != *" $i "* ]] || return 1
+    # A push whose answer was lost may yet have landed. Do not give that receipt
+    # away while land_finish/took_late still have to reconcile the push.
+    for j in "${TRIED_I[@]}"; do [[ " $j " != *" $i "* ]] || return 1; done
+  done
+  for (( i = 0; i < N; i++ )); do
+    [[ -n ${back[$i]:-} ]] || continue
+    why=${reasons[$i]}
+    # The API already understands slow:true. An elapsed send is not a timeout;
+    # mark only a timeout actually returned by the checker, including a local
+    # fallback after a remote timeout. A stored slow count already stays stored.
+    if [[ -s $BC/v.$i.json ]] && { timed_out "$i" || jq -e '.timed_out == true' "$BC/v.$i.json" >/dev/null 2>&1; }; then
+      SLOWREP[$i]=1; unset 'PASSED[$i]'; timeouts=$(( timeouts + 1 )); why+="; timed out"
+    fi
+    own_local "$i" && NEEDLOC[$i]=1
+    RELEASED[$i]=1
+    keep_place "$i" "straggler release: $why; keeps its place, tried again"
+    unset 'WAIT[$i]' 'KEEP[$i]' 'RUNREP[$i]' 'LOCAL[$i]' 'HZACC[$i]' 'RSAMPLE[$i]' 'RMATCH[$i]'
+    (( ! REMOTE )) || RSTATE[$i]=released
+    details+="${details:+; }${PATHS[$i]} (receipt ${SEQ[$i]}): $why"
+  done
+  STRAGGLER_RELEASED=1
+  log "straggler release: ${#back[@]} files back keeping their place ($count undecided: $sent sent, $loc local; $(( ${#back[@]} - count )) dependents; $timeouts timeouts), claim age $(( now - SPLIT_AT ))s: $details"
+  ovl_mark "${SITE_CHECKED_FILE:-}"
+  report_wave released   # acknowledged deferrals leave the claim before its final landing
+  return 0
+}
 # lane_audit_back <index>: a checking server's accept (ENVC) that the land audit's stop keeps from landing (plan(), or
 # the publisher's answer "land-audit-stop"): it keeps its place for the stock check, at once on a hosted runner when
 # this one has no Lean (needs_hosted: its needsLocal mark), else checked here first
@@ -2282,6 +2374,8 @@ results() {  # the report: landed / defer / rejected / fault for every file (not
       [[ -n ${LANDED_AT[$i]:-} || ${VERDICT[$i]} == rejected ]] || continue
     elif [[ ${1:-} == decided ]]; then   # (SITE_SPLIT=claim, before the handoff: rejected or deferred here, nothing waiting)
       [[ ( -z ${LANDED_AT[$i]:-} && -z ${WAIT[$i]:-} && ( ${VERDICT[$i]} == rejected || ${VERDICT[$i]} == defer ) ) || -n ${EARLY_LANDED[$i]:-} ]] || continue
+    elif [[ ${1:-} == released ]]; then
+      [[ -n ${RELEASED[$i]:-} ]] || continue
     fi
     if [[ -n ${LANDED_AT[$i]:-} ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg c "${LANDED_AT[$i]}" '{seq: $s, outcome: "landed", sha: $c}')
     elif [[ ${VERDICT[$i]} == defer ]]; then
@@ -2316,13 +2410,13 @@ report_wave() {  # (remote waves) the files landed or rejected so far, reported 
   # (ok: true) is marked reported; any other (ok: false, missing from its answer, the report failed) is sent again by the
   # next wave or the last report
   local r ans s k
-  r=$(results wave); [[ $r != "[]" ]] || return 0
+  r=$(results "${1:-wave}"); [[ $r != "[]" ]] || return 0
   if ! ans=$(queue_api "$(jq -nc --arg c "$CLAIM" --argjson r "$r" '{action: "report", claim: $c, results: $r}')"); then
     log "wave: the report failed (the next report has these files)"; return 0
   fi
   while read -r s; do for (( k = 0; k < N; k++ )); do [[ ${SEQ[$k]} == "$s" ]] && REPORTED[$k]=1; done; done < <(
     jq -r --argjson sent "$r" '[$sent[].seq] as $q | .results[]? | select(.ok == true) | .seq | select(. as $s | $q | index($s))' <<< "$ans" 2>/dev/null)
-  log "wave: reported $(jq length <<< "$r") decided files"
+  [[ ${1:-} == released ]] || log "wave: reported $(jq length <<< "$r") decided files"
   s=$(jq -c --argjson sent "$r" '([.results[]? | select(.ok == true) | .seq]) as $ok | [$sent[].seq | select(. as $q | $ok | index($q) | not)]' <<< "$ans" 2>/dev/null)
   [[ -z $s || $s == "[]" ]] || log "some outcomes were not recorded (the next report sends them again): $s"
 }
@@ -2909,6 +3003,8 @@ TIP=$START; declare -A LATE=(); checked=0
 # (a function, run after the landing's definitions below: on the remote path, after remote_checks, on what is left to
 # check here; else on every file, as before)
 run_phases() {
+(( ${STRAGGLER_RELEASED:-0} )) && return 0
+if (( ${STRAGGLERS:-0} )) && stragglers_release local; then return 0; fi
 if (( NOLOCAL || ${r_early:-0} )); then   # (no Lean here: the checks here never start; whatever is left undecided goes back for a
   # hosted runner, never checked: an exit here instead would leave the claim to lapse, its files neither checked nor back)
   # (r_early, tools/site_batch_remote.sh r_checked_early: the lane's next claim may be checking: the same, LCE1 P1)
@@ -2974,6 +3070,7 @@ for kind in statements reductions proofs; do
   # (a file whose statement or reduction in this claim went back to the queue, or faulted, goes back with it: checked
   # now, on a tip without it, a proof would be rejected for a missing prerequisite)
   defer_dependents
+  if (( ${STRAGGLERS:-0} )) && stragglers_release local; then return 0; fi
   todo=()
   for (( i = 0; i < N; i++ )); do
     [[ ${KIND[$i]} == "$kind" && -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] && [[ $pass == all || -n ${FIRST[$i]:-} ]] && todo+=("$i")
