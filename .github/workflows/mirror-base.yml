@@ -67,6 +67,8 @@ jobs:
           OMA_MIRROR_BASE_PHASE: build
           OMA_MIRROR_EPHEMERAL_BASE: '1'
           OMA_MIRROR_SHORT_FETCH_RETRY: '1'
+          # 1: per-attempt cap, 180 s no-progress kill, 60-480 s backoff, 7200 s budget; repo variable '0' restores the 3-try policy.
+          OMA_MIRROR_BASE_FETCH_RETRY: ${{ vars.OMA_MIRROR_BASE_FETCH_RETRY || '1' }}
           OMA_MIRROR_OUT: ${{ steps.artifact_disk.outputs.root }}/artifact
         run: |
           # Peak RSS (GNU time: the largest single waited descendant, not a sum) and elapsed time; exit code unchanged.
