@@ -776,6 +776,15 @@ elif [[ ${1:-} == --main-observe ]]; then
   [[ ${SITE_MAIN_SYNC:-1} != 0 ]] || exit 0
   MAIN_REF=refs/batch/main-full
 else
+  # BEGIN site mirror history (OFF leaves the original startup fetch argv unchanged)
+  if [[ -z ${1:-} && ( -z $SPLIT || $SPLIT == claim ) && -f $ROOT/.github/site-mirror-history && -n ${OMA_MIRROR_URL:-} ]]; then
+    mirror_tip=$(bash "$ROOT/tools/site_mirror_history.sh") || mirror_tip=""
+    if [[ $mirror_tip =~ ^[0-9a-f]{40}$ ]]; then
+      main_tips
+      fetch_t=("--negotiation-tip=$mirror_tip" "${MAIN_TIPS[@]}")
+    fi
+  fi
+  # END site mirror history
   MAIN_OBSERVED=$(date -u +%s)   # (main is at least as new as this once fetched: the index's observedAt, lib/mainindex.ts)
   # (three tries, SITE_MAIN_RETRY_SECONDS (10) apart, then more, or 60 s at least after a refusal of GitHub's, HTTP 429
   # (git_wait, tools/batch_lib.sh): a claim given up here is made again a minute later with all that comes before it. --refmap=, here and
@@ -785,7 +794,7 @@ else
   for (( t = 1; ; t++ )); do
     # (each try is cut after SITE_MAIN_FETCH_SECONDS (300): a refused read can hold for 20 minutes)
     w=${SITE_MAIN_FETCH_SECONDS:-300}; [[ $w =~ ^[1-9][0-9]{0,3}$ ]] || w=300
-    git_told "$BC.main.err" timeout -k 5 "$w" "${G[@]}" fetch -q --no-tags --refmap= origin "+refs/heads/main:$MAIN_REF" && break
+    git_told "$BC.main.err" timeout -k 5 "$w" "${G[@]}" fetch -q --no-tags --refmap= "${fetch_t[@]}" origin "+refs/heads/main:$MAIN_REF" && break
     w=${SITE_MAIN_RETRY_SECONDS:-10}; [[ $w =~ ^[0-9]{1,3}$ ]] || w=10
     (( t < 3 )) && w=$(git_wait "$t" "$BC.main.err" "$(( 10#$w ))" 0) || die "cannot fetch main"
     sleep "$w"

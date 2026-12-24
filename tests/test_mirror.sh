@@ -1313,6 +1313,17 @@ def evaluate(expr, values):
     expr = re.sub(r'(?:env|steps)\.[a-zA-Z0-9_.-]+', lambda m: repr(values.get(m[0], '')), expr).replace('&&', ' and ').replace('||', ' or ')
     return eval(expr, {'__builtins__': {}}, {})
 
+# A full-object mirror WS must neither evict caches to make room nor save into
+# oma-ws-v1, even if a previous step erroneously set save=1. With no output the
+# original admission conditions remain in effect.
+for step in ('ws_room', 'ws_cache_save'):
+    gate = "steps.mirror.outputs.full_objects != '1'"
+    assert gate + ' && ' in steps[step][0]
+    assert not evaluate(gate, {'steps.mirror.outputs.full_objects': '1'})
+    assert evaluate(gate, {})
+assert not evaluate(steps['ws_cache_save'][0], {'steps.mirror.outputs.full_objects': '1', 'steps.ws_room.outputs.save': '1'})
+assert evaluate(steps['ws_cache_save'][0], {'steps.ws_room.outputs.save': '1'})
+
 def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=False, sparse_fail=False, missing_chain=False, mirror_rc=0, mirror_ok=False):
     for path in (t / 'mnt/oma/ws', t / 'workspace'):
         shutil.rmtree(path, ignore_errors=True)
@@ -1395,7 +1406,7 @@ scenario('damaged cache, GitHub', good=False, damaged=True)
 scenario('bootstrap unavailable, preserve usable WS', good=False, sparse_fail=True)
 scenario('unset rollback', mirror=False)
 # Embedded code is exactly the locally tested tools, so no stale/mutable downloaded bootstrap is involved.
-for name in ('ws_mirror_fetch.sh', 'ws_cache_fetch.sh', 'mirror_manifest.py'):
+for name in ('ws_mirror_fetch.sh', 'ws_cache_fetch.sh', 'mirror_manifest.py', 'mirror_disk.py'):
     assert (t / 'runtime/oma-bootstrap' / name).read_bytes() == (root / 'tools' / name).read_bytes()
 PY
 python3 "$ROOT/tools/mirror_workflow.py" --check || fail 'generated bootstrap stale'

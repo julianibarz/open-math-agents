@@ -33,7 +33,7 @@ def helper(name):
     return re.sub(r'^ *#.*\n|(?<=\) \{)  #.*|   # \(.*', '', ''.join(m[0] for m in found), flags=re.M)
 
 
-for name in ('ws_mirror_fetch.sh', 'ws_cache_fetch.sh', 'batch_lib.sh', 'mirror_manifest.py'):
+for name in ('ws_mirror_fetch.sh', 'mirror_read.sh', 'ws_cache_fetch.sh', 'batch_lib.sh', 'mirror_manifest.py', 'mirror_disk.py'):
     block += f'          cat > "$RUNNER_TEMP/oma-bootstrap/{name}" <<\'OMA_BOOTSTRAP_EOF\'\n'
     block += ''.join(('          ' + line if line else '') + '\n' for line in helper(name).splitlines())
     block += '          OMA_BOOTSTRAP_EOF\n'
@@ -44,6 +44,7 @@ block += '''      - name: Main from the mirror
         timeout-minutes: 25
         env:
           URL: https://github.com/${{ github.repository }}
+          OMA_MIRROR_SITE_LANE: ${{ startsWith(inputs.lane, 'site-') && '1' || '' }}
           OMA_MIRROR_R2_READ_KEY_ID: ${{ secrets.OMA_MIRROR_R2_READ_KEY_ID }}
           OMA_MIRROR_R2_READ_SECRET: ${{ secrets.OMA_MIRROR_R2_READ_SECRET }}
         run: bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror

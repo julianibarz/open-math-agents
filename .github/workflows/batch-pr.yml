@@ -270,7 +270,7 @@ jobs:
           cat > "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" <<'OMA_BOOTSTRAP_EOF'
           #!/usr/bin/env bash
           # Embedded before actions/checkout by mirror_workflow.py; no code is downloaded from the store.
-          # mirror: base + ordered incrementals -> verified seed -> sparse bootstrap + blobless, index-free WS.
+          # mirror: base + ordered incrementals -> verified seed -> sparse bootstrap + partial-clone, index-free WS.
           # cache: existing ws_cache_fetch.sh policy, then a shallow sparse bootstrap from its local objects.
           set +xv
           set -euo pipefail
@@ -319,46 +319,8 @@ jobs:
             checkout_sparse "$scratch/checkout"
             echo ok=1 >> "$GITHUB_OUTPUT"
           else
-            [[ ${OMA_MIRROR_URL:-} == https://* ]] || { echo 'mirror requires HTTPS'; exit 1; }
-            base=${OMA_MIRROR_URL%/}
-            # A base URL can be any custom HTTPS domain/path; never derive an R2 hostname from it.
-            python3 -I - "$base" <<'PY'
-          import sys, urllib.parse
-          u = urllib.parse.urlsplit(sys.argv[1])
-          assert u.scheme == 'https' and u.hostname and not (u.username or u.password or u.query or u.fragment), 'bad mirror base URL'
-          assert not any(c.isspace() or ord(c) < 32 for c in sys.argv[1]), 'bad mirror base URL'
-          PY
-            # Never follow redirects: every mirror GET must stay on the configured endpoint.
-            auth_args=()
-            if [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-}${OMA_MIRROR_R2_READ_SECRET:-} ]]; then
-              [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-} && -n ${OMA_MIRROR_R2_READ_SECRET:-} ]] || {
-                echo 'both mirror read credentials are required' >&2; exit 1;
-              }
-              credentials="$OMA_MIRROR_R2_READ_KEY_ID:$OMA_MIRROR_R2_READ_SECRET"
-              [[ $credentials != *$'\n'* && $credentials != *$'\r'* ]] || exit 1
-              credentials=${credentials//\\/\\\\}; credentials=${credentials//\"/\\\"}
-              (umask 077; printf 'user = "%s"\n' "$credentials" > "$scratch/curlconfig")
-              chmod 600 "$scratch/curlconfig"
-              unset credentials OMA_MIRROR_R2_READ_KEY_ID OMA_MIRROR_R2_READ_SECRET
-              auth_args=(--config "$scratch/curlconfig" --aws-sigv4 'aws:amz:auto:s3')
-            fi
-            download() {
-              local url=$1 dest=$2 limit=$3 tries=3 times=(--max-time 300) pause n status rc
-              # A bundle can be several GB: one long try, given up when it is slow, never three from zero.
-              if [[ $url == *.bundle ]]; then tries=1; times=(--max-time 900 --speed-limit 5242880 --speed-time 30); fi
-              for (( n = 1; n <= tries; n++ )); do
-                : > "$dest"
-                rc=0
-                status=$(curl -q "${auth_args[@]}" --fail --silent --show-error --proto '=https' \
-                    --connect-timeout 20 "${times[@]}" --max-filesize "$limit" \
-                    --output "$dest" --write-out '%{http_code}' "$url") || rc=$?
-                [[ ! -f $dest ]] || bytes=$(( bytes + $(wc -c < "$dest") ))
-                if (( rc == 0 )) && [[ $status == 200 ]]; then return 0; fi
-                [[ $status != 404 ]] || return 44
-                (( n < tries )) || return 1
-                pause=$(( 5 * n + RANDOM % (5 * n + 1) )); sleep "$pause"
-              done
-            }
+            source "$(dirname "$0")/mirror_read.sh"
+            mirror_read_init
             for attempt in 0 1; do
               retry_chain=0
               download "$base/manifest.json" "$scratch/manifest.json" 16777216
@@ -366,14 +328,7 @@ jobs:
               python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --fresh > "$scratch/fields"
               if (( attempt == 1 )); then
                 # A refreshed manifest may change the chain/base, but cannot change bytes at a write-once key.
-                python3 -I - "$scratch/previous.json" "$scratch/manifest.json" <<'PY'
-          import json, sys
-          def entries(path):
-              m = json.load(open(path))
-              return {b['url']: b for b in [m['base'], *m['chain']]}
-          old, new = map(entries, sys.argv[1:])
-          assert all(old[key] == new[key] for key in old.keys() & new.keys()), 'write-once bundle metadata changed'
-          PY
+                python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --previous "$scratch/previous.json" > /dev/null
               fi
               : "${OMA_MIRROR_MAX_LINKS:=4}"
               [[ $OMA_MIRROR_MAX_LINKS =~ ^[0-9]{1,6}$ ]] || exit 1
@@ -383,7 +338,26 @@ jobs:
                 mv "$scratch/base-fields" "$scratch/fields"
               fi
               seed="$scratch/seed"
+              if [[ ${OMA_MIRROR_DISK_GUARD:-} == 1 ]]; then
+                size=$(awk '{s += $4} END {printf "%.0f", s}' "$scratch/fields")
+                python3 -I "$(dirname "$0")/mirror_disk.py" setup "$scratch" "$size"
+              fi
+              base_tip=$(head -1 "$scratch/fields" | cut -d ' ' -f2)
+              if [[ -d $seed ]]; then
+                if [[ ${seed_base:-} == "$base_tip" ]]; then
+                  # A 404 retry reuses imported objects, not multi-GB bundle files. Reset the
+                  # seed's branch so a replacement cumulative can start from the same base.
+                  g -C "$seed" update-ref refs/heads/main "$base_tip"
+                else
+                  rm -rf "$seed"
+                fi
+              fi
               while read -r from tip sha size path; do
+                if [[ -d $seed ]] && g -C "$seed" cat-file -e "$tip^{commit}" 2>/dev/null; then
+                  [[ $from == - ]] || g -C "$seed" merge-base --is-ancestor "$from" "$tip"
+                  g -C "$seed" update-ref refs/heads/main "$tip"
+                  continue
+                fi
                 bundle="$scratch/$sha.bundle"
                 if [[ ! -f $bundle ]]; then
                   download_rc=0
@@ -396,10 +370,10 @@ jobs:
                     exit 1
                   fi
                 fi
-                [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; exit 1; }
-                [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; exit 1; }
+                mirror_verify_bundle "$bundle" "$sha" "$size"
                 if [[ $from == - ]]; then
                   g_bulk clone -q --single-branch --branch main --no-tags --no-checkout "$bundle" "$seed"
+                  seed_base=$tip
                 else
                   [[ $(g -C "$seed" rev-parse refs/heads/main) == "$from" ]] || { echo 'broken incremental chain'; exit 1; }
                   g -C "$seed" bundle verify "$bundle"
@@ -409,12 +383,12 @@ jobs:
                   g -C "$seed" merge-base --is-ancestor "$from" "$tip" || exit 1
                 fi
                 [[ $(g -C "$seed" rev-parse refs/heads/main) == "$tip" ]] || { echo 'bundle tip mismatch'; exit 1; }
+                rm -f "$bundle"
               done < "$scratch/fields"
               (( retry_chain == 1 )) || break
               echo 'oma-mirror: chain link returned 404; re-reading manifest once'
               cp "$scratch/manifest.json" "$scratch/previous.json"
-              rm -rf "$seed"
-              # Keep verified bundles (especially the large base) for reuse by the new chain.
+              # Keep the verified seed (especially the large base) for reuse by the new chain.
             done
             rm -f "$scratch"/*.bundle
             tip=$(tail -1 "$scratch/fields" | cut -d ' ' -f2)
@@ -445,12 +419,72 @@ jobs:
             git -C "$scratch/ws" remote set-url origin "$URL"
             g clone -q --single-branch --branch main --no-tags --depth=1 --filter=blob:none --no-checkout "file://$seed" "$scratch/checkout"
             checkout_sparse "$scratch/checkout"
+            # A switched-on site needs old blobs too: thin incremental bundles may delta against them. Keep the verified
+            # seed's objects instead of throwing them away after the filtered clone. The switch is from verified GitHub main,
+            # never inspected on unverified mirror history. Preserve partial-clone config for later ordinary Git fetches.
+            if [[ ${OMA_MIRROR_SITE_LANE:-} == 1 && -f $GITHUB_WORKSPACE/.github/site-mirror-history ]]; then
+              rm -rf "$scratch/ws/.git/objects"
+              mv "$seed/.git/objects" "$scratch/ws/.git/objects"
+              echo full_objects=1 >> "$GITHUB_OUTPUT"
+            fi
             mkdir -p "$WS"
             [[ ! -e $WS/.git ]] || { echo 'WS already exists'; exit 1; }
             mv "$scratch/ws/.git" "$WS/.git"
             echo ok=1 >> "$GITHUB_OUTPUT"
           fi
           result=ok
+          OMA_BOOTSTRAP_EOF
+          cat > "$RUNNER_TEMP/oma-bootstrap/mirror_read.sh" <<'OMA_BOOTSTRAP_EOF'
+          #!/usr/bin/env bash
+          # Shared mirror transport. Sourced only by trusted consumers (also embedded before checkout).
+          # Caller owns scratch, bytes and the overall timeout. HTTPS only; no redirects.
+          mirror_verify_bundle() {
+            local bundle=$1 sha=$2 size=$3
+            [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; return 1; }
+            [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; return 1; }
+          }
+          mirror_read_init() {
+            [[ ${OMA_MIRROR_URL:-} == https://* ]] || { echo 'mirror requires HTTPS'; exit 1; }
+            base=${OMA_MIRROR_URL%/}
+            # A base URL can be any custom HTTPS domain/path; never derive an R2 hostname from it.
+            python3 -I - "$base" <<'PY'
+          import sys, urllib.parse
+          u = urllib.parse.urlsplit(sys.argv[1])
+          assert u.scheme == 'https' and u.hostname and not (u.username or u.password or u.query or u.fragment), 'bad mirror base URL'
+          assert not any(c.isspace() or ord(c) < 32 for c in sys.argv[1]), 'bad mirror base URL'
+          PY
+            # Never follow redirects: every mirror GET must stay on the configured endpoint.
+            auth_args=()
+            if [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-}${OMA_MIRROR_R2_READ_SECRET:-} ]]; then
+              [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-} && -n ${OMA_MIRROR_R2_READ_SECRET:-} ]] || {
+                echo 'both mirror read credentials are required' >&2; exit 1;
+              }
+              credentials="$OMA_MIRROR_R2_READ_KEY_ID:$OMA_MIRROR_R2_READ_SECRET"
+              [[ $credentials != *$'\n'* && $credentials != *$'\r'* ]] || exit 1
+              credentials=${credentials//\\/\\\\}; credentials=${credentials//\"/\\\"}
+              (umask 077; printf 'user = "%s"\n' "$credentials" > "$scratch/curlconfig")
+              chmod 600 "$scratch/curlconfig"
+              unset credentials OMA_MIRROR_R2_READ_KEY_ID OMA_MIRROR_R2_READ_SECRET
+              auth_args=(--config "$scratch/curlconfig" --aws-sigv4 'aws:amz:auto:s3')
+            fi
+          }
+          download() {
+            local url=$1 dest=$2 limit=$3 tries=${4:-3} times=(--max-time 300) pause n status rc
+            # A bundle can be several GB: one long try, given up when it is slow, never three from zero.
+            if [[ $url == *.bundle ]]; then tries=1; times=(--max-time 900 --speed-limit 5242880 --speed-time 30); fi
+            for (( n = 1; n <= tries; n++ )); do
+              : > "$dest"
+              rc=0
+              status=$(curl -q "${auth_args[@]}" --fail --silent --show-error --proto '=https' \
+                  --connect-timeout 20 "${times[@]}" --max-filesize "$limit" \
+                  --output "$dest" --write-out '%{http_code}' "$url") || rc=$?
+              [[ ! -f $dest ]] || bytes=$(( bytes + $(wc -c < "$dest") ))
+              if (( rc == 0 )) && [[ $status == 200 ]]; then return 0; fi
+              [[ $status != 404 ]] || return 44
+              (( n < tries )) || return 1
+              pause=$(( 5 * n + RANDOM % (5 * n + 1) )); sleep "$pause"
+            done
+          }
           OMA_BOOTSTRAP_EOF
           cat > "$RUNNER_TEMP/oma-bootstrap/ws_cache_fetch.sh" <<'OMA_BOOTSTRAP_EOF'
           #!/usr/bin/env bash
@@ -572,6 +606,7 @@ jobs:
           import json
           import re
           import sys
+          from pathlib import Path
 
 
           def validate(m, fresh=False):
@@ -612,11 +647,95 @@ jobs:
               return m
 
 
+          def entries(m):
+              return {b['url']: b for b in [m['base'], *m['chain']]}
+
+
+          def immutable(old, new):
+              assert all(old[key] == new[key] for key in old.keys() & new.keys()), 'write-once bundle metadata changed'
+
+
           if __name__ == '__main__':
               m = validate(json.load(open(sys.argv[1])), '--fresh' in sys.argv[2:])
+              if '--previous' in sys.argv:
+                  immutable(entries(json.load(open(sys.argv[sys.argv.index('--previous') + 1]))), entries(m))
+              if '--remember' in sys.argv:
+                  # The claim reader holds this store's flock. Remember every observed key, including retired links.
+                  path = Path(sys.argv[sys.argv.index('--remember') + 1])
+                  old = json.loads(path.read_text()) if path.exists() else {}
+                  immutable(old, entries(m))
+                  path.with_suffix('.tmp').write_text(json.dumps(old | entries(m)))
+                  path.with_suffix('.tmp').replace(path)
               print('-', m['base']['tip'], m['base']['sha256'], m['base']['size'], m['base']['url'])
               for inc in m['chain']:
                   print(inc['from'], inc['to'], inc['sha256'], inc['size'], inc['url'])
+          OMA_BOOTSTRAP_EOF
+          cat > "$RUNNER_TEMP/oma-bootstrap/mirror_disk.py" <<'OMA_BOOTSTRAP_EOF'
+          #!/usr/bin/env python3
+          """Disk admission for optional mirror imports; failure always leaves the normal Git path available."""
+          import os
+          from pathlib import Path
+          import re
+          import resource
+          import shutil
+          import subprocess
+          import sys
+
+
+          def setting(name, default):
+              value = os.environ.get(name, str(default))
+              assert re.fullmatch(r'[0-9]{1,15}', value), 'invalid disk setting: ' + name
+              return int(value)
+
+
+          def used(path):
+              # Allocated bytes, including loose objects and previously retained/abandoned packs.
+              return int(subprocess.check_output(['du', '-sk', str(path)], text=True).split()[0]) * 1024
+
+
+          def reserve():
+              return setting('SITE_MIRROR_RESERVE_BYTES', 8 * 1024**3)
+
+
+          def pack_limit():
+              size = setting('SITE_MIRROR_MAX_PACK_BYTES', 1024**3)
+              assert size > 0, 'zero import limit'
+              return size
+
+
+          def claim(objects, scratch, download, pending):
+              objects, scratch = Path(objects), Path(scratch)
+              # Promotion must be a rename, never another full copy on a second volume.
+              assert objects.stat().st_dev == scratch.stat().st_dev, 'different object/staging volumes'
+              packs = sum(len(list(p.glob('pack/*.pack'))) for p in (objects, scratch / 'objects'))
+              assert packs + pending <= setting('SITE_MIRROR_MAX_PACKS', 16), 'pack count budget'
+              # fetch.unpackLimit=1 and pack.writeReverseIndex=false: at most a pack and its index.
+              # RLIMIT_FSIZE bounds BOTH, including bases appended when fixing a thin pack. Include
+              # the bundle before downloading it, and recheck immediately before each import.
+              extra = download + pending * (2 * pack_limit() + 1024**2)
+              assert used(objects) + used(scratch) + extra <= setting('SITE_MIRROR_DISK_BYTES', 16 * 1024**3), 'aggregate disk budget'
+              assert shutil.disk_usage(scratch).free >= reserve() + extra, 'free-space reserve'
+
+
+          def setup(scratch, size):
+              # Like main_clone.sh, admit the archive and expanded copies before downloading.
+              # Seed, filtered WS and sparse bootstrap all live on this volume, as does the bundle.
+              assert shutil.disk_usage(scratch).free >= reserve() + 4 * size, 'setup free-space reserve'
+
+
+          if __name__ == '__main__':
+              mode, *args = sys.argv[1:]
+              if mode == 'claim':
+                  claim(args[0], args[1], int(args[2]), int(args[3]))
+              elif mode == 'setup':
+                  setup(args[0], int(args[1]))
+              elif mode == 'run':
+                  limit = pack_limit()
+                  resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                  resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+                  os.execvp(args[0], args)
+              else:
+                  sys.exit('unknown disk operation')
           OMA_BOOTSTRAP_EOF
       - name: Main from the mirror
         id: mirror
@@ -625,6 +744,7 @@ jobs:
         timeout-minutes: 25
         env:
           URL: https://github.com/${{ github.repository }}
+          OMA_MIRROR_SITE_LANE: ${{ startsWith(inputs.lane, 'site-') && '1' || '' }}
           OMA_MIRROR_R2_READ_KEY_ID: ${{ secrets.OMA_MIRROR_R2_READ_KEY_ID }}
           OMA_MIRROR_R2_READ_SECRET: ${{ secrets.OMA_MIRROR_R2_READ_SECRET }}
         run: bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror
@@ -914,7 +1034,7 @@ jobs:
       # restored clone kept stale, Main's clone from the cache: its main is not today's)
       - name: Room for main's cached clone
         id: ws_room
-        if: ${{ steps.ws_art.outputs.ok != '1' && steps.stagger.outputs.past != '1' && steps.ws_cache.outputs.cache-hit != 'true' && steps.mirror_cache.outputs.cache-hit != 'true' && steps.ws_reuse.outputs.stale != '1' && steps.mirror_cache_use.outputs.stale != '1' && github.ref == 'refs/heads/main' && (format('{0}', matrix.shard) == '0' && !inputs.lane || startsWith(format('{0}', matrix.shard), 'site-')) && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
+        if: ${{ steps.ws_art.outputs.ok != '1' && steps.mirror.outputs.full_objects != '1' && steps.stagger.outputs.past != '1' && steps.ws_cache.outputs.cache-hit != 'true' && steps.mirror_cache.outputs.cache-hit != 'true' && steps.ws_reuse.outputs.stale != '1' && steps.mirror_cache_use.outputs.stale != '1' && github.ref == 'refs/heads/main' && (format('{0}', matrix.shard) == '0' && !inputs.lane || startsWith(format('{0}', matrix.shard), 'site-')) && !inputs.pr && !inputs.dry_run && !inputs.credit_only && !inputs.site_release }}
         continue-on-error: true
         timeout-minutes: 12
         env:
@@ -988,7 +1108,7 @@ jobs:
           echo "main's clone: room to save ($size compressed bytes with headers; the repository's caches hold $used bytes)"
       - uses: actions/cache/save@v4
         id: ws_cache_save
-        if: ${{ steps.ws_room.outputs.save == '1' }}
+        if: ${{ steps.mirror.outputs.full_objects != '1' && steps.ws_room.outputs.save == '1' }}
         continue-on-error: true
         timeout-minutes: 10
         with:
@@ -1072,6 +1192,8 @@ jobs:
         if: ${{ steps.stagger.outputs.past != '1' }}
         timeout-minutes: 280   # the loop starts no batch after 200 minutes; a big one may still take a while
         env:
+          OMA_MIRROR_R2_READ_KEY_ID: ${{ secrets.OMA_MIRROR_R2_READ_KEY_ID }}
+          OMA_MIRROR_R2_READ_SECRET: ${{ secrets.OMA_MIRROR_R2_READ_SECRET }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ inputs.pr || '' }}
@@ -1767,10 +1889,19 @@ jobs:
           fi
       - name: Main with history, for the rules
         if: ${{ steps.slot.outputs.past != '1' }}
+        env:
+          OMA_MIRROR_URL: ${{ vars.OMA_MIRROR_URL || '' }}
+          OMA_MIRROR_R2_READ_KEY_ID: ${{ secrets.OMA_MIRROR_R2_READ_KEY_ID }}
+          OMA_MIRROR_R2_READ_SECRET: ${{ secrets.OMA_MIRROR_R2_READ_SECRET }}
         run: |
           sudo mkdir -p /mnt/oma && sudo chown "$(id -u):$(id -g)" /mnt/oma
           mkdir -p "$RUNNER_TEMP/split"
+          # BEGIN site mirror setup (the checked-out switch; failure keeps the existing clone)
+          if ! { [[ -f .github/site-mirror-history && -n $OMA_MIRROR_URL ]] &&
+            WS="$RUNNER_TEMP/split/ws" URL="https://github.com/${{ github.repository }}" bash tools/site_mirror_setup.sh claim; }; then
           git clone -q --single-branch --branch main --no-tags --filter=blob:none --no-checkout "https://github.com/${{ github.repository }}" "$RUNNER_TEMP/split/ws"
+          fi
+          # END site mirror setup
           git -C "$RUNNER_TEMP/split/ws" sparse-checkout set tools data reductions statements .github
           git -C "$RUNNER_TEMP/split/ws" checkout -q main
       # the shared open-batch map (the batch job's), for the filing order; restored only: the loop's shard 0 saves it
@@ -1786,6 +1917,9 @@ jobs:
         id: claim
         if: ${{ steps.slot.outputs.past != '1' }}
         env:
+          OMA_MIRROR_URL: ${{ vars.OMA_MIRROR_URL || '' }}
+          OMA_MIRROR_R2_READ_KEY_ID: ${{ secrets.OMA_MIRROR_R2_READ_KEY_ID }}
+          OMA_MIRROR_R2_READ_SECRET: ${{ secrets.OMA_MIRROR_R2_READ_SECRET }}
           GH_TOKEN: ${{ github.token }}
           BATCH_MAP_REST_MAIN_JOB: '1'
           SHARD: ${{ inputs.lane }}
@@ -1972,9 +2106,18 @@ jobs:
           if (( d > 0 )); then echo "the lane $LANE waits ${d}s for its clone slot"; sleep "$d"; fi
       - name: Main with history, for the landing
         if: ${{ needs.site_claim.outputs.work == '1' }}
+        env:
+          OMA_MIRROR_URL: ${{ vars.OMA_MIRROR_URL || '' }}
+          OMA_MIRROR_R2_READ_KEY_ID: ${{ secrets.OMA_MIRROR_R2_READ_KEY_ID }}
+          OMA_MIRROR_R2_READ_SECRET: ${{ secrets.OMA_MIRROR_R2_READ_SECRET }}
         run: |
           mkdir -p "$RUNNER_TEMP/split"
+          # BEGIN site mirror setup (the checked-out switch; failure keeps the existing clone)
+          if ! { [[ -f .github/site-mirror-history && -n $OMA_MIRROR_URL ]] &&
+            WS="$RUNNER_TEMP/split/ws" URL="https://github.com/${{ github.repository }}" bash tools/site_mirror_setup.sh land; }; then
           git clone -q --single-branch --branch main --no-tags --filter=blob:none --no-checkout "https://github.com/${{ github.repository }}" "$RUNNER_TEMP/split/ws"
+          fi
+          # END site mirror setup
           git -C "$RUNNER_TEMP/split/ws" sparse-checkout set tools data reductions statements .github
           git -C "$RUNNER_TEMP/split/ws" checkout -q main
       # (claim.json, from this run's claim job; checked against its digest. Missing or changed: the claim is given back

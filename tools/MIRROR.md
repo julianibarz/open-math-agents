@@ -6,9 +6,91 @@ repository variable `OMA_MIRROR_URL=https://mirror.lefttosolve.com`, containing
 `manifest.json`, `base/<sha256>.bundle`, and `inc/<from12>-<to12>.bundle`.
 A path prefix is also supported; public reads use the configured custom domain.
 Unset the variable to
-restore the previous checkout, cache and GitHub clone path. This changes only the `batch` job in `batch-pr.yml`;
+restore the previous checkout, cache and GitHub clone path. This bootstrap already covers the `batch` job's hosted site lanes;
 GitHub remains the origin and landing destination. Existing non-fast-forward push
 refusals and landing checks are unchanged.
+
+## Optional site history refresh
+
+The presence of `.github/site-mirror-history` in the trusted tools checkout, together
+with a nonempty `OMA_MIRROR_URL`, enables claim-time history refresh and mirror setup
+for the split `site_claim` and `site_land` jobs. File contents do not matter. The file
+is **not shipped**: absent means OFF, with the original startup fetch arguments,
+three-try policy and fallback behavior. Unsetting the URL also disables these additions.
+The hosted `batch` job's existing mirror setup remains controlled by its URL alone;
+the new switch does not change that previously shipped behavior. Renew/release jobs
+need no history and retain their existing checkouts.
+
+Split setup uses `site_mirror_setup.sh` to run the existing `ws_mirror_fetch.sh`
+bootstrap under `/mnt/oma` (created if needed; `OMA_MIRROR_STAGE_ROOT` overrides it).
+The original WS path becomes a symlink to the workspace on that volume, avoiding a
+second copy onto the root disk. Setup checks free space before downloading: four
+times the chain's bundle bytes plus the reserve below for seed, filtered WS and
+sparse bootstrap. Imported bundles are unlinked immediately; a 404 retry reuses the
+seed's verified objects. It installs only a clone whose main was fetched
+from GitHub and whose mirror ancestry passed the bootstrap's checks. Failure leaves
+the original GitHub clone path intact. The initial trusted tools checkout is unchanged.
+For switched-on hosted site and split **claim** setups, the bootstrap retains its verified full
+object store in WS, while preserving partial-clone configuration for future Git
+fetches. Split **land** stays blobless because it never refreshes at claim time.
+Full-object setups emit `full_objects=1`; both cache-room planning and shared
+`oma-ws-v1` cache saving skip these workspaces. Retention needs no extra
+download: old blobs are required to resolve thin incremental bundles locally. The
+switch is checked again in the checkout of verified GitHub main before retention.
+An ordinary cache/GitHub fallback may lack those blobs; refresh then skips, with lazy
+fetching disabled, rather than adding GitHub reads to obtain them.
+
+Before a site's ordinary claim-start fetch, `site_mirror_history.sh` reads one fresh
+manifest using the shared `mirror_read.sh` transport and `mirror_manifest.py`
+validator. It downloads only missing incremental links; it never downloads a base
+at claim time. SHA-256, exact byte size, Git pack validation, bundle tip and chain
+ancestry are checked before offering the resulting tip for negotiation. A locked
+ledger under the WS Git directory remembers immutable URL metadata across claims,
+including retired links. Overlapping readers do not wait for that lock.
+
+Imports use a disposable object directory, reading the live objects as alternates.
+Only after all links and GitHub ancestry pass are packs renamed into the live store.
+Rejection or timeout removes the staged objects. Before each download and import,
+disk admission accounts for the live object store, staged objects, the bundle and
+space for a bounded pack plus index, including thin-pack base expansion. Defaults:
+
+| Setting | Default |
+|---|---:|
+| `SITE_MIRROR_RESERVE_BYTES` | 8 GiB free, also used by split setup |
+| `SITE_MIRROR_DISK_BYTES` | 16 GiB aggregate live objects + staging + reserved import space |
+| `SITE_MIRROR_MAX_PACK_BYTES` | 1 GiB per pack/index file, enforced during import |
+| `SITE_MIRROR_MAX_PACKS` | 16 live + staged packs, including the seed and ordinary Git packs |
+
+At either cap, later mirror imports skip to ordinary Git. This deliberately avoids
+large repacks or deleting packs that another reader could need. The cap bounds
+mirror accumulation; ordinary Git activity can still grow the workspace. Imports
+recheck actual disk use after each link and before promotion. The free-space check
+is admission control, not a filesystem quota against other concurrent writers.
+
+The mirror tip must be an ancestor of a locally fetched main (`origin/main` or this
+claim slot's main), or pass one `gh api` compare against GitHub main. There are no
+additional GitHub tip lookups, compare pages or retries. A temporary staging ref is
+removed on exit; neither HEAD nor any main ref is advanced by mirror data. The normal
+three-try Git fetch still runs and alone supplies the claim's main. If it fails, the
+claim still fails as before; this change adds no REST import or mirror-only landing.
+
+The refresh has a 60-second total budget (`SITE_MIRROR_SECONDS`), shortened by
+`SITE_DEADLINE` with two seconds reserved for stopping. Missing bases, more than
+`OMA_MIRROR_MAX_LINKS` links (4), or more than `SITE_MIRROR_MAX_BYTES` missing bundle
+bytes (512 MiB) skip to the original path. Any failure, including a 404 or timeout,
+emits one `oma-source=site-mirror result=skip` line. This bounded claim path does not
+use the setup bootstrap's 404 retry. It keeps that bootstrap's six-hour freshness
+allowance and five-minute future tolerance: a normal 15-minute producer cadence
+leaves a delta of at most about 15 minutes, but producer delays can make it larger.
+
+Per claim, reads are one manifest GET plus one GET per missing link (normally one
+cumulative), zero or one GitHub REST compare, and the existing Git fetch. Already
+local history proven against local main needs only the manifest GET. Public mirrors
+need no credentials; optional R2 read credentials use the same private curl config
+and HTTPS/no-redirect checks as setup. Run `tests/test_site_mirror_history.sh` for
+offline byte/trace rollback, real bundle/delta transfer and deadline checks.
+
+## Snapshot publication and bootstrap
 
 `mirror_snapshot.sh --base` builds a full main bundle rarely, outside the hz1
 timer. Supply `OMA_MIRROR_BASE_REPO` pointing to a dedicated local clone and a
@@ -187,7 +269,8 @@ The mirror's negotiated delta includes new blobs, so the initial sparse checkout
 (`tools`, `data`, `.github`, plus cone-mode root files, depth 1) can be made from the
 local seed. A second **local filtered clone** supplies WS: main only, non-shallow,
 `blob:none`, no tags, index or worktree. It has the same shape as today's cached WS;
-the temporary full seed is deleted. Subsequent application reads may hydrate blobs
+the temporary full seed is deleted. Switched-on site lanes retain its objects in WS
+as described above; other jobs retain the original blobless contents. Subsequent application reads may hydrate blobs
 from GitHub, just as before. A cache fallback likewise hydrates the bootstrap's
 sparse files from GitHub; this is not a promise to remove all GitHub traffic. If
 bootstrap hydration fails, the usable WS is retained for the later checks.

@@ -4,6 +4,7 @@ import datetime
 import json
 import re
 import sys
+from pathlib import Path
 
 
 def validate(m, fresh=False):
@@ -44,8 +45,25 @@ def validate(m, fresh=False):
     return m
 
 
+def entries(m):
+    return {b['url']: b for b in [m['base'], *m['chain']]}
+
+
+def immutable(old, new):
+    assert all(old[key] == new[key] for key in old.keys() & new.keys()), 'write-once bundle metadata changed'
+
+
 if __name__ == '__main__':
     m = validate(json.load(open(sys.argv[1])), '--fresh' in sys.argv[2:])
+    if '--previous' in sys.argv:
+        immutable(entries(json.load(open(sys.argv[sys.argv.index('--previous') + 1]))), entries(m))
+    if '--remember' in sys.argv:
+        # The claim reader holds this store's flock. Remember every observed key, including retired links.
+        path = Path(sys.argv[sys.argv.index('--remember') + 1])
+        old = json.loads(path.read_text()) if path.exists() else {}
+        immutable(old, entries(m))
+        path.with_suffix('.tmp').write_text(json.dumps(old | entries(m)))
+        path.with_suffix('.tmp').replace(path)
     print('-', m['base']['tip'], m['base']['sha256'], m['base']['size'], m['base']['url'])
     for inc in m['chain']:
         print(inc['from'], inc['to'], inc['sha256'], inc['size'], inc['url'])

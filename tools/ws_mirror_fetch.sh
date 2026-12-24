@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Embedded before actions/checkout by mirror_workflow.py; no code is downloaded from the store.
-# mirror: base + ordered incrementals -> verified seed -> sparse bootstrap + blobless, index-free WS.
+# mirror: base + ordered incrementals -> verified seed -> sparse bootstrap + partial-clone, index-free WS.
 # cache: existing ws_cache_fetch.sh policy, then a shallow sparse bootstrap from its local objects.
 set +xv
 set -euo pipefail
@@ -49,46 +49,8 @@ if [[ $mode == cache ]]; then
   checkout_sparse "$scratch/checkout"
   echo ok=1 >> "$GITHUB_OUTPUT"
 else
-  [[ ${OMA_MIRROR_URL:-} == https://* ]] || { echo 'mirror requires HTTPS'; exit 1; }
-  base=${OMA_MIRROR_URL%/}
-  # A base URL can be any custom HTTPS domain/path; never derive an R2 hostname from it.
-  python3 -I - "$base" <<'PY'
-import sys, urllib.parse
-u = urllib.parse.urlsplit(sys.argv[1])
-assert u.scheme == 'https' and u.hostname and not (u.username or u.password or u.query or u.fragment), 'bad mirror base URL'
-assert not any(c.isspace() or ord(c) < 32 for c in sys.argv[1]), 'bad mirror base URL'
-PY
-  # Never follow redirects: every mirror GET must stay on the configured endpoint.
-  auth_args=()
-  if [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-}${OMA_MIRROR_R2_READ_SECRET:-} ]]; then
-    [[ -n ${OMA_MIRROR_R2_READ_KEY_ID:-} && -n ${OMA_MIRROR_R2_READ_SECRET:-} ]] || {
-      echo 'both mirror read credentials are required' >&2; exit 1;
-    }
-    credentials="$OMA_MIRROR_R2_READ_KEY_ID:$OMA_MIRROR_R2_READ_SECRET"
-    [[ $credentials != *$'\n'* && $credentials != *$'\r'* ]] || exit 1
-    credentials=${credentials//\\/\\\\}; credentials=${credentials//\"/\\\"}
-    (umask 077; printf 'user = "%s"\n' "$credentials" > "$scratch/curlconfig")
-    chmod 600 "$scratch/curlconfig"
-    unset credentials OMA_MIRROR_R2_READ_KEY_ID OMA_MIRROR_R2_READ_SECRET
-    auth_args=(--config "$scratch/curlconfig" --aws-sigv4 'aws:amz:auto:s3')
-  fi
-  download() {
-    local url=$1 dest=$2 limit=$3 tries=3 times=(--max-time 300) pause n status rc
-    # A bundle can be several GB: one long try, given up when it is slow, never three from zero.
-    if [[ $url == *.bundle ]]; then tries=1; times=(--max-time 900 --speed-limit 5242880 --speed-time 30); fi
-    for (( n = 1; n <= tries; n++ )); do
-      : > "$dest"
-      rc=0
-      status=$(curl -q "${auth_args[@]}" --fail --silent --show-error --proto '=https' \
-          --connect-timeout 20 "${times[@]}" --max-filesize "$limit" \
-          --output "$dest" --write-out '%{http_code}' "$url") || rc=$?
-      [[ ! -f $dest ]] || bytes=$(( bytes + $(wc -c < "$dest") ))
-      if (( rc == 0 )) && [[ $status == 200 ]]; then return 0; fi
-      [[ $status != 404 ]] || return 44
-      (( n < tries )) || return 1
-      pause=$(( 5 * n + RANDOM % (5 * n + 1) )); sleep "$pause"
-    done
-  }
+  source "$(dirname "$0")/mirror_read.sh"
+  mirror_read_init
   for attempt in 0 1; do
     retry_chain=0
     download "$base/manifest.json" "$scratch/manifest.json" 16777216
@@ -96,14 +58,7 @@ PY
     python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --fresh > "$scratch/fields"
     if (( attempt == 1 )); then
       # A refreshed manifest may change the chain/base, but cannot change bytes at a write-once key.
-      python3 -I - "$scratch/previous.json" "$scratch/manifest.json" <<'PY'
-import json, sys
-def entries(path):
-    m = json.load(open(path))
-    return {b['url']: b for b in [m['base'], *m['chain']]}
-old, new = map(entries, sys.argv[1:])
-assert all(old[key] == new[key] for key in old.keys() & new.keys()), 'write-once bundle metadata changed'
-PY
+      python3 -I "$(dirname "$0")/mirror_manifest.py" "$scratch/manifest.json" --previous "$scratch/previous.json" > /dev/null
     fi
     : "${OMA_MIRROR_MAX_LINKS:=4}"
     [[ $OMA_MIRROR_MAX_LINKS =~ ^[0-9]{1,6}$ ]] || exit 1
@@ -113,7 +68,26 @@ PY
       mv "$scratch/base-fields" "$scratch/fields"
     fi
     seed="$scratch/seed"
+    if [[ ${OMA_MIRROR_DISK_GUARD:-} == 1 ]]; then
+      size=$(awk '{s += $4} END {printf "%.0f", s}' "$scratch/fields")
+      python3 -I "$(dirname "$0")/mirror_disk.py" setup "$scratch" "$size"
+    fi
+    base_tip=$(head -1 "$scratch/fields" | cut -d ' ' -f2)
+    if [[ -d $seed ]]; then
+      if [[ ${seed_base:-} == "$base_tip" ]]; then
+        # A 404 retry reuses imported objects, not multi-GB bundle files. Reset the
+        # seed's branch so a replacement cumulative can start from the same base.
+        g -C "$seed" update-ref refs/heads/main "$base_tip"
+      else
+        rm -rf "$seed"
+      fi
+    fi
     while read -r from tip sha size path; do
+      if [[ -d $seed ]] && g -C "$seed" cat-file -e "$tip^{commit}" 2>/dev/null; then
+        [[ $from == - ]] || g -C "$seed" merge-base --is-ancestor "$from" "$tip"
+        g -C "$seed" update-ref refs/heads/main "$tip"
+        continue
+      fi
       bundle="$scratch/$sha.bundle"
       if [[ ! -f $bundle ]]; then
         download_rc=0
@@ -126,10 +100,10 @@ PY
           exit 1
         fi
       fi
-      [[ $(wc -c < "$bundle") -eq $size ]] || { echo 'bundle size mismatch'; exit 1; }
-      [[ $(sha256sum "$bundle" | cut -d ' ' -f1) == "$sha" ]] || { echo 'bundle sha256 mismatch'; exit 1; }
+      mirror_verify_bundle "$bundle" "$sha" "$size"
       if [[ $from == - ]]; then
         g_bulk clone -q --single-branch --branch main --no-tags --no-checkout "$bundle" "$seed"
+        seed_base=$tip
       else
         [[ $(g -C "$seed" rev-parse refs/heads/main) == "$from" ]] || { echo 'broken incremental chain'; exit 1; }
         g -C "$seed" bundle verify "$bundle"
@@ -139,12 +113,12 @@ PY
         g -C "$seed" merge-base --is-ancestor "$from" "$tip" || exit 1
       fi
       [[ $(g -C "$seed" rev-parse refs/heads/main) == "$tip" ]] || { echo 'bundle tip mismatch'; exit 1; }
+      rm -f "$bundle"
     done < "$scratch/fields"
     (( retry_chain == 1 )) || break
     echo 'oma-mirror: chain link returned 404; re-reading manifest once'
     cp "$scratch/manifest.json" "$scratch/previous.json"
-    rm -rf "$seed"
-    # Keep verified bundles (especially the large base) for reuse by the new chain.
+    # Keep the verified seed (especially the large base) for reuse by the new chain.
   done
   rm -f "$scratch"/*.bundle
   tip=$(tail -1 "$scratch/fields" | cut -d ' ' -f2)
@@ -175,6 +149,14 @@ PY
   git -C "$scratch/ws" remote set-url origin "$URL"
   g clone -q --single-branch --branch main --no-tags --depth=1 --filter=blob:none --no-checkout "file://$seed" "$scratch/checkout"
   checkout_sparse "$scratch/checkout"
+  # A switched-on site needs old blobs too: thin incremental bundles may delta against them. Keep the verified
+  # seed's objects instead of throwing them away after the filtered clone. The switch is from verified GitHub main,
+  # never inspected on unverified mirror history. Preserve partial-clone config for later ordinary Git fetches.
+  if [[ ${OMA_MIRROR_SITE_LANE:-} == 1 && -f $GITHUB_WORKSPACE/.github/site-mirror-history ]]; then
+    rm -rf "$scratch/ws/.git/objects"
+    mv "$seed/.git/objects" "$scratch/ws/.git/objects"
+    echo full_objects=1 >> "$GITHUB_OUTPUT"
+  fi
   mkdir -p "$WS"
   [[ ! -e $WS/.git ]] || { echo 'WS already exists'; exit 1; }
   mv "$scratch/ws/.git" "$WS/.git"
