@@ -218,33 +218,56 @@ fetch_main() {  # only main's tip/tree into refs/batch/main; LIVE its commit
   LIVE=$("${G[@]}" rev-parse -q --verify refs/batch/main) || return 1
   return 0
 }
-# One bounded API page per LIVE, shared by recovery and merger cadence. Follow
-# parent links: the commits API's list order also includes merged branch history.
+# History cached per LIVE, shared by recovery and merger cadence. Optional args
+# are env commits to reach. Resume at the missing first parent (not API list
+# order, which includes side branches); the cached tail is a durable cursor in BC.
 mirror_history() {
-  local out headers code=000 t0 spent cap
+  local out headers code=000 t0 spent cap head=$LIVE pages=0 wanted
   HISTORY_FILE="$BC/mirror.history/$LIVE.json"
-  [[ ! -f $HISTORY_FILE ]] || return 0
-  compare_paused && return 2
-  [[ $COMPARE_REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && $COMPARE_REPO != *..* ]] || return 2
-  basis_budget
-  cap=$BASIS_COMPARE_LEFT; (( cap <= 30 )) || cap=30
-  (( cap <= BASIS_LEFT - BASIS_ENV_S )) || cap=$((BASIS_LEFT - BASIS_ENV_S))
-  basis_cap "$cap"; (( BASIS_CAP > 0 )) || return 2
+  wanted=$(printf '%s\n' "$@" | jq -Rsc 'split("\n")[:-1]') || return 2
   mkdir -p "$BC/mirror.history" || return 2
-  out="$HISTORY_FILE.raw"; headers="$HISTORY_FILE.headers"; : > "$headers"; t0=$(date +%s)
-  code=$(printf 'Authorization: Bearer %s\n' "${GH_TOKEN:-}" |
-    timeout -k 5 "$BASIS_CAP" curl -q -s --max-time "$BASIS_CAP" --header @- \
-      --header 'Accept: application/vnd.github+json' --dump-header "$headers" --output "$out" --write-out '%{http_code}' \
-      "$COMPARE_API/repos/$COMPARE_REPO/commits?sha=$LIVE&per_page=100" 2>/dev/null) || code=000
-  spent=$(( $(date +%s) - t0 )); (( spent >= 0 )) || spent=0
-  BASIS_LEFT=$((BASIS_LEFT - spent)); (( BASIS_LEFT >= 0 )) || BASIS_LEFT=0
-  BASIS_COMPARE_LEFT=$((BASIS_COMPARE_LEFT - spent)); (( BASIS_COMPARE_LEFT >= 0 )) || BASIS_COMPARE_LEFT=0
-  compare_rate_limit "$code" "$headers" || return 2
-  if [[ $code != 200 ]] || ! python3 -I "$ROOT/tools/mirror_history.py" "$LIVE" "$out" > "$HISTORY_FILE.tmp" 2>/dev/null; then
-    rm -f "$out" "$headers" "$HISTORY_FILE.tmp"; return 2
-  fi
-  rm -f "$out" "$headers"
-  mv -f "$HISTORY_FILE.tmp" "$HISTORY_FILE"
+  out="$HISTORY_FILE.raw"; headers="$HISTORY_FILE.headers"
+  while :; do
+    if [[ -f $HISTORY_FILE ]]; then
+      (( $# )) || return 0
+      jq -e --argjson wanted "$wanted" '.complete or
+        ((.commits | map(.sha)) as $seen | ($wanted - $seen | length) == 0)' "$HISTORY_FILE" >/dev/null && return 0
+      head=$(jq -er '.commits[-1].parents[0]' "$HISTORY_FILE") || return 2
+    fi
+    # A bounded pass must not turn its partial cache into a permanent stopping point.
+    (( pages < 10 )) || break
+    compare_paused && break
+    [[ $COMPARE_REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && $COMPARE_REPO != *..* ]] || break
+    basis_budget
+    cap=$BASIS_COMPARE_LEFT; (( cap <= 30 )) || cap=30
+    (( cap <= BASIS_LEFT - BASIS_ENV_S )) || cap=$((BASIS_LEFT - BASIS_ENV_S))
+    basis_cap "$cap"; (( BASIS_CAP > 0 )) || break
+    : > "$headers"; t0=$(date +%s); pages=$((pages + 1))
+    code=$(printf 'Authorization: Bearer %s\n' "${GH_TOKEN:-}" |
+      timeout -k 5 "$BASIS_CAP" curl -q -s --max-time "$BASIS_CAP" --header @- \
+        --header 'Accept: application/vnd.github+json' --dump-header "$headers" --output "$out" --write-out '%{http_code}' \
+        "$COMPARE_API/repos/$COMPARE_REPO/commits?sha=$head&per_page=100" 2>/dev/null) || code=000
+    spent=$(( $(date +%s) - t0 )); (( spent >= 0 )) || spent=0
+    BASIS_LEFT=$((BASIS_LEFT - spent)); (( BASIS_LEFT >= 0 )) || BASIS_LEFT=0
+    BASIS_COMPARE_LEFT=$((BASIS_COMPARE_LEFT - spent)); (( BASIS_COMPARE_LEFT >= 0 )) || BASIS_COMPARE_LEFT=0
+    compare_rate_limit "$code" "$headers" || break
+    [[ $code == 200 ]] && python3 -I "$ROOT/tools/mirror_history.py" "$head" "$out" > "$HISTORY_FILE.page" 2>/dev/null || break
+    if [[ -f $HISTORY_FILE ]]; then
+      # Both fragments are validated first-parent chains; reject any overlap/cycle.
+      jq -es '.[0] as $old | .[1] as $new |
+        select($old.commits[-1].parents[0] == $new.commits[0].sha) |
+        {commits: ($old.commits + $new.commits), complete: $new.complete} |
+        select((.commits | map(.sha) | unique | length) == (.commits | length))' \
+        "$HISTORY_FILE" "$HISTORY_FILE.page" > "$HISTORY_FILE.tmp" || break
+    else
+      mv -f "$HISTORY_FILE.page" "$HISTORY_FILE.tmp" || return 2
+    fi
+    mv -f "$HISTORY_FILE.tmp" "$HISTORY_FILE" || return 2
+    rm -f "$out" "$headers" "$HISTORY_FILE.page"
+  done
+  rm -f "$out" "$headers" "$HISTORY_FILE.page" "$HISTORY_FILE.tmp"
+  [[ -f $HISTORY_FILE ]] && return 0
+  return 2
 }
 # The latest merger can sit beneath one or more site landings. The caller loads
 # the bounded history before either cadence check; no implicit Git history fetch.
@@ -526,13 +549,15 @@ retry_requeues() {
 # Check the same review gate as site_batch.sh plan/accept_admit: new proofs, exact statement id,
 # both review files at LIVE. An unreadable flag set holds; it never means unflagged.
 review_on_live() {
-  local i id rc
+  local i id rc unknown=0
   local -A held=()
   for i in "${HELD[@]}" "${ALREADY[@]}"; do held[$i]=1; done
   for (( i=0; i<${#SEQ[@]}; i++ )); do
     [[ -z ${held[$i]:-} && ${PATHS[$i]} == proofs/* && -z ${MB[${PATHS[$i]}]:-} ]] || continue
-    id=${PATHS[$i]#proofs/}; id=${id%.lean}; rc=0
-    flagged_on "$LIVE" "$id" || rc=$?
+    id=${PATHS[$i]#proofs/}; id=${id%.lean}; rc=2
+    # One unreadable flag set at LIVE holds every remaining proof: no re-read per row.
+    (( unknown )) || { rc=0; flagged_on "$LIVE" "$id" || rc=$?; }
+    (( rc != 2 )) || unknown=1
     (( rc != 1 )) || continue
     HELD+=("$i")
     if (( rc == 0 )); then log "receipt ${SEQ[$i]} (${PATHS[$i]}): flagged_in_review: left pending"
@@ -568,7 +593,7 @@ recover_landings() {
   local -A wanted=() history=() checked=()
   RECOVERED=(); RECOVERY_UNKNOWN=()
   for (( i=0; i<${#SEQ[@]}; i++ )); do wanted[${SEQ[$i]}]=$i; done
-  if ! mirror_history; then
+  if ! mirror_history "${SENV[@]}"; then
     for (( i=0; i<${#SEQ[@]}; i++ )); do
       [[ ${SENV[$i]} == "$LIVE" ]] || RECOVERY_UNKNOWN[$i]=1
     done

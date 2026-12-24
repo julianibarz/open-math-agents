@@ -174,7 +174,9 @@ if history:
             sha, parents, stamp, message = fields[offset:offset + 4]
             rows.append({'sha': sha, 'parents': [{'sha': p} for p in parents.split()],
                          'commit': {'message': message, 'committer': {'date': stamp}}})
-    if mode == 'incomplete': rows = rows[:1]
+    if mode == 'incomplete':
+        # The tip is available but its missing parent cannot yet be read.
+        rows = rows[:1] if head == git('rev-parse', 'main').stdout.strip() else []
     if mode == 'bad_trailer':
         for row in rows: row['commit']['message'] = row['commit']['message'].replace('Mirrored:', 'Ignored:')
     code = int(mode) if mode.isdigit() else 200 if commits.returncode == 0 else 404
@@ -484,6 +486,32 @@ compare_tests() {
     [[ $(git -C "$WS" cat-file --batch-all-objects --batch-check='%(objecttype)' 2>/dev/null | grep -c '^commit$') == 2 ]]
   }
   basis_probe fetch_probe || fail "workspace fetch: old merge parent brought deep history"
+  # A bounded walk resumes across calls, including a budget stop and an API failure.
+  setup; advance_main 1100; live=$(omain)
+  history_progress_probe() {
+    LIVE=$live
+    eval "$(sed -n '/^mirror_history() {/,/^# .github\/publisher-lanes/{ /^# .github\/publisher-lanes/!p; }' "$here/tools/accept_mirror.sh")"
+    mirror_history "$main0" || return 1
+    [[ $(wc -l < "$fx/history-calls") == 10 ]] || return 1
+    jq -e '.complete == false and (.commits | length) == 1000' "$HISTORY_FILE" >/dev/null || return 1
+    BASIS_COMPARE_LEFT=0
+    mirror_history "$main0" && [[ $(wc -l < "$fx/history-calls") == 10 ]]
+  }
+  basis_probe history_progress_probe || fail "history continuation: page cap/budget lost progress"
+  history_resume_probe() {
+    LIVE=$live
+    eval "$(sed -n '/^mirror_history() {/,/^# .github\/publisher-lanes/{ /^# .github\/publisher-lanes/!p; }' "$here/tools/accept_mirror.sh")"
+    echo 503 > "$fx/history-mode"
+    mirror_history "$main0" || return 1
+    jq -e '.complete == false and (.commits | length) == 1000' "$HISTORY_FILE" >/dev/null || return 1
+    echo auto > "$fx/history-mode"
+    mirror_history "$main0" || return 1
+    jq -e '.complete and (.commits | length) == 1102' "$HISTORY_FILE" >/dev/null || return 1
+    mirror_history "$main0" && [[ $(wc -l < "$fx/history-calls") == 13 ]] || return 1
+    LIVE=$main0
+    mirror_history "$main0" && [[ $(wc -l < "$fx/history-calls") == 14 ]]
+  }
+  basis_probe history_resume_probe || fail "history continuation: restart/error/cache per LIVE"
   python3 -I - "$here/.github/workflows/batch-pr.yml" <<'PYWF' || fail "mirror-only clone depth/syntax"
 import re, subprocess, sys, yaml
 jobs = yaml.safe_load(open(sys.argv[1]))['jobs']
@@ -859,6 +887,15 @@ safety_flow_tests() {
   before=$(omain); echo incomplete > "$fx/history-mode"; run
   [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && ! -s $MOCK_SITE/mirror_requeued.log &&
      ! -s $fx/bc/mirror.skip ]] || fail "basis requeue: incomplete history did not hold"
+  # Once available, history beyond the first page must allow safe requeue.
+  echo auto > "$fx/history-mode"; advance_main 110; before=$(omain); run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log ]] &&
+    jq -e '.seqs == [1] and .reason == "basis changed: tools/lint.py"' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+    fail "basis requeue: env beyond first history page stayed unknown"
+  setup; row 1 proofs/expired.lean expired '.expires = 1'; publish; advance_main 110; before=$(omain); run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log ]] &&
+    jq -e '.seqs == [1] and .reason == "receipt expired"' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+    fail "expiry requeue: env beyond first history page stayed unknown"
   # Reuse the site's exact review gate, including both sources and fail-closed reads.
   for src in open_review community_review; do
     for state in flagged malformed unreadable; do
@@ -912,6 +949,7 @@ EOF_CLOCK
   git -C "$fx/seed" fetch -q "file://$fx/origin.git" main && git -C "$fx/seed" reset -q --hard FETCH_HEAD
   rm "$fx/seed/proofs/landed.lean"; printf '\n# changed\n' >> "$fx/seed/tools/lint.py"
   git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm 'delete after landing' && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  advance_main 110  # Both the landing and its signed env are beyond the first API page.
   before=$(omain); exp=$(( ($(date +%s) + 172800) * 1000 ))
   cat >> "$fx/repo/tools/batch_lib.sh" <<EOF_CLOCK
 python3() {

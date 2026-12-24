@@ -303,9 +303,12 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   the later time; absent usable headers, wait 60 seconds. One line logs the stop. Cached proven envs
   remain proven; remaining unproven envs hold. A later invocation can retry rate-limited pairs after
   that time; ordinary failures retain their existing pair cache.
-  There is no deepening or date-based ancestry inference. Recovery and merger cadence use one bounded
-  `GET /repos/{owner}/{repo}/commits?sha=LIVE&per_page=100` page cached per LIVE. `mirror_history.py`
-  follows explicit first-parent links, excluding merged side branches regardless of API list order.
+  There is no deepening or date-based ancestry inference. Recovery and merger cadence share history cached per LIVE.
+  Recovery starts with `GET /repos/{owner}/{repo}/commits?sha=LIVE&per_page=100`, then requests the missing
+  first parent as `sha` until every pending signed env is covered or the chain reaches a root.
+  Each call takes at most 10 pages within the existing API budget; a later call resumes from the cached tail,
+  including after a budget stop or API failure. `mirror_history.py` follows explicit first-parent links,
+  excluding merged side branches regardless of API list order; `complete` is true only at a root.
   Incomplete history is positive evidence only. An absent lost landing is treated as unlanded only if the
   first-parent chain reaches its attempted parent, or LIVE still equals that parent; otherwise hold. A branch-heavy
   page that truncates early without finding a merger also holds.
