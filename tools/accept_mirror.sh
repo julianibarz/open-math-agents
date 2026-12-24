@@ -596,7 +596,7 @@ declare -F catalogue_files > /dev/null || catalogue_files() {
   printf 'content/proposals/%s.json\ncontent/physics/problems/%s.json\n' "$id" "$id"
 }
 BASIS_RULES=(tools/lint.py tools/prooflen.py data/twins.json data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz
-  data/placeholders.json tools/check.sh tools/oma_guard.lean tools/oma_audit.lean tools/oma_stage.lean
+  data/placeholders.json data/cs_lean.json tools/check.sh tools/oma_guard.lean tools/oma_audit.lean tools/oma_stage.lean
   tools/step-disproofs-enabled tools/proof_checkout.py)
 # Recovery never interprets absence/non-ancestry as a definitive negative. Only an ancestral watched tree diff
 # enters the job's basis skip list; holds never expire.
