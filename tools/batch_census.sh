@@ -15,7 +15,8 @@
 #                   finds them even though this run's artifacts replace the previous run's)
 #   tried.tsv, round-at, round-next  what earlier rounds took, when, and where the next scan resumes (carried from
 #                   the previous census; .github/batch_round.py runs next and adds this run's round.tsv)
-#   memory.tsv      heads whose check ran out of memory: how many times, when last (carried from census to census)
+#   memory.tsv      heads whose check ran out of memory: how many times, when last (carried from census to census;
+#                   batch_round.py expires these on reading, only with batch-check-heavy-skip on)
 #   alone.tsv       heads that a round's job had no time left to check alone, and when it handed them on, oldest first (from
 #                   the shards' artifacts and the previous census, for a week): .github/batch_round.py takes them first
 #   cursor          the last covered scan boundary
@@ -656,7 +657,8 @@ with open(os.path.join(out, "recheck.tsv"), "w") as recovery:
         print(f"census: skipped {skipped} rechecks for flagged statements")
 # Those whose check ran out of memory (batch_check.sh then had tried it alone, with all this checker gives one check):
 # number, head, how many times, when last. Kept from census to census, since a verdict stays in verdicts.jsonl for three
-# hours only. .github/batch_round.py takes none of them again: the same file would end the same way, with another comment.
+# hours only. .github/batch_round.py normally retries after a week. With batch-check-heavy-skip on, positive counts
+# wait for more memory; that reader drops holds after 14 days or a non-fault verdict at least as new as the hold.
 memory, path = {}, os.path.join(out, "memory.tsv")
 if os.path.exists(path):
     for line in open(path, encoding="utf-8"):

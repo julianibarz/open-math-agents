@@ -11,6 +11,7 @@ the merged files their checks need reach them as the artifact bsource.
   .github/batch-check-round      pull requests to check per hour: the first number in the file (0: none)
   .github/batch-check-first.tsv  pull requests to check first: number and head
   .github/batch-check-heavy.tsv  pull requests set aside, their check ran out of memory: number and head
+  .github/batch-check-heavy-skip  regular, non-executable file, exactly "on" (optional newline): skip proven memory holds
   .github/batch-check-large.tsv  pull requests set aside, large and to be checked alone: number and head
 
 Order: the listed ones as listed, then data/verification_priority.txt, then every open one with no verdict, oldest
@@ -20,8 +21,12 @@ already answered is never taken. One that a round took without giving its verdic
 once a day, and the run's summary names those waiting for that. One whose check ran out of memory (memory.tsv in the
 census), or that batch-check-heavy.tsv or batch-check-large.tsv lists, is set aside for a week with no word to its author:
 it stays open, and another head of it is taken as any other. After the week a round takes it again, one in RETRIES of its
-places at most, the one that has waited longest first. deferred.tsv says why each one waits, how often it was tried and
-when its next turn comes. One not tried yet whose file has more than LINES lines is set aside too, before any check: the
+places at most, the one that has waited longest first. With batch-check-heavy-skip on, proven OOM heads instead wait
+for a checker with more memory, even after a solo handoff: an explicit "oom" evidence column in the heavy TSV, or a
+positive count from census OOM receipts. Shutdowns, unverified legacy rows and large-only holds keep their old path.
+With that switch on, only OOM holds in memory.tsv expire after MEMORY_DAYS since their last OOM, or after a non-fault
+verdict at least as new as the hold. deferred.tsv says why each one waits, how often it was tried and when its next turn
+comes ("-" for a memory hold with no scheduled runner retry). One not tried yet whose file has more than LINES lines is set aside too, before any check: the
 round counts them in the files it has just read, and adds it to memory.tsv as run out of memory 0 times. A problem that
 tools/large_proofs.txt lists is not concerned. One pull request never stops a round: one that cannot
 be prepared, whose file is larger than the checker's per-problem limit (tools/large_proofs.txt; its size is asked first,
@@ -47,6 +52,7 @@ import os
 from pathlib import Path
 import random
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,6 +69,7 @@ PENDING = 6 * 3600  # an unreported answer reserves its path for at most the cen
 TIMES = 3           # rounds that may take a pull request without a verdict before it is taken once a day only
 DAY = 86400
 WEEK = 7 * DAY      # how long one stays set aside after its last try
+MEMORY_DAYS = 14    # census OOM holds expire since their last receipt, only with batch-check-heavy-skip on
 LINES = 2000        # of the 111 files with more that reached Lean on a runner by 23 Dec, 110 ran out of memory
 RETRIES = 30        # then one place in so many of a round, and one at least, goes to those whose week is over
 OWN = 500           # merged files the checks of one pull request may read
@@ -191,6 +198,16 @@ def size(per_hour, last, now):
     return min(MOST, int(per_hour * min(3600, max(0, now - last)) / 3600))
 
 
+def heavy_skip():
+    """Only a Git mode 100644 control with exactly the opt-in bytes enables the change."""
+    path = Path(__file__).resolve().parent / "batch-check-heavy-skip"
+    try:
+        mode = path.lstat().st_mode
+        return stat.S_ISREG(mode) and not mode & 0o111 and path.read_bytes() in (b"on", b"on\n")
+    except OSError:
+        return False
+
+
 def choose(out, open_heads, first, hints, hold, now, count=0):
     """Every pull request a round of `count` may take, in order: [(number, head)]. Those in `again` come first."""
     done, reviewed, queued, recheck, tried = (heads(out / name) for name in (
@@ -199,7 +216,23 @@ def choose(out, open_heads, first, hints, hold, now, count=0):
     # times each ran out of memory (0: only too long to be tried with the others), since when it waits
     handed = {key: int(row[0]) for key, row in heads(out / "alone.tsv").items()
               if int(row[0]) >= int((tried.get(key) or (0, 0))[1])}     # (not taken again since)
-    kept = {key: (int(row[0]), int(row[1])) for path in (LARGE, HEAVY, out / "memory.tsv") for key, row in heads(path).items()}
+    large_rows, heavy_rows, memory = (heads(path) for path in (LARGE, HEAVY, out / "memory.tsv"))
+    skip_heavy = heavy_skip()
+    proven = {}
+    if skip_heavy:
+        # Size-only holds (ran == 0) must keep their weekly slot, or files() would defer them all over again.
+        expired = {key for key, row in memory.items()
+                   if int(row[0]) > 0 and (now - int(row[1]) >= MEMORY_DAYS * DAY or
+                   (key in done and int(done[key][0]) >= int(row[1]) and done[key][1:] != ["fault"]))}
+        if expired:
+            memory = {key: row for key, row in memory.items() if key not in expired}
+            (out / "memory.tsv").write_text("".join("\t".join([*key, *row]) + "\n" for key, row in memory.items()))
+        # A legacy positive count also includes six unidentified runner shutdowns. Only explicit evidence qualifies.
+        proven = {key: int(row[0]) for key, row in heavy_rows.items() if int(row[0]) > 0 and row[3:] == ["oom"]}
+        for key, row in memory.items():
+            if int(row[0]) > 0:  # Only the census's OOM receipts increment this count; size holds start at zero.
+                proven[key] = max(proven.get(key, 0), int(row[0]))
+    kept = {key: (int(row[0]), int(row[1])) for rows in (large_rows, heavy_rows, memory) for key, row in rows.items()}
     retry_first, retry_blocked = {}, set()
     if (Path(__file__).resolve().parent / "merger-retry").is_file():
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -211,12 +244,16 @@ def choose(out, open_heads, first, hints, hold, now, count=0):
     for key in open_heads:
         if key in retry_blocked or key in reviewed or key in queued or f"|{key[0]}@{key[1]}|" in hold:
             continue
-        if key in retry_first and key in kept and kept[key][0] > 0:
-            continue  # no larger runner route: memory stays held indefinitely
         if key in kept:
             times, last = map(int, tried.get(key) or (0, 0))
             if key in done and int(done[key][0]) >= last and done[key][1:] != ["fault"] and key not in recheck:
                 continue        # (answered: the merger's turn)
+            if key in proven:
+                heavy.append(key[0])
+                waiting[key] = "wait for a checker with more memory", max(proven[key], times), None
+                continue
+            if not skip_heavy and key in retry_first and kept[key][0] > 0:
+                continue  # Switch off: preserve the PR's positive-count rule. On: only proven OOM stays held above.
             if key in handed:
                 first_turn.append((handed[key], int(key[0]), key))
                 continue
@@ -736,7 +773,7 @@ def main():
     if left or waiting:
         (out / "deferred.tsv").write_text("".join(
             [f"{key[0]}\t{key[1]}\t{why}\n" for key, why in left.items()] +
-            [f"{key[0]}\t{key[1]}\t{why}\t{times}\t{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(when))}\n"
+            [f"{key[0]}\t{key[1]}\t{why}\t{times}\t{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(when)) if when is not None else '-'}\n"
              for key, (why, times, when) in waiting.items() if key not in taken and key not in left]))
     headless = sum(why.startswith("no merge ref;") for why in left.values())
     if headless:        # (nearly all are closed: 230,000 lines on 24 Dec, and GitHub then shows none of the page)

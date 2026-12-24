@@ -294,6 +294,142 @@ class Round(unittest.TestCase):
         self.assertIn(waits[2], (self.out / "deferred.tsv").read_text())
         self.assertEqual({n for taken in order for n in taken} - {*waits}, {*range(6, 12)})     # the others go on
 
+    def test_heavy_skip_holds_memory_heads_without_new_tries(self):
+        now = int(time.time())
+        since = now - 8 * 86400
+        h = {n: self.pull(n, f"proofs/P{n}.lean") for n in range(1, 5)}
+        self.put(".github/batch-check-heavy.tsv", f"1\t{h[1]}\t1\t{since}\t3000\toom\n")
+        self.put(".github/batch-check-first.tsv", f"1\t{h[1]}\n2\t{h[2]}\n")
+        self.put(".github/batch-check-round", "480\n")
+        memory = f"2\t{h[2]}\t2\t{since}\n4\t{h[4]}\t1\t{now}\n"
+        tried = f"1\t{h[1]}\t3\t{since}\n2\t{h[2]}\t4\t{since}\n4\t{h[4]}\t1\t{now}\n"
+        for switch in ("on", "on\n"):
+            with self.subTest(switch=switch):
+                self.put(".github/batch-check-heavy-skip", switch)
+                git(self.hub, "add", "-A")
+                git(self.hub, "commit", "-qm", "heavy skip")
+                self.census()
+                (self.out / "memory.tsv").write_text(memory)
+                (self.out / "tried.tsv").write_text(tried)
+                (self.out / "round-at").write_text("0\n")
+                # Even a solo handoff must not take a known OOM head again.
+                (self.out / "alone.tsv").write_text(f"1\t{h[1]}\t{since + 1}\n")
+                code, output, log = self.run_round()
+                self.assertEqual((code, output.get("count")), (0, "1"), log)
+                self.assertEqual(self.numbers(), [3])
+                self.assertEqual((self.out / "memory.tsv").read_text(), memory)
+                self.assertEqual("".join(row for row in (self.out / "tried.tsv").read_text().splitlines(True)
+                                         if not row.startswith("3\t")), tried)
+                self.assertEqual({*(self.out / "deferred.tsv").read_text().splitlines()}, {
+                    f"{n}\t{h[n]}\twait for a checker with more memory\t{times}\t-"
+                    for n, times in ((1, 3), (2, 4), (4, 1))})
+                self.assertEqual((self.out / "recheck.tsv").read_text(), "")
+
+    def test_heavy_skip_off_preserves_weekly_retries(self):
+        since = int(time.time()) - 8 * 86400
+        h = {n: self.pull(n, f"proofs/P{n}.lean") for n in range(1, 4)}
+        self.put(".github/batch-check-heavy.tsv", f"1\t{h[1]}\t1\t{since}\t3000\n")
+        self.put(".github/batch-check-round", "480\n")
+        for switch in (None, "off\n", "on \n", "on\n\n", "on\r\n"):
+            with self.subTest(switch=switch):
+                if switch is not None:
+                    (self.hub / ".github/batch-check-heavy-skip").write_bytes(switch.encode())
+                git(self.hub, "add", "-A")
+                git(self.hub, "commit", "-qm", "switch off")
+                self.census()
+                (self.out / "memory.tsv").write_text(f"2\t{h[2]}\t2\t{since}\n")
+                (self.out / "tried.tsv").write_text(f"1\t{h[1]}\t3\t{since}\n2\t{h[2]}\t4\t{since}\n")
+                (self.out / "round-at").write_text("0\n")
+                code, output, log = self.run_round()
+                self.assertEqual((code, output.get("count")), (0, "3"), log)
+                self.assertEqual(self.numbers(), [1, 2, 3])
+                self.assertEqual(self.tries(), {1: 4, 2: 5, 3: 1})
+                self.assertEqual((self.out / "deferred.tsv").read_bytes(), b"")
+
+    def test_heavy_skip_keeps_large_only_weekly_retries(self):
+        now = int(time.time())
+        h = {n: self.pull(n, f"proofs/P{n}.lean", text="-- long\n" * 2001) for n in range(1, 5)}
+        self.put(".github/batch-check-round", "480\n")
+        # Size holds retain their weekly slot even at and beyond the OOM expiry boundary.
+        for age in (8, 14, 21):
+            since = now - age * 86400
+            self.put(".github/batch-check-large.tsv", f"1\t{h[1]}\t0\t{since}\t2002\n")
+            results = []
+            for switch in (None, "on\n"):
+                with self.subTest(age=age, switch=switch):
+                    if switch is None:
+                        (self.hub / ".github/batch-check-heavy-skip").unlink(missing_ok=True)
+                    else:
+                        self.put(".github/batch-check-heavy-skip", switch)
+                    git(self.hub, "add", "-A")
+                    git(self.hub, "commit", "-qm", "large only")
+                    self.census()
+                    memory = "".join(f"{n}\t{h[n]}\t0\t{when}\n" for n, when in ((2, since), (3, now), (4, now)))
+                    (self.out / "memory.tsv").write_text(memory)
+                    (self.out / "tried.tsv").write_text("")
+                    (self.out / "round-at").write_text("0\n")
+                    (self.out / "alone.tsv").write_text(f"4\t{h[4]}\t{now}\n")
+                    code, output, log = self.run_round()
+                    self.assertEqual((code, output.get("count")), (0, "3"), log)
+                    self.assertEqual(self.numbers(), [4, 1, 2])
+                    self.assertEqual(self.rows()[0][5:], ["alone"])
+                    self.assertEqual(self.tries(), {4: 1, 1: 1, 2: 1})
+                    self.assertEqual((self.out / "memory.tsv").read_text(), memory)
+                    results.append(((self.out / "round.tsv").read_bytes(), (self.out / "deferred.tsv").read_bytes()))
+            with self.subTest(age=age):
+                self.assertEqual(len(results), 2)
+                self.assertEqual(results[0], results[1])
+
+    def test_heavy_skip_shutdown_and_unverified_rows_still_retry_weekly(self):
+        now = int(time.time())
+        since = now - 8 * 86400
+        h = {n: self.pull(n, f"proofs/P{n}.lean") for n in range(1, 6)}
+        self.put(".github/batch-check-heavy-skip", "on\n")
+        self.put(".github/batch-check-round", "480\n")
+        self.put(".github/batch-check-heavy.tsv", "".join(
+            f"{n}\t{h[n]}\t1\t{since}\t3000{evidence}\n"
+            for n, evidence in ((1, "\toom"), (2, "\tshutdown"), (3, "\tunknown"), (4, ""))))
+        git(self.hub, "add", "-A")
+        git(self.hub, "commit", "-qm", "evidence")
+        self.census()
+        code, output, log = self.run_round()
+        self.assertEqual((code, output.get("count")), (0, "4"), log)
+        self.assertEqual(self.numbers(), [2, 3, 4, 5])
+        self.assertEqual(self.tries(), {2: 1, 3: 1, 4: 1, 5: 1})
+        self.assertEqual((self.out / "deferred.tsv").read_text(),
+                         f"1\t{h[1]}\twait for a checker with more memory\t1\t-\n")
+
+    def test_heavy_skip_preserves_pr_retry_reservations(self):
+        self.put('.github/batch-check-heavy-skip', 'on\n')
+        self.put('.github/merger-retry', '')
+        self.put('tools/merger_retry.py', (ROOT / 'tools/merger_retry.py').read_text())
+        self.put('.github/batch-check-round', '480\n')
+        git(self.hub, 'add', '-A')
+        git(self.hub, 'commit', '-qm', 'retry and memory skip')
+        now = int(time.time())
+        h = {n: self.pull(n, f'proofs/P{n}.lean') for n in (1, 2, 3, 4)}
+        self.put('.github/batch-check-heavy.tsv', ''.join(
+            f'{n}\t{h[n]}\t1\t{now - 8 * 86400}\t3000\t{evidence}\n'
+            for n, evidence in ((3, 'shutdown'), (4, 'unknown'))))
+        git(self.hub, 'add', '-A')
+        git(self.hub, 'commit', '-qm', 'unproven retry holds')
+        ledger = ''.join(json.dumps(dict(key=f'{n}:{h[n]}:proofs/P{n}.lean', pr=n, head=h[n],
+                        file=f'proofs/P{n}.lean', run='91', observed=1, attempts=1, due=now - 1,
+                        queued_at=now - 300, status='batch_wait', failures=0, links=[], seen=[])) + '\n'
+                         for n in (1, 2, 3, 4))
+        self.census()
+        (self.out / 'merger-retry.jsonl').write_text(ledger)
+        (self.out / 'memory.tsv').write_text(''.join(f'{n}\t{h[n]}\t{2 - n}\t{now - 8 * 86400}\n' for n in (1, 2)))
+        code, output, log = self.run_round()
+        self.assertEqual((code, output.get('count')), (0, '3'), log)
+        self.assertEqual(self.numbers(), [2, 3, 4])  # ran=0 and unproven failures remain eligible for a retry.
+        self.assertEqual((self.out / 'merger-retry.jsonl').read_text(), ledger)
+        reservations = [json.loads(row) for row in (self.out / 'retry-batches.jsonl').read_text().splitlines()]
+        self.assertEqual({(row['key'], row['attempt']) for row in reservations},
+                         {(f'{n}:{h[n]}:proofs/P{n}.lean', 2) for n in (2, 3, 4)})
+        self.assertEqual((self.out / 'deferred.tsv').read_text(),
+                         f'1\t{h[1]}\twait for a checker with more memory\t1\t-\n')
+
     def test_one_handed_on_by_a_job_is_first_and_alone(self):
         now = int(time.time())
         for number in range(1, 13):
@@ -347,7 +483,8 @@ class Round(unittest.TestCase):
         for name in ("heavy", "large"):
             rows = [row for row in (ROOT / f".github/batch-check-{name}.tsv").read_text().splitlines() if row[:1] != "#"]
             for row in rows:
-                self.assertRegex(row, r"\A[1-9]\d*\t[0-9a-f]{40}\t\d+\t\d{10}\t\d+\Z")
+                evidence = r"\t(?:oom|shutdown|unknown)" if name == "heavy" else ""
+                self.assertRegex(row, r"\A[1-9]\d*\t[0-9a-f]{40}\t\d+\t\d{10}\t\d+" + evidence + r"\Z")
             kept[name] = {row.split("\t")[0] for row in rows}
         listed = {row.split("\t")[0] for row in (ROOT / ".github/batch-check-first.tsv").read_text().splitlines()}
         self.assertFalse(kept["heavy"] & kept["large"] or listed & (kept["heavy"] | kept["large"]))
@@ -1315,6 +1452,98 @@ worker
         self.assertNotIn("actions/checkout", workflow)
 
 
+class HeavySkip(unittest.TestCase):
+    """Selector boundaries, with the control files isolated from the real checkout."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.here = self.root / '.github'
+        self.here.mkdir()
+        script = self.here / 'batch_round.py'
+        script.write_bytes((ROOT / '.github/batch_round.py').read_bytes())
+        self.module = runpy.run_path(str(script))
+        self.choose = self.module['choose']
+        self.out = self.root / 'out'
+        self.out.mkdir()
+        self.now, self.day = 1800000000, 86400
+        self.head = 'a' * 40
+        self.switch = self.here / 'batch-check-heavy-skip'
+
+    def test_switch_requires_exact_bytes_and_regular_nonexecutable_file(self):
+        key = '1', self.head
+        row = f'1\t{self.head}\t1\t{self.now - 8 * self.day}\n'
+        for content, mode, enabled in ((None, 0o644, False), (b'on', 0o644, True), (b'on\n', 0o644, True),
+                                       (b'on ', 0o644, False), (b'on\n\n', 0o644, False),
+                                       (b'on\r\n', 0o644, False), (b'ON', 0o644, False),
+                                       (b'on\n', 0o755, False), (b'on\n', 'symlink', False),
+                                       (None, 'directory', False)):
+            with self.subTest(content=content, mode=mode):
+                self.switch.unlink(missing_ok=True)
+                if mode == 'directory':
+                    self.switch.mkdir()
+                elif mode == 'symlink':
+                    target = self.root / 'switch-target'
+                    target.write_bytes(content)
+                    self.switch.symlink_to(target)
+                elif content is not None:
+                    self.switch.write_bytes(content)
+                    self.switch.chmod(mode)
+                (self.out / 'memory.tsv').write_text(row)
+                self.assertEqual(self.choose(self.out, {key}, {}, {}, '', self.now, 60), [] if enabled else [key])
+                self.assertEqual((self.out / 'memory.tsv').read_text(), row)
+
+    def test_legacy_rows_without_evidence_remain_weekly(self):
+        # The seed does not identify which six of its 117 rows were runner shutdowns.
+        # No original row may silently become proven OOM without a receipt audit.
+        seed = (ROOT / '.github/batch-check-heavy.tsv').read_bytes()
+        (self.here / 'batch-check-heavy.tsv').write_bytes(seed)
+        self.switch.write_text('on\n')
+        rows = self.module['heads'](self.here / 'batch-check-heavy.tsv')
+        self.assertEqual(len(rows), 117)
+        self.assertTrue(all(len(row) == 4 and row[3] == 'unknown' for row in rows.values()))
+        now = max(int(row[1]) for row in rows.values()) + 8 * self.day
+        self.assertEqual(set(self.choose(self.out, rows, {}, {}, '', now, len(rows) * 30)), set(rows))
+
+    def test_provenance_is_independent_of_overlapping_hold_precedence(self):
+        h, since = self.head, self.now - 8 * self.day
+        self.switch.write_text('on\n')
+        (self.here / 'batch-check-heavy.tsv').write_text(
+            f'1\t{h}\t2\t{since}\t3000\toom\n2\t{h}\t1\t{since}\t3000\tshutdown\n'
+            f'3\t{h}\t0\t{since}\t3000\toom\n')
+        (self.here / 'batch-check-large.tsv').write_text(f'4\t{h}\t1\t{since}\t3000\n')
+        (self.out / 'memory.tsv').write_text(f'1\t{h}\t0\t{since}\n2\t{h}\t1\t{since}\n')
+        keys = {(str(n), h) for n in range(1, 5)}
+        self.assertEqual(set(self.choose(self.out, keys, {}, {}, '', self.now, 120)), {('3', h), ('4', h)})
+
+    def test_memory_expires_at_fourteen_days_and_after_nonfault_verdict(self):
+        h, now, day = self.head, self.now, self.day
+        rows = [(1, 1, now - 14 * day + 1), (2, 2, now - 14 * day), (3, 1, now - 15 * day),
+                (4, 1, now - day), (5, 1, now - day), (6, 1, now - day), (7, 1, now - day),
+                (8, 0, now - 14 * day), (9, 1, now - day), (10, 1, now - day), (11, 1, now - day),
+                (12, 0, now - 8 * day)]
+        memory = ''.join(f'{n}\t{h}\t{ran}\t{since}\n' for n, ran, since in rows)
+        (self.out / 'done.tsv').write_text(
+            f'4\t{h}\t{now}\tproofs/P4.lean\n5\t{h}\t{now}\tfault\n6\t' + 'b' * 40 + f'\t{now}\tgreen\n'
+            f'7\t{h}\t{now - 2 * day}\tfailed\n9\t{h}\t{now}\tgreen\n10\t{h}\t{now}\tfailed\n11\t{h}\t{now}\n'
+            f'12\t{h}\t{now}\tgreen\n')
+        (self.out / 'recheck.tsv').write_text(f'4\t{h}\t{now}\n12\t{h}\t{now}\n')
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                if enabled:
+                    self.switch.write_text('on\n')
+                (self.out / 'memory.tsv').write_text(memory)
+                # Expire closed heads too; there need not be any open candidate for the row.
+                self.choose(self.out, {}, {}, {}, '', now, 60)
+                # Neither age nor a completed verdict expires a zero-count size hold.
+                expected = ''.join(line for line in memory.splitlines(True)
+                                   if line.split('\t')[0] in ('1', '5', '6', '7', '8', '12'))
+                self.assertEqual((self.out / 'memory.tsv').read_text(), expected if enabled else memory)
+        # No refreshed timestamp or resurrection on the next round; the final second also expires.
+        self.choose(self.out, {}, {}, {}, '', now + 1, 60)
+        self.assertNotIn(f'1\t{h}\t', (self.out / 'memory.tsv').read_text())
+
+
 class Census(unittest.TestCase):
     """Run the actual census with every external read stubbed, including the Git checkpoint fallback."""
     def setUp(self):
@@ -1440,6 +1669,38 @@ elif not url.startswith('search/'):
         del self.previous["alone.tsv"]                       # (a census of before)
         self.assertEqual(self.run_census().returncode, 0)
         self.assertEqual((self.out / "alone.tsv").read_text(), "")
+
+    def test_heavy_skip_census_receipts_and_expiry_survive_a_checkpoint(self):
+        h, now, day = 'd' * 40, int(time.time()), 86400
+        self.previous['memory.tsv'] = f'18\t{h}\t1\t{now - day}\n19\t{h}\t0\t{now - 8 * day}\n'
+        self.previous['done.tsv'] = f'18\t{h}\t{now}\tproofs/P18.lean\n'
+        receipts = ''.join(json.dumps(dict(pr=n, head=h, t=now - age * day, verdict='fault', reason=reason)) + '\n'
+                           for n, age, reason in ((15, 8, 'checker produced no verdict: out of memory (over 13G)'),
+                                                  (16, 8, 'runner was shut down while Lean was running'),
+                                                  (17, 15, 'checker produced no verdict: out of memory (over 13G)')))
+        self.previous['verdicts.jsonl'] = receipts
+        result = self.run_census()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        before = (self.out / 'memory.tsv').read_text()
+        self.assertIn(f'15\t{h}\t1\t', before)
+        self.assertNotIn(f'16\t{h}\t', before)  # Shutdowns never become positive memory receipts.
+        here = self.t / '.github'
+        here.mkdir()
+        script = here / 'batch_round.py'
+        script.write_bytes((ROOT / '.github/batch_round.py').read_bytes())
+        (here / 'batch-check-heavy-skip').write_text('on\n')
+        module = runpy.run_path(str(script))
+        choose = module['choose']
+        choose(self.out, {}, {}, {}, '', now, 120)
+        expected = f'19\t{h}\t0\t{now - 8 * day}\n15\t{h}\t1\t{now - 8 * day}\n'
+        self.assertEqual((self.out / 'memory.tsv').read_text(), expected)
+        # What the round writes is checkpointed; replayed old OOM receipts cannot renew the expired hold.
+        self.previous['memory.tsv'] = expected
+        result = self.run_census()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        keys = {(str(n), h) for n in (15, 16, 17, 18, 19)}
+        self.assertEqual(set(choose(self.out, keys, {}, {}, '', now, 120)), {('16', h), ('17', h), ('19', h)})
+        self.assertEqual((self.out / 'memory.tsv').read_text(), expected)
 
     def test_the_page_says_what_the_last_round_met_and_gave(self):
         a, since, page = "a" * 40, 1797890000, self.t / "page"
