@@ -25,13 +25,43 @@ def own_pool(config_path, ready_path):
     try:
         results = pool.check(config['main'], config['rows'])
         ready = Path(ready_path)
+        state = dict(results=results, workers=pool.workers)
+        if config.get('busy'):
+            child_ready = ready.with_suffix('.child')
+            pool.executor.submit(sleeping_child, str(child_ready))
+            deadline = time.monotonic() + 10
+            while not child_ready.exists() and time.monotonic() < deadline:
+                time.sleep(.05)
+            state['child'] = int(child_ready.read_text())
         temporary = ready.with_suffix('.tmp')
-        temporary.write_text(json.dumps(dict(results=results, workers=pool.workers)))
+        temporary.write_text(json.dumps(state))
         temporary.replace(ready)
         while True:
             time.sleep(1)
     finally:
         pool.close()
+
+
+def serial_check_until_killed(config_path, ready_path):
+    config = json.loads(Path(config_path).read_text())
+    pool = writer.PreparePool(config['repo'], 1)
+    pool.executor = Mock(submit=Mock(side_effect=writer.BrokenProcessPool()))
+    run = subprocess.run
+
+    def pause_at_lint(command, *args, **kwargs):
+        if 'tools/lint.py' in command:
+            Path(ready_path).write_text(str(kwargs['cwd']))
+            time.sleep(60)  # The candidate is on disk inside the real inputs_match.
+        return run(command, *args, **kwargs)
+
+    with patch.object(subprocess, 'run', side_effect=pause_at_lint):
+        pool.check(config['main'], config['rows'])
+
+
+def sleeping_child(ready_path):
+    with subprocess.Popen(['sleep', '60']) as child:
+        Path(ready_path).write_text(str(child.pid))
+        child.wait()
 
 
 class PreparePoolRecoveryTest(unittest.TestCase):
@@ -68,8 +98,14 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         self.fail('condition did not become true within bounded wait')
 
     def test_sigkill_owner_releases_slots_and_new_pool_checks_rows(self):
+        self.check_killed_owner(busy=False)
+
+    def test_sigkill_owner_reaps_busy_workers_child_before_releasing_claim(self):
+        self.check_killed_owner(busy=True)
+
+    def check_killed_owner(self, busy):
         config, ready = self.root / 'config.json', self.root / 'ready.json'
-        config.write_text(json.dumps(dict(repo=str(self.repo), main=self.main, rows=self.rows)))
+        config.write_text(json.dumps(dict(repo=str(self.repo), main=self.main, rows=self.rows, busy=busy)))
         with (self.root / 'owner.log').open('w+') as log:
             child = subprocess.Popen([sys.executable, '-B', '-I', __file__, '--own-pool', str(config), str(ready)],
                                      stdout=log, stderr=log, start_new_session=True)
@@ -87,6 +123,9 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                 # _pool_init retains each flock until process exit. This also
                 # works when an OS leaves an exited orphan as an unreaped zombie.
                 self.until(self.slots_free, 5)
+                if busy:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(state['child'], 0)
                 pool = self.pool()
                 started = time.monotonic()
                 with patch.object(writer, 'PREPARE_TIMEOUT', 5):
@@ -106,7 +145,9 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         marker.write_text('leave the claimed checkout alone')
         check = writer.check_inputs
         def isolated(repo, main, row, *args, **kwargs):
-            self.assertEqual(Path(repo), self.repo)
+            self.assertEqual(Path(repo), self.root / 'prepare-pool/serial/base')
+            self.assertTrue(kwargs['sync'])
+            self.assertFalse(any((Path(repo) / item['path']).exists() for item in self.rows))
             self.assertFalse(any((self.repo / item['path']).exists() for item in self.rows))
             return check(repo, main, row, *args, **kwargs)
         pool, output = self.pool(1), io.StringIO()
@@ -122,6 +163,93 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         self.assertEqual(output.getvalue().count('checking serially'), 1)
         self.assertEqual(marker.read_text(), 'leave the claimed checkout alone')
         self.assertEqual(self.git('status', '--porcelain'), '')
+
+    def test_sigkill_mid_serial_check_recovers_without_dirtying_publisher(self):
+        config, ready = self.root / 'serial.json', self.root / 'serial-ready'
+        config.write_text(json.dumps(dict(repo=str(self.repo), main=self.main, rows=self.rows)))
+        with (self.root / 'serial.log').open('w+') as log:
+            child = subprocess.Popen([sys.executable, '-B', '-I', __file__, '--serial-check', str(config), str(ready)],
+                                     stdout=log, stderr=log, start_new_session=True)
+            try:
+                self.until(lambda: ready.exists() or child.poll() is not None, 30)
+                log.seek(0)
+                self.assertIsNone(child.poll(), log.read())
+                slot = self.root / 'prepare-pool/serial/base'
+                self.assertEqual(Path(ready.read_text()), slot)
+                self.assertTrue((slot / self.rows[0]['path']).exists())
+                self.assertEqual(self.git('status', '--porcelain'), '')
+                child.kill()
+                child.wait(timeout=5)
+                self.assertEqual(child.returncode, -signal.SIGKILL)
+                # Also cover a Git lock left by the dead serial owner.
+                index_lock = Path(writer.git(slot, 'rev-parse', '--path-format=absolute', '--git-path', 'index.lock'))
+                index_lock.touch()
+                pool = self.pool(1)
+                pool.executor = Mock(submit=Mock(side_effect=writer.BrokenProcessPool()))
+                self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+                self.assertEqual(pool.workers, 0)
+                self.assertFalse(index_lock.exists())
+                self.assertEqual(writer.git(slot, 'status', '--porcelain'), '')
+                self.assertEqual(self.git('status', '--porcelain'), '')
+                # Every subsequent check syncs, even without restarting the pool.
+                (slot / self.rows[0]['path']).write_text('residue')
+                self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+                self.assertEqual(self.git('status', '--porcelain'), '')
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+
+    def test_owner_eof_reaps_real_child_before_releasing_claim(self):
+        pool = self.pool(1)
+        self.assertEqual(pool.check(self.main, self.rows[:1]), [True])
+        process, = pool.executor._processes.values()
+        self.addCleanup(process.kill)
+        ready = self.root / 'sleep-pid'
+        pool.executor.submit(sleeping_child, str(ready))
+        self.until(lambda: ready.exists())
+        pid = int(ready.read_text())
+        os.kill(pid, 0)
+        pool.close()  # Close the owner pipe while the worker is waiting on sleep.
+        with (self.root / 'prepare-pool/w0/claim.lock').open('a') as claim:
+            def released():
+                try:
+                    fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                # Check at acquisition, not after waiting for worker shutdown.
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                return True
+            self.until(released, 5)
+        process.join(timeout=5)
+        self.assertFalse(process.is_alive())
+
+    def test_serial_slot_claim_is_respected_and_mirror_zero_workers_is_isolated(self):
+        pool = self.pool(0)
+        slot = self.root / 'prepare-pool/serial/base'
+        slot.mkdir(parents=True)
+        marker = slot / 'owned-marker'
+        marker.write_text('still owned')
+        with (slot.parent / 'claim.lock').open('a') as claim:
+            fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(pool.check(self.main, self.rows), [None] * 3)
+            self.assertEqual(marker.read_text(), 'still owned')
+        self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
+        self.assertEqual(self.git('status', '--porcelain'), '')
+
+    def test_mirror_sync_needs_no_gnu_timeout_and_restores_dirty_slot(self):
+        slot = writer.prepare_worktree(self.repo, self.root / 'prepare-pool/w0/base', self.main)
+        (slot / 'tools/lint.py').write_text('interrupted check')
+        popen = subprocess.Popen
+
+        def without_timeout(command, *args, **kwargs):
+            self.assertNotEqual(command[0], 'timeout')
+            return popen(command, *args, **kwargs)
+
+        with patch.object(subprocess, 'Popen', side_effect=without_timeout):
+            self.assertTrue(writer.check_inputs(slot, self.main, self.rows[0]))
+        self.assertEqual(writer.git(slot, 'status', '--porcelain'), '')
 
     def test_timed_out_running_worker_exits_and_releases_its_claim(self):
         pool = self.pool(1)
@@ -159,6 +287,7 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                 pool.executor = Mock(submit=submit)
                 self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
                 self.assertEqual(pool.workers, 0)
+                pool.close()
 
     def test_unset_and_zero_keep_legacy_pool_behavior(self):
         for setting in (None, '0'):
@@ -174,6 +303,10 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                 self.assertEqual(pool.check(self.main, self.rows), [None] * 3)
                 self.assertEqual(pool.workers, 2)
                 self.assertIsNone(pool.owner_write)
+                serial = self.pool(0)
+                with patch.object(writer, 'check_inputs', return_value=True) as check:
+                    self.assertEqual(serial.check(self.main, self.rows[:1]), [True])
+                check.assert_called_once_with(self.repo, self.main, self.rows[0], None, sync=False)
 
 
 class MirrorFetchWaitTest(unittest.TestCase):
@@ -230,5 +363,7 @@ class MirrorFetchWaitTest(unittest.TestCase):
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--own-pool']:
         own_pool(*sys.argv[2:])
+    elif sys.argv[1:2] == ['--serial-check']:
+        serial_check_until_killed(*sys.argv[2:])
     else:
         unittest.main()

@@ -253,3 +253,31 @@ Both additional writer shell suites were attempted. `test_writer_trial.sh` passe
 Unavailable offline: 90 PostgreSQL-dependent skips; five HTTPS-server and four credit transport/socket tests excluded to honor no network. Live PostgreSQL/GitHub/R2 integration was not run. In-memory compilation of both changed/new Python files, individual `bash -n` checks for all six shell suites, and `git diff --check` passed. Temporary harness, logs and fixture residue were removed after recording the results.
 
 Open questions: none for round 14. The known credit timing failure and missing `flock` remain outside scope. `tools/verdict_one.sh` and `tools/merger_turn.py` are unchanged. No PR was created; an eventual `[infra]` PR requires maintainer/manual merge.
+
+
+---
+
+Round-1 review fixes for `9a4e625` are implemented on `claude/tenx-publisher-on-fixes`. Both review files were read in full. No commit, push, network access or installation.
+
+Files changed:
+
+- `tools/writer_publish.py`: automatic serial fallback owns `prepare-pool/serial/base` under a separate claim, rebuilds it when first claimed to remove crash residue and stale Git locks, and uses `sync=True` for every check. Mirror-mode explicit `workers=0` uses the same isolation. Worker subprocesses inherit the claim and run in tracked process groups; owner-pipe EOF blocks new subprocesses, kills child groups and waits for children before releasing the claim. Mirror-mode reset uses Python's bounded subprocess wait and process-group kill instead of GNU `timeout`.
+- `tests/test_writer_prepare_pool.py`: adds five regressions for a SIGKILL during an actual serial check, owner EOF with a real `sleep` child, publisher SIGKILL with a busy worker child, serial-claim exclusion/explicit zero workers, and reset without GNU `timeout`; updates existing isolation and switch-off assertions.
+- `NOTES.md`: this report.
+
+Switches/defaults: no new switch. All behavior changes require `OMA_PUBLISHER_MIRROR=1`; unset/`0` remains OFF. Switch-off pool and `workers=0` behavior is unchanged.
+
+Merger shutdown: `merger_loop.sh` requests a cooperative stop, then `restart_kill --term-roots` enumerates descendants and their groups, sends TERM, then KILL and verifies termination. Workers retain their original group; tracked child groups are included by that traversal. Killing only the publisher closes the owner pipe and triggers worker cleanup, covered by the busy-worker SIGKILL regression. No merger changes.
+
+Offline checks on macOS arm64 / Python 3.14.7, with `GIT_NO_LAZY_FETCH=1`, file-only Git transport and PostgreSQL tests disabled:
+
+- `python3 -B -I tests/test_writer_prepare_pool.py -v`: **12 passed**.
+- `python3 -B -I tests/run_publisher_offline.py`: **180 passed, 74 skipped** (254 tests); five HTTPS-server tests excluded. This run loaded before the final additional SIGKILL regression, which passed in the focused 12-test run.
+- Thirteen additional mirror, finalization, handoff, reservation and publisher revision suites: **270 passed, one environment-related failure** across 271 tests. All **three reservation tests passed** on targeted rerun using the already-installed GNU `date`; the initial failure used macOS BSD `date`. No unresolved test failures.
+- In-memory Python compilation, `bash -n tools/merger_loop.sh`, and `git diff --check`: passed.
+
+Not run: Linux runtime validation, PostgreSQL-backed tests, excluded HTTPS tests or live service integration.
+
+Remaining review items: P2 unknown per-row results still permanently select serial fallback; P3 fallback still rechecks completed rows. Separating infrastructure failure from per-row failure requires a broader retry-policy change. Switch-off `workers=0` retains the reported crash-residue risk; mirror-mode zero workers is fixed. This change does not automatically clean publisher-checkout residue left by an older build.
+
+No PR created. An eventual `[infra]` PR requires maintainer/manual merge.

@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -1823,11 +1825,26 @@ def sync_worktree(path, main):
             path, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--',
             'tools', 'data', 'content/proposals', 'content/physics/problems', 'proofs', 'statements', 'reductions', timeout=90):
         return
-    result = subprocess.run(['timeout', '-k', '10', str(SWITCH_SECONDS), 'git', '-C', str(path), 'reset', '-q',
-                             '--hard', main])
-    if result.returncode in (124, 137, -9):
-        raise subprocess.TimeoutExpired('git reset', SWITCH_SECONDS)
-    result.check_returncode()
+    command = ['git', '-C', str(path), 'reset', '-q', '--hard', main]
+    if writer_mirror.enabled():
+        # GNU timeout is not installed on stock macOS. Bound the whole Git group.
+        with subprocess.Popen(command, start_new_session=True) as process:
+            try:
+                result = process.wait(timeout=SWITCH_SECONDS)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                raise
+            if result:
+                raise subprocess.CalledProcessError(result, command)
+    else:
+        result = subprocess.run(['timeout', '-k', '10', str(SWITCH_SECONDS), *command])
+        if result.returncode in (124, 137, -9):
+            raise subprocess.TimeoutExpired('git reset', SWITCH_SECONDS)
+        result.check_returncode()
     git(path, 'clean', '-fdq', '--', 'proofs', 'statements', 'reductions', timeout=60)
 
 
@@ -1843,9 +1860,43 @@ def check_inputs(repo, main, row, id_cache=None, sync=True):
 
 _WORKTREE = None
 _WORKTREE_CLAIM = None
+_WORKTREE_PROCESSES = None
 
 
-def _pool_watch(owner):
+@contextmanager
+def _prepare_processes(claim):
+    """Keep slot ownership in children too, and serialize spawning with shutdown."""
+    original, gate, children = subprocess.Popen, threading.Lock(), set()
+
+    class OwnedProcess(original):
+        def __init__(self, *args, **kwargs):
+            with gate:
+                kwargs['pass_fds'] = tuple(set(kwargs.get('pass_fds', ())) | {claim.fileno()})
+                kwargs['start_new_session'] = True
+                super().__init__(*args, **kwargs)
+                children.add(self)
+
+        def kill(self):
+            try:
+                os.killpg(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        def __exit__(self, *args):
+            try:
+                return super().__exit__(*args)
+            finally:
+                with gate:
+                    children.discard(self)
+
+    subprocess.Popen = OwnedProcess
+    try:
+        yield gate, children
+    finally:
+        subprocess.Popen = original
+
+
+def _pool_watch(owner, processes):
     # Only the publisher owns the write end. EOF also covers SIGKILL before
     # initialization finishes, and close() stopping a stuck check. spawn keeps
     # the write end out of workers; no Linux-only parent-death signal is needed.
@@ -1853,13 +1904,17 @@ def _pool_watch(owner):
         owner.recv_bytes()
     except (EOFError, OSError):
         pass
-    os._exit(0)  # Release the claim even if the executor's main thread is stuck.
+    gate, children = processes
+    with gate:  # No new child can race shutdown or the claim's release.
+        for child in children:
+            child.kill()
+        for child in children:
+            child.wait()
+        os._exit(0)  # Only now release the claim, even if the main thread is stuck.
 
 
 def _pool_init(slots, owner=None):
-    global _WORKTREE, _WORKTREE_CLAIM
-    if owner is not None:
-        threading.Thread(target=_pool_watch, args=(owner,), daemon=True).start()
+    global _WORKTREE, _WORKTREE_CLAIM, _WORKTREE_PROCESSES
     for slot in slots:
         claim = open(Path(slot).parent / 'claim.lock', 'a')
         try:
@@ -1868,6 +1923,10 @@ def _pool_init(slots, owner=None):
             claim.close()
             continue
         _WORKTREE, _WORKTREE_CLAIM = Path(slot), claim
+        if owner is not None:
+            _WORKTREE_PROCESSES = _prepare_processes(claim)
+            processes = _WORKTREE_PROCESSES.__enter__()
+            threading.Thread(target=_pool_watch, args=(owner, processes), daemon=True).start()
         return
     raise RuntimeError('no free prepare worktree')
 
@@ -1878,13 +1937,14 @@ def _pool_check(main, row, id_cache):
 
 class PreparePool:
     """inputs_match is per file and independent: run it in a process pool, each worker in its own worktree, so one
-    candidate's file never sits in another's lint inputs. workers=0 checks serially in the publisher's checkout."""
+    candidate's file never sits in another's lint inputs. Mirror serial checks also own a separate worktree."""
 
     def __init__(self, repo, workers=4, id_cache=None):
         self.repo, self.workers, self.id_cache = Path(repo), int(workers), id_cache
         self.executor = None
         self.recover = writer_mirror.enabled()  # Opt-in; legacy preparation is unchanged.
         self.owner_read = self.owner_write = None
+        self.serial_slot = self.serial_claim = None
 
     def start(self, main):
         base = self.repo.parent / 'prepare-pool'
@@ -1899,14 +1959,39 @@ class PreparePool:
     def serial_fallback(self, main, rows):
         self.close()
         self.workers = 0  # One log line and no retries of claimed/broken slots this run.
-        print('durable writer: prepare pool unavailable; checking serially in publisher checkout', flush=True)
+        print('durable writer: prepare pool unavailable; checking serially in owned prepare slot', flush=True)
         return self.check(main, rows)
+
+    def serial_check(self, main, rows, id_cache):
+        path = self.repo.parent / 'prepare-pool/serial/base'
+        try:
+            if self.serial_claim is None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                claim = (path.parent / 'claim.lock').open('a')
+                try:
+                    fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    claim.close()
+                    raise
+                self.serial_claim = claim
+            with _prepare_processes(self.serial_claim):
+                if self.serial_slot is None:
+                    # The claim (also inherited by children) fences the old
+                    # owner. Rebuild once to discard crash residue and Git locks.
+                    if path.exists():
+                        shutil.rmtree(path)
+                    self.serial_slot = prepare_worktree(self.repo, path, main)
+                return [check_inputs(self.serial_slot, main, row, id_cache, sync=True) for row in rows]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return [None] * len(rows)
 
     def check(self, main, rows):
         if not rows:
             return []
         id_cache = str(self.id_cache) if self.id_cache is not None else None
         if self.workers <= 0:
+            if self.recover:
+                return self.serial_check(main, rows, id_cache)
             return [check_inputs(self.repo, main, row, id_cache, sync=False) for row in rows]
         try:
             if self.executor is None:
@@ -1946,6 +2031,9 @@ class PreparePool:
                 if owner is not None:
                     owner.close()
             self.owner_read = self.owner_write = None
+            if self.serial_claim is not None:
+                self.serial_claim.close()
+                self.serial_slot = self.serial_claim = None
 
 
 def valid_pr_row(row):
