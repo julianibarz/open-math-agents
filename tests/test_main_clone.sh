@@ -199,7 +199,7 @@ assert j["steps"][0]["with"]["persist-credentials"] is False and sum(s.get("time
 for n, f in (("Main's new commits", "new"), ("Or a whole clone", "whole"), ("The next one", "next")):
     open(f"{T}/{f}.sh", "w").write(by[n]["run"])
 steps = yaml.safe_load(open(f"{here}/.github/workflows/batch-pr.yml"))["jobs"]["batch"]["steps"]; ids = [s.get("id") for s in steps]; s = dict(zip(ids, steps))
-i = ids.index("ws_art"); assert ids[i:i + 7] == ["ws_art", "ws_left", "mirror", "mirror_cache", "mirror_cache_use", "ws_cache", "ws_reuse"], ids[i:i + 7]
+i = ids.index("ws_art"); assert ids[i:i + 7] == ["ws_art", "ws_left", "ws_cache", "ws_reuse", "mirror", "mirror_cache", "mirror_cache_use"], ids[i:i + 7]
 assert s["ws_left"]["if"] == "${{ steps.ws_art.outcome != 'skipped' && steps.ws_art.outputs.ok != '1' }}" and s["ws_left"]["run"] == "bash .github/main_clone.sh clean" and s["ws_left"]["continue-on-error"] is True
 assert saves[0]["with"]["path"] == s["ws_cache"]["with"]["path"] == s["ws_cache_save"]["with"]["path"] and saves[0]["uses"] == s["ws_cache_save"]["uses"]
 for x in (s["ws_art"], by["The last clone given out"]):   # (its own budget, then two minutes to end; the stop signal reaches it)
@@ -210,7 +210,7 @@ assert "(env.OMA_MIRROR_URL == '' || steps.co3.outcome != 'failure')" in s["ws_a
 assert ids.index("co1") < i and "if" not in s["co1"]
 assert s["co3"]["continue-on-error"] == "${{ env.OMA_MIRROR_URL != '' }}"
 assert ids.index("co3") < ids.index("co_mirror") < ids.index("co_ready") < ids.index("stagger") < i
-assert all("steps.ws_art.outputs.ok != '1'" in s[k]["if"] for k in ("mirror", "mirror_cache", "mirror_cache_use"))
+assert all("steps.ws_reuse.outputs.ok != '1'" in s[k]["if"] for k in ("mirror", "mirror_cache", "mirror_cache_use"))
 assert s["ws_reuse"]["if"] == "${{ steps.ws_art.outputs.ok == '1' || steps.ws_cache.outputs.cache-matched-key != '' }}"
 assert s["ws_reuse"]["env"]["RESTORED"] == "${{ steps.ws_art.outputs.restored || steps.ws_cache.outputs.cache-matched-key }}"
 assert s["ws_room"]["if"].startswith("${{ steps.ws_art.outputs.ok != '1' && ")

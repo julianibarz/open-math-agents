@@ -537,17 +537,17 @@ assert job["env"]["SITE_LANES"] == "site-0 site-1 site-2 site-3 site-4 site-5 si
 m = job["strategy"]["matrix"]["shard"]
 assert "inputs.lane && format('[{0}]', toJSON(inputs.lane))" in m and "'[0]'" in m and "'[0, 1, 2, 3, 4, 5]'" in m and "site-" not in m, m
 # Mirror preparation stays before checkout; exhausted retries recover before checkout-dependent setup, otherwise
-# the fallback follows artifact take/cleanup. All mirror steps are skipped with OMA_MIRROR_URL unset.
+# the fallback follows artifact/cache validation. All mirror steps are skipped with OMA_MIRROR_URL unset.
 assert job["env"]["OMA_MIRROR_URL"] == "${{ vars.OMA_MIRROR_URL || '' }}", job["env"]["OMA_MIRROR_URL"]
 mirror_ids = ("mirror_boot", "mirror", "mirror_cache", "mirror_cache_use")
 mirror = [s for s in job["steps"] if s.get("id") in mirror_ids]
 assert [s.get("id") for s in mirror] == ["mirror_boot", "mirror", "mirror_cache", "mirror_cache_use"], [s.get("id") for s in mirror]
 on = "${{ env.OMA_MIRROR_URL != '' }}"
-fallback = on[:-3] + " && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_art.outputs.ok != '1' }}"
+fallback = on[:-3] + " && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_reuse.outputs.ok != '1' }}"
 missed = fallback[:-3] + " && (steps.mirror.outcome != 'success' || steps.mirror.outputs.ok != '1') }}"
 assert [s["if"] for s in mirror] == [on, fallback, missed, missed[:-3] + " && steps.mirror_cache.outputs.cache-matched-key != '' }}"], [s["if"] for s in mirror]
 ids = [s.get("id") for s in job["steps"]]
-assert ids.index("mirror_boot") == 6 and ids.index("co1") < ids.index("ws_art") < ids.index("ws_left") < ids.index("mirror")
+assert ids.index("mirror_boot") == 6 and ids.index("co1") < ids.index("ws_art") < ids.index("ws_left") < ids.index("ws_reuse") < ids.index("mirror")
 assert all(s["continue-on-error"] is True and s["timeout-minutes"] <= 25 for s in mirror[1:]), mirror[1:]
 recovery_ids = ("co_mirror", "co_cache", "co_cache_use", "co_ready")
 recovery = [s for s in job["steps"] if s.get("id") in recovery_ids]

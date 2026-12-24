@@ -531,7 +531,7 @@ OMA_MIRROR_R2_READ_KEY_ID=READKEY run
 
 # Repeated failures are durable, loud at N, and reset only after a full fresh publication.
 : > "$T/calls"
-FAIL_FETCH=1 OMA_MIRROR_WARN_AFTER=2 snapshot && fail 'failed refresh accepted'
+FAIL_FETCH=1 OMA_MIRROR_WARN_AFTER=2 OMA_MIRROR_SHORT_FETCH_RETRY=0 snapshot && fail 'failed refresh accepted'
 [[ $(cat "$T/state/failures") == 2 ]] && grep -q 'ALERT:.*2 consecutive' "$T/producer.log" || fail 'failure threshold/count'
 python3 - "$T/store/manifest.json" <<'PYTEST' || fail 'manifest failure count'
 import json,sys
@@ -1345,7 +1345,8 @@ for index, block in enumerate(re.split(r'^      - ', s, flags=re.M)[1:]):
     steps[id] = (condition[1].removeprefix('${{ ').removesuffix(' }}') if condition else 'True', script, block)
 order = list(steps)
 assert "(env.OMA_MIRROR_URL == '' || steps.co3.outcome != 'failure')" in steps['ws_art'][0], 'take needs a successful checkout'
-assert order.index('co1') < order.index('ws_art') < order.index('ws_left') < order.index('mirror') < order.index('mirror_cache') < order.index('mirror_cache_use') < order.index('ws_cache') < order.index('ws_reuse')
+clone_id = next(k for k in order if steps[k][2].startswith('name: Main with history,'))
+assert order.index('co1') < order.index('ws_art') < order.index('ws_left') < order.index('ws_cache') < order.index('ws_reuse') < order.index('mirror') < order.index('mirror_cache') < order.index('mirror_cache_use') < order.index(clone_id)
 assert steps['co1'][0] == 'True', 'checkout must supply main_clone.sh before artifact take'
 assert "continue-on-error: ${{ env.OMA_MIRROR_URL != '' }}" in steps['co3'][2]
 assert order[order.index('co3') + 1:order.index('co3') + 5] == ['co_mirror', 'co_cache', 'co_cache_use', 'co_ready']
@@ -1353,7 +1354,8 @@ assert order.index('co_ready') < order.index('stagger') < order.index('fc') < or
 for id in ('co_mirror', 'co_cache', 'co_cache_use', 'co_ready'):
     assert "env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure'" in steps[id][0]
 for id in ('mirror', 'mirror_cache', 'mirror_cache_use'):
-    assert "steps.ws_art.outputs.ok != '1'" in steps[id][0], id
+    assert "env.OMA_MIRROR_URL != ''" in steps[id][0], id
+    assert "steps.ws_reuse.outputs.ok != '1'" in steps[id][0], id
     assert "steps.stagger.outputs.past != '1'" in steps[id][0], id
     assert "steps.co3.outcome != 'failure'" in steps[id][0], id
 for id in order:
@@ -1384,7 +1386,7 @@ def enabled(expr, values, failed, cancelled):
         expr = expr.replace(status + '()', str(value))
     return (bool(explicit) or not failed and not cancelled) and bool(evaluate(expr, values))
 
-def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=False, sparse_fail=False, missing_chain=False, mirror_rc=0, mirror_ok=False, mirror_partial=False, artifact='missing', past=False, checkout_failures=0, cancel_after_checkout=False, prior_failure=False):
+def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=False, sparse_fail=False, missing_chain=False, mirror_rc=0, mirror_ok=False, mirror_partial=False, artifact='missing', past=False, checkout_failures=0, cancel_after_checkout=False, prior_failure=False, rejected=''):
     for path in (t / 'mnt/oma/ws', t / 'workspace'):
         shutil.rmtree(path, ignore_errors=True)
     (t / 'workspace').mkdir()
@@ -1411,7 +1413,7 @@ def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=Fals
     def has_checkout():
         return (t / 'workspace/checkout-sentinel').is_file() or (t / 'workspace/tools/tool.sh').is_file()
     env = dict(os.environ, OMA_MIRROR_URL=values['env.OMA_MIRROR_URL'], NOLOCAL='1', FAIL_FETCH='1' if stale else '0', FAIL_SPARSE='1' if sparse_fail else '0', MISSING_ALL_LINKS='1' if missing_chain else '0')
-    for id in order[order.index('mirror_boot'):order.index('ws_reuse') + 1]:
+    for id in order[order.index('mirror_boot'):order.index('mirror_cache_use') + 1]:
         values[f'steps.{id}.outcome'] = 'skipped'
         values[f'steps.{id}.conclusion'] = 'skipped'
         cond, script, block = steps[id]
@@ -1452,6 +1454,10 @@ def scenario(name, mirror=True, good=True, cache=True, stale=False, damaged=Fals
                 shutil.copytree(t / 'cache', t / 'mnt/oma/ws')
                 values['steps.ws_art.outputs.ok'] = '1'
                 values['steps.ws_art.outputs.restored'] = env['RESTORED']
+                if rejected:
+                    (t / 'mnt/oma/ws/rejected-remnant').write_text('partial files')
+                    if rejected == 'damaged': (t / 'mnt/oma/ws/.git/index').write_text('bad index')
+                    else: values['steps.ws_art.outputs.restored'] = 'oma-ws-v1-20000101'
             else:
                 (t / 'mnt/oma/ws/.git').mkdir(parents=True)
                 (t / 'mnt/oma/ws/.git/partial').write_text('interrupted take')
@@ -1469,7 +1475,7 @@ echo incomplete > "$GITHUB_WORKSPACE/tools/mirror-partial"
 '''
             script = prefix + ('echo ok=1 >> "$GITHUB_OUTPUT"\n' if mirror_ok else '') + f'exit {mirror_rc}'
         script = script.replace('/mnt/oma', str(t / 'mnt/oma'))
-        if id == 'ws_left': script = script.replace('bash .github/main_clone.sh', f'bash "{root}/.github/main_clone.sh"')
+        if id in ('ws_left', 'mirror'): script = script.replace('bash .github/main_clone.sh', f'bash "{root}/.github/main_clone.sh"')
         if id == 'ws_reuse': script = script.replace('bash tools/ws_cache_fetch.sh', f'bash "{root}/tools/ws_cache_fetch.sh"')
         step_env = dict(env)
         def expand(match):
@@ -1497,11 +1503,11 @@ echo incomplete > "$GITHUB_WORKSPACE/tools/mirror-partial"
     if not past and not exhausted:
         if artifact != 'disabled': want += ['ws_art'] + ([] if artifact == 'ok' else ['ws_left'])
         if artifact == 'ok': want += ['ws_reuse']
-        elif mirror:
+        if mirror and (artifact != 'ok' or rejected):
             want += ['mirror']
             if not good or stale or mirror_rc:
                 want += ['mirror_cache'] + (['mirror_cache_use'] if cache else [])
-        else: want += ['ws_cache'] + (['ws_reuse'] if cache else [])
+        elif not mirror and artifact != 'ok': want += ['ws_cache'] + (['ws_reuse'] if cache else [])
     if prior_failure: want = []
     assert visited == want, (name, visited, want, logs)
     expected_reused = '1' if ((values.get('steps.co_mirror.outcome') == 'success' and values.get('steps.co_mirror.outputs.ok') == '1') or values.get('steps.co_cache_use.outputs.ws_ok') == '1' or (values.get('steps.mirror.outcome') == 'success' and values.get('steps.mirror.outputs.ok') == '1') or values.get('steps.mirror_cache_use.outputs.ws_ok') == '1' or values.get('steps.ws_reuse.outputs.ok') == '1') else ''
@@ -1531,10 +1537,9 @@ echo incomplete > "$GITHUB_WORKSPACE/tools/mirror-partial"
         assert failed and values['steps.co3.conclusion'] == 'failure' and not setup, (name, values)
     if cancelled or prior_failure: assert not setup
     if failed or cancelled:
-        clone_id = next(k for k in order if steps[k][2].startswith('name: Main with history,'))
         assert not enabled(steps[clone_id][0], values, failed, cancelled)
         assert not enabled(steps['work'][0], values, failed, cancelled)
-    if (artifact == 'ok' or past) and not exhausted:
+    if (artifact == 'ok' and not rejected or past) and not exhausted:
         assert not any(c.startswith('download ') for c in (t / 'calls').read_text().splitlines()), 'mirror used despite artifact/past lane'
     mirror_id, cache_id, use_id = ('co_mirror', 'co_cache', 'co_cache_use') if exhausted else ('mirror', 'mirror_cache', 'mirror_cache_use')
     if mirror_rc and not prior_failure and not cancelled:
@@ -1557,9 +1562,37 @@ echo incomplete > "$GITHUB_WORKSPACE/tools/mirror-partial"
         assert sum(c.startswith('download inc/') for c in calls) == 2, calls
         assert not any(c.startswith(('fetch ', 'ls-remote ', 'sleep ')) for c in calls), calls
         assert not expected_reused, (visited, values)
+    if rejected:
+        # Run the actual validator and final clone block: late rejection must try the mirror first,
+        # including its day-cache fallback, while OFF keeps exactly the original visited steps.
+        assert values['steps.ws_art.outputs.ok'] == '1' and 'steps.ws_reuse.outputs.ok' not in values
+        assert any(id == 'ws_reuse' and f'ws-cache={rejected}' in log for id, _, log in logs), logs
+        if mirror:
+            assert visited.index('ws_reuse') < visited.index('mirror')
+            assert not (t / 'mnt/oma/ws/rejected-remnant').exists(), 'rejected WS not cleaned'
+            assert bool(expected_reused) == (good or cache and not damaged), (name, values, logs)
+        else:
+            assert visited == ['co1', 'ws_art', 'ws_reuse'], visited
+            assert not expected_reused
+        clone = steps[clone_id][1].replace('${{ github.repository }}', 'o/r')
+        result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', clone], cwd=root,
+            env={**env, 'REUSED': evaluate(reused, values), 'SHARD': '0', 'STEP': '60'},
+            capture_output=True, text=True)
+        assert result.returncode == 0, (name, result.stdout, result.stderr)
+        calls = (t / 'calls').read_text().splitlines()
+        assert ('github-clone' in calls) == (not expected_reused), (name, calls)
+        if not expected_reused:
+            if mirror: assert calls.index('download manifest.json') < calls.index('github-clone'), calls
+            else: assert not any(c.startswith('download ') for c in calls), calls
+            visited.append('github-clone')
     print('workflow:', name, '->', ', '.join(visited))
 scenario('mirror success')
 scenario('artifact first with mirror configured', artifact='ok')
+for rejected in ('damaged', 'unusable'):
+    scenario(f'artifact rejected late ({rejected}), mirror success', artifact='ok', rejected=rejected)
+    scenario(f'artifact rejected late ({rejected}), mirror fails, day cache hit', artifact='ok', rejected=rejected, good=False)
+    scenario(f'artifact rejected late ({rejected}), mirror fails, cache miss, GitHub', artifact='ok', rejected=rejected, good=False, cache=False)
+    scenario(f'OFF artifact rejected late ({rejected}), GitHub', artifact='ok', rejected=rejected, mirror=False)
 scenario('artifact failed, mirror success', artifact='failed')
 scenario('artifact timed out, mirror success', artifact='timeout')
 scenario('artifact disabled, mirror success', artifact='disabled')

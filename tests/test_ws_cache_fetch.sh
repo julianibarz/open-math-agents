@@ -151,7 +151,8 @@ for block in re.split(r"^      - ", text, flags=re.M)[1:]:
         steps[name[6:]] = rest
 reuse, clone = steps["Main's clone from the cache"], steps["Main with history, for the checks and the batch commit"]
 names = list(steps)
-assert names.index("Main's clone from the cache") + 1 == names.index("Main with history, for the checks and the batch commit"), names
+start = names.index("Main's clone from the cache")
+assert names[start:start + 4] == ["Main's clone from the cache", "Main from the mirror", "Main from the fallback cache", "Main with history, for the checks and the batch commit"], names
 for line in ("id: ws_reuse", "continue-on-error: true", "timeout-minutes: 17", "URL: https://github.com/${{ github.repository }}", "run: bash tools/ws_cache_fetch.sh"):
     assert line in reuse, reuse
 assert "REUSED: ${{ (steps.co_mirror.outcome == 'success' && steps.co_mirror.outputs.ok) || steps.co_cache_use.outputs.ws_ok || (steps.mirror.outcome == 'success' && steps.mirror.outputs.ok) || steps.mirror_cache_use.outputs.ws_ok || steps.ws_reuse.outputs.ok }}" in clone

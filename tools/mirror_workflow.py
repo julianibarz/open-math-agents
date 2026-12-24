@@ -37,7 +37,7 @@ for name in ('ws_mirror_fetch.sh', 'ws_cache_fetch.sh', 'batch_lib.sh', 'mirror_
     block += f'          cat > "$RUNNER_TEMP/oma-bootstrap/{name}" <<\'OMA_BOOTSTRAP_EOF\'\n'
     block += ''.join(('          ' + line if line else '') + '\n' for line in helper(name).splitlines())
     block += '          OMA_BOOTSTRAP_EOF\n'
-fallback_guard = "env.OMA_MIRROR_URL != '' && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_art.outputs.ok != '1'"
+fallback_guard = "env.OMA_MIRROR_URL != '' && steps.co3.outcome != 'failure' && steps.stagger.outputs.past != '1' && steps.ws_reuse.outputs.ok != '1'"
 recovery_guard = "env.OMA_MIRROR_URL != '' && steps.co3.outcome == 'failure'"
 fallback = '''      - name: Main from the mirror
         id: mirror
@@ -96,6 +96,11 @@ recovery += '''      - name: Require a recovered checkout
         run: |
           [[ $READY == true ]] || { echo "::error title=batch-pr::checkout retries and mirror/cache checkout recovery failed"; exit 1; }
 '''.replace('RECOVERY_GUARD', recovery_guard)
+# Validation can reject an artifact after take reported success. Clear its WS before installing another source.
+fallback = fallback.replace('        run: bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror\n', '''        run: |
+          bash .github/main_clone.sh clean
+          bash "$RUNNER_TEMP/oma-bootstrap/ws_mirror_fetch.sh" mirror
+''')
 text = yaml.read_text()
 updated = text
 for begin, finish, body in ((start, end, block), (
