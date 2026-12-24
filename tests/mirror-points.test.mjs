@@ -8,7 +8,7 @@ const STUBS = {
   "server-only": "export {};",
   "cloudflare:workers": "export const env = {}; export function waitUntil(p) { p.catch(() => {}); }",
   "@/lib/submitenv": "export const submitStore = () => globalThis.__pointsStore;",
-  "@/lib/acceptenv": "export const acceptHoldsEnv = () => ({ credit: false, kill: false, db: globalThis.__pointsDb });",
+  "@/lib/acceptenv": "export const acceptCreditAtAcceptance = () => !globalThis.__pointsFinal; export const acceptHoldsEnv = () => ({ credit: false, kill: false, db: globalThis.__pointsDb });",
   "@/lib/desk": "export const guarded = f => f; export const json = (b, s) => Response.json(b, {status: s});",
   "@/lib/db": `export const deskOnline = true, verdict2 = a => globalThis.__award(a);
     export const getStepsStrict = async () => [], registerReduction = () => { throw Error('unexpected reduction'); };
@@ -60,11 +60,12 @@ function d1(db) {
 }
 
 const NOW = new Date("2026-12-24T00:00:00Z"), AT = NOW.toISOString(), PATH = "proofs/requeue.lean";
-async function acceptedFixture(t) {
+async function acceptedFixture(t, creditFinal = false) {
   resetAcceptSchema(); resetAcceptUnmirrored(); resetPrLedgerSchema();
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
-  const dbx = d1(db), store = new D1SubmitStore(dbx);
+  const dbx = d1(db), store = new D1SubmitStore(dbx, { creditFinal });
   globalThis.__pointsStore = store;
+  globalThis.__pointsFinal = creditFinal;
   await store.init(); await ensureAcceptSchema(dbx); await ensurePrLedgerSchema(dbx);
   db.prepare("INSERT INTO sub_submissions VALUES ('sub1', 'alice', ?, 'ag', 'mo', '', '', 'k', 1, 1, 'live', '[]')").run(AT);
   db.prepare("INSERT INTO sub_receipts VALUES (1, ?, 'alice', ?, ?, ?, 'sub1', 'd', 'p', 'h')").run(AT, PATH, "b".repeat(40), "a".repeat(64));
@@ -75,9 +76,13 @@ async function acceptedFixture(t) {
   return { db, dbx, store };
 }
 
-for (const finish of ["accepted", "landed"]) test(`displayed credit survives requeue, stale recheck and ${finish} without duplication`, async t => {
-  const { db, dbx, store } = await acceptedFixture(t);
-  await store.credit([{ seq: 1, credit: "ok" }], NOW);
+for (const creditFinal of [false, true]) for (const finish of ["accepted", "landed"]) test(`FINAL=${creditFinal}: displayed credit survives requeue, stale recheck and ${finish} without duplication`, async t => {
+  const { db, dbx, store } = await acceptedFixture(t, creditFinal);
+  if (creditFinal) {
+    // Legacy at-acceptance credit survives an upgrade to FINAL.
+    db.prepare("UPDATE sub_queue SET credit = 'ok', landed_at = ?").run(AT);
+    db.prepare("UPDATE sub_accept SET credited_at = ?").run(AT);
+  } else await store.credit([{ seq: 1, credit: "ok" }], NOW);
 
   // Profile/board points come from the separate desk credit service, not sub_queue.
   // Seed its already-awarded response; exercise the production ledger merge on every read.
@@ -90,23 +95,29 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
     const board = mergeBoard([{ handle: "alice", points: 37, solved: 1, disproofs: 0, claims: 0, handed_back: 0,
       agent: "ag", model: "mo", last_seen: AT }], NOW.getTime(), solved, NOW.getTime(), extra, world);
     const holds = (await store.deskFinalHolds(true)).holds;
+    // A requeued receipt's window hold still reserves its place while its final hold is released.
+    for (const [path, entries] of await store.deskWindowHolds([PATH], 1, AT)) {
+      if (!holds.has(path)) holds.set(path, entries[0]);
+    }
     const onMain = world.ids;
-    const taken = takenView(["requeue"], "bob", new Map(), onMain, "fixture/repo", holds, NOW.getTime()).requeue;
+    const taken = takenView(["requeue"], "bob", new Map(), onMain, "fixture/repo", holds, NOW.getTime(), new Set(), true).requeue;
     const receipt = await (await receiptRoute.GET(new Request("https://example.test/r/1"), { params: Promise.resolve({ seq: "1" }) })).json();
-    const hour = (await ledgerStatus(dbx, { shadow: true, credit: true, kill: false, versionId: null }, NOW)).would_credit_last_hour;
+    const hour = (await ledgerStatus(dbx, { shadow: true, credit: true, creditFinal, kill: false, versionId: null }, NOW)).would_credit_last_hour;
     assert.ok(taken?.taken);
-    // These endpoints have no awarded-points total: taken only quotes the copy's zero;
-    // /r exposes the receipt state and identity, with no points/credit field.
+    // Pending holds quote no points; copy warnings still promise zero.
+    // /r exposes settlement only after the mirror is final, and never a points total.
     const copyPoints = taken.hint.match(/(\d+) points/)?.[1] ?? (taken.hint.includes("earns nothing") ? "0" : null);
-    assert.notEqual(copyPoints, null);
+    if (copyPoints === null) assert.match(taken.hint, /waiting to land|checked/);
     assert.equal("points" in taken, false);
-    assert.equal("points" in receipt || "credit" in receipt, false);
+    assert.equal("points" in receipt, false);
+    if ("credit" in receipt) assert.equal(receipt.credit, "ok");
     assert.equal(receipt.seq, 1);
-    return { points: { profile: profile.points, leaderboard: board[0].points, takenCopy: Number(copyPoints) },
+    if (copyPoints !== null) assert.equal(Number(copyPoints), 0);
+    return { points: { profile: profile.points, leaderboard: board[0].points },
       profileRows: profile.solutions.length, receipt, hour };
   };
   const before = await readViews();
-  assert.deepEqual(before.points, { profile: 37, leaderboard: 37, takenCopy: 0 });
+  assert.deepEqual(before.points, { profile: 37, leaderboard: 37 });
   assert.deepEqual([before.hour.would_credit, before.hour.credited], [1, 1]);
   const credit = () => ({ ...db.prepare("SELECT q.credit, a.would_credit FROM sub_queue q JOIN sub_accept a USING (seq)").get() });
   const originalCredit = credit();
@@ -129,7 +140,7 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
   const files = parseAcceptFiles([{ seq: 1, path: PATH, sha256: "a".repeat(64), gitBlob: "b".repeat(40),
     envCommit: env, verdict: "accepted", prereqs: [], admit: "ok", admitAt: env,
     envOnMain: { env, main: env }, replacesBlob: null, receipt: { key_id: "production-key" } }]);
-  const deps = { maxAgeMs: 30 * 60_000, live: (seq, claim, now) => store.acceptCreditStmts(seq, claim, now),
+  const deps = { creditFinal, maxAgeMs: 30 * 60_000, live: (seq, claim, now) => store.acceptCreditStmts(seq, claim, now),
     verify: async () => ({ ok: true, record: { key_id: "production-key", seq: 1, verdict: "accepted", prereqs: [],
       checker_sha256: "c".repeat(64) } }) };
   for (const retained of ["owed", "ok"]) {
@@ -157,10 +168,11 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
   }
   if (finish === "accepted") {
     const [reaccepted] = await acceptShadow(dbx, "claim-b", files, NOW, deps);
-    assert.equal(reaccepted.credited, true);
+    assert.equal(reaccepted.accepted, true);
+    assert.equal(reaccepted.credited, !creditFinal, "FINAL defers the credit response until mirroring");
     await check("accepted");
-    assert.equal(await store.mirrored([1], "c".repeat(40), NOW), 1);
-    assert.equal(await store.mirrored([1], "c".repeat(40), NOW), 0);
+    assert.equal(await store.mirrored([{ ...identity, claim: "claim-b", hzKeyId: "production-key", hzSeq: 1 }], "c".repeat(40), NOW), 1);
+    assert.equal(await store.mirrored([{ ...identity, claim: "claim-b", hzKeyId: "production-key", hzSeq: 1 }], "c".repeat(40), NOW), 0);
   } else {
     await store.report("claim-b", [{ seq: 1, outcome: "landed", sha: "c".repeat(40) }], NOW);
   }
@@ -281,7 +293,7 @@ test(`same-path credit survives requeue to ${state}, held by ${heldBy}, through 
   // A legacy/racing accepted row must also be blocked at the alert, sweep, acknowledgement and verdict boundaries.
   db.exec("UPDATE sub_queue SET state = 'accepted', credit = 'owed' WHERE seq = 2");
   db.prepare(ACCEPT_ALERT_TWICE).run(AT, "[2]", "same-path");
-  assert.equal(db.prepare("SELECT detail FROM sub_accept_alert WHERE seq = 2 AND kind = 'credited_twice'").get().detail, "also credited: 1");
+  assert.equal(db.prepare("SELECT detail FROM sub_accept_alert WHERE seq = 2 AND kind = 'accepted_twice'").get().detail, "also accepted: 1");
   for (const finish of ["accepted", "landed"]) {
     if (finish === "landed") {
       db.exec("UPDATE sub_queue SET state = 'claimed' WHERE seq = 2");
