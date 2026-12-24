@@ -28,7 +28,7 @@ script = root / "tools/mirror_snapshot.sh"
 # Compare with the committed producer and its real validator, without adapters.
 baseline = fx / "baseline"
 baseline.mkdir()
-for name in ("mirror_snapshot.sh", "mirror_manifest.py"):
+for name in ("mirror_snapshot.sh", "mirror_manifest.py", "mirror_artifact.py"):
     source = subprocess.run([os.environ["REAL_GIT"], "-C", str(root), "show", "HEAD:tools/" + name],
                             env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "file"},
                             check=True, capture_output=True).stdout
