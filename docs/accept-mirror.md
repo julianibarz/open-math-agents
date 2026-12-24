@@ -48,9 +48,16 @@ From the ON-fix r2 reviews (fresh Codex LGTM, Neon LGTM; no content, wrong-skip 
 
 ## Go-live preconditions
 
-Keep the receipt/row sequence check (`rcs == rseq`, enforced by this script) and the `flagged_on LIVE` gate in the
-live path. Review flags are not read by this tree-only basis check; checking them against current main remains a
-separate go-live requirement. Before enabling credit or the mirror:
+The mirror now binds `acceptance.hzSeq` to the signed record counter and `acceptance.hzKeyId` to its key.
+The site queue seq may differ (for example, site `88023`, hz1 `1712`): the signed `client_batch_id` must
+belong to the persisted acceptance claim, using `lib/hzreceipt.ts`'s batch naming rules. The existing
+same-counter form remains supported. New proofs pass the site's `flagged_on LIVE` gate against both
+`content/open_review.json` and `content/community_review.json`; flagged or unreadable review data holds
+them pending. The signed `expires` is checked during planning and again after all waits and the site
+kill-switch check, immediately before each push. Expired/malformed expiry requeues with `receipt expired`;
+any surviving rows receive a rebuilt commit. Completed landings are recovered before these decisions.
+
+Before enabling credit or the mirror:
 
 - Deploy `laneAdmit` and the r7 `main_sync_hist` resets.
 - Verify there are **0 pre-laneAdmit `mirror_pending` rows**; deploying admission does not revalidate old accepts.
@@ -136,7 +143,8 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - The byte cap reached at the first row of a later page takes nothing of that page and keeps the cursor past the
      rows read (it never goes back to 0 there).
    - An empty page with `more: true` (a row the site cannot serve yet) ends the round and keeps the cursor.
-2. **Check.** It checks every row against the bytes served. The receipt record's `seq`, `path`, `verdict == "accepted"`,
+2. **Check.** It checks every row against the bytes served. The receipt record's counter must match
+   `acceptance.hzSeq`, with the key and claim binding above; `path`, `verdict == "accepted"`,
    `sha256` and `git_blob` must match. The row's own `sha256` and `gitBlob` must match too. The Ed25519 signature over
    the record's exact bytes must verify under a pinned key.
    - The Land-audit commit is the record's `snapshot_commit // env_commit` (then the row's `envCommit`). It must be 40
@@ -148,7 +156,11 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    on every fetch).
    No checkout is made. The already-proved recheck reads its four rule/data files from the exact parent, and incumbent proof blobs only when a length comparison is needed. The comparison and the commit are made once per commit of
    main: the waits for the merger's turn and the push gap fetch again and reuse them while main has not moved.
-   - **Check the accepted basis (`basis_on_live`):** before adding a file or reporting identical bytes already on
+   - **Recover completed landings first:** bounded first-parent history, a bot mirror commit's exact
+     `Mirrored:` trailer and its changed-to-signed-blob tree entry recover the original landing SHA,
+     even after later deletion, replacement, rule edits or expiry. Incomplete history/trees hold any
+     proposed requeue inconclusively. This also precedes saved requeue retries.
+   - **Check the accepted basis (`basis_on_live`):** before adding a file or reporting previously unconfirmed identical bytes on
      main, the signed record's `env_commit` must be a proven ancestor of fetched main (`LIVE`) according to GitHub compare (see Running). Compare watched trees with
      one `diff-tree -r --no-renames --name-only` per distinct env and LIVE, using NUL-separated paths,
      with `GIT_NO_LAZY_FETCH=1`, then match each row's paths in Bash:
@@ -172,11 +184,13 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
        `tools/step-disproofs-enabled`, and `tools/proof_checkout.py`.
      Additions, removals and mode changes count. Empty catalogue output, empty/self/cyclic or overlong prerequisite
      chains, and helper/tree-read errors hold inconclusively. No checker or catalogue blob is fetched/read.
-     The check runs again after main moves, including before reporting a recovered push whose response was lost.
-   - **Changed basis:** a watched tree difference causes an immediate `basis_changed` entry in `$BC/mirror.skip`
-     only after env→LIVE ancestry is proven. Otherwise a difference may be a prerequisite that landed after a
-     stale LIVE: hold the row, then check it again on current main. This is the **only basis reason** that enters
-     the job's skip list. Held rows are never mirrored or reported.
+     The check runs again after main moves. A confirmed completed push is reported without rechecking later rules.
+   - **Changed basis:** after proving env→LIVE ancestry and ruling out an earlier landing, a watched tree
+     difference calls `mirror_requeue` with `basis changed: <path>` (the first changed watched path).
+     The exact acceptance and reason are persisted for retry, releasing the path reservation on success.
+     The `basis_changed` diagnostic in `$BC/mirror.skip` never prevents retrying that report or checking a
+     newer acceptance. Unknown ancestry/landing history and unconfirmed identical bytes stay pending;
+     a known completed landing is never requeued.
    - **Already-proved recheck:** before each new landing plan, stage `tools/lint.py`,
      `tools/landing_recheck.py`, `tools/prooflen.py` and the existing `data/twins.json` from the exact
      `LIVE` parent. Reuse lint's twin and reduction/step ancestry rules and prooflen's 5% plus

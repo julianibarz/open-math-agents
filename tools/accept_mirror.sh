@@ -25,7 +25,7 @@
 # ACCEPT_MIRROR_MB (64) MB of content; the cursor, $BC/mirror.cursor, moves past every row read, stuck ones too, so
 # rows left pending never starve the later ones, saved once the round is done (not when the deadline stopped it before
 # its push); back to 0 once the end of the queue is reached, at most once a run). Each file checked
-# against its receipt (the record's seq, path, verdict "accepted", sha256 and git_blob, and the row's own sha256 and
+# against its receipt (the persisted hz1 counter/claim binding, path, verdict "accepted", sha256 and git_blob, and the row's own sha256 and
 # gitBlob, all against the bytes served; its Ed25519 signature over the record's exact bytes; the record's
 # snapshot_commit // env_commit // the row's envCommit, 40 hex, for the Land-audit line): any mismatch is logged and the file is never mirrored
 # (left pending). Then main fetched; a path main already has with the same blob: reported mirrored (already) with no
@@ -392,11 +392,12 @@ read_rows() {
 }
 
 # one round: rows read, checked, mirrored
-declare -a SEQ=() PATHS=() BLOB=() SHA=() ENV=() SENV=() PREREQS=() ACC=() ACCEPTANCE=() ADD=() ALREADY=() CONFLICT=() HELD=()
+declare -A MB=()
+declare -a SEQ=() PATHS=() BLOB=() SHA=() ENV=() SENV=() PREREQS=() ACC=() ACCEPTANCE=() EXPIRES=() ADD=() ALREADY=() CONFLICT=() HELD=()
 round() {
   local rc
   # (nothing of the previous round's is used again: a lost push of the previous round is found on main as "already")
-  SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ACCEPTANCE=(); ADD=(); ALREADY=(); CONFLICT=(); HELD=(); C=""; PUSHED=""; MORE=0; GOT=0; DEFERRED=0
+  SEQ=(); PATHS=(); BLOB=(); SHA=(); ENV=(); SENV=(); PREREQS=(); ACC=(); ACCEPTANCE=(); EXPIRES=(); ADD=(); ALREADY=(); CONFLICT=(); HELD=(); C=""; PUSHED=""; MORE=0; GOT=0; DEFERRED=0
   BASIS_CHECK=(); BASIS_BUDGET_LIVE=""
   # (the switches on main first: while one is on, nothing of the queue is read, checked or planned (a 5-minute pass was
   # its page reads, signature checks, plan and lookups for no push); exit 3 at once, the cursor kept. A fetch that fails
@@ -413,7 +414,8 @@ round_rows() {
   (( GOT )) || { (( MORE )) || log "nothing pending"; return 0; }
   # each row against its receipt, from the bytes served (one jq for every row's fields, \x1f between them and a last
   # field END: an empty or missing field never shifts the others; the bytes, row by row)
-  local skipped=0 why j row cf="$BC/mirror.content" b s r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsenv rsha rblob racc rpre rend
+  local skipped=0 why j row cf="$BC/mirror.content" b s r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsenv rsha rblob racc rpre rend rexp
+  receipt_expiries "$BC/mirror.rows" > "$BC/mirror.expires" || return 1
   jq -r 'def s: if . == null then "" else tostring end;
     # lib/acceptshadow.ts normPrereqs / PRE_RE (only statement/reduction inputs).
     def prereqs:
@@ -436,7 +438,7 @@ round_rows() {
       | map(gsub("[\u001f\n\r]"; " ")) | join("\u001f")
     ) catch "-"' "$BC/mirror.rows" > "$BC/mirror.fields" || { log "the rows could not be read: nothing mirrored"; return 1; }
   # (mirror.rows and mirror.fields line by line together: one row each, jq -c output holds no newline)
-  while IFS=$'\x1f' read -r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsenv rsha rblob racc rpre rend <&3 && IFS= read -r row <&4; do
+  while IFS=$'\x1f' read -r rseq rpath ctype rcs rcp rcv rcsha rcblob renv rsenv rsha rblob racc rpre rend rexp <&3 && IFS= read -r row <&4 && IFS= read -r rexp <&5; do
     [[ $rend == END ]] || { log "a row that could not be parsed: skipped"; skipped=$(( skipped + 1 )); continue; }
     [[ $rseq =~ ^[1-9][0-9]{0,11}$ && $rpath =~ $SUB_RE ]] || { log "a row with no usable seq or path: skipped"; skipped=$(( skipped + 1 )); continue; }
     [[ $rcs != - ]] || { log "receipt $rseq ($rpath): no readable receipt record: skipped, left pending"; skipped=$(( skipped + 1 )); continue; }
@@ -445,13 +447,24 @@ round_rows() {
     r=$(skip_reason "$rseq" "$b")
     # Revalidate signed rows even for already-proved skips: the saved report is
     # retried only for its exact acceptance identity below.
-    if [[ -n $r && $r != already_proved:* ]]; then
+    if [[ -n $r && $r != already_proved:* && $r != basis_changed ]]; then
       log "receipt $rseq ($rpath): $r (noted earlier in this job): skipped, left pending"
       skipped=$(( skipped + 1 )); continue
     fi
     why=""
     [[ $ctype == string ]] || why+="no content; "
-    [[ $rcs == "$rseq" ]] || why+="receipt seq $rcs; "
+    # hz1's counter is independent of the site's queue seq (lib/hzreceipt.ts).
+    if ! jq -e '(.receipt.record | fromjson) as $r | .acceptance as $a |
+        ($a | type == "object") and $a.seq == .seq and
+        ($r.seq | type == "number" and . == floor and abs <= 9007199254740991) and
+        $a.hzSeq == $r.seq and $a.hzKeyId == $r.key_id and $a.hzKeyId == .receipt.key_id and
+        ($a.acceptedAt | type == "string" and length > 0 and length <= 40) and
+        (($r.seq == .seq) or
+         (($a.claim | type == "string" and test("^[A-Za-z0-9_]{8,64}$")) and
+          ($r.client_batch_id | type == "string" and startswith($a.claim + "-") and
+            (ltrimstr($a.claim + "-") | test("^(r[0-9]{1,6}-)?p[0-9]{1,6}$")))))' <<< "$row" >/dev/null 2>&1; then
+      why+="receipt identity / claim binding differs; "
+    fi
     [[ $rcp == "$rpath" ]] || why+="receipt path differs; "
     [[ $rcv == accepted ]] || why+="receipt verdict '$rcv'; "
     [[ $rcsha == "$s" ]] || why+="sha256 $s, receipt $rcsha; "
@@ -463,28 +476,138 @@ round_rows() {
     [[ $renv =~ ^[0-9a-f]{40}$ ]] || why+="no snapshot_commit / env_commit of 40 hex in the receipt (nor the row's envCommit); "
     if [[ -z $why ]] && ! sig_ok "$(jq -c '.receipt' <<< "$row")"; then why+="signature not verified under a pinned key; "; fi
     if [[ -n $why ]]; then log "receipt $rseq ($rpath): MISMATCH, never mirrored, left pending: ${why%; }"; skipped=$(( skipped + 1 )); continue; fi
-    SEQ+=("$rseq"); PATHS+=("$rpath"); BLOB+=("$b"); SHA+=("$s"); ENV+=("$renv"); SENV+=("$rsenv"); PREREQS+=("$rpre"); ACC+=("$racc"); ACCEPTANCE+=("$(jq -c '.acceptance // null' <<< "$row")")
-  done 3< "$BC/mirror.fields" 4< "$BC/mirror.rows"
+    SEQ+=("$rseq"); PATHS+=("$rpath"); BLOB+=("$b"); SHA+=("$s"); ENV+=("$renv"); SENV+=("$rsenv"); PREREQS+=("$rpre"); ACC+=("$racc"); EXPIRES+=("$rexp"); ACCEPTANCE+=("$(jq -c '.acceptance // null' <<< "$row")")
+  done 3< "$BC/mirror.fields" 4< "$BC/mirror.rows" 5< "$BC/mirror.expires"
   rm -f "$cf"
   log "${#SEQ[@]} of $GOT pending files match their receipts ($skipped skipped)"
-  # A failed report remains an obligation for this exact acceptance, even if main changes again.
-  # A newer acceptance has a different identity and must receive its own exact-parent check.
-  if [[ -s $BC/mirror.already-proved.jsonl ]]; then
-    for (( j = 0; j < ${#SEQ[@]}; j++ )); do
-      why=$(jq -rs --argjson seq "${SEQ[$j]}" --argjson acceptance "${ACCEPTANCE[$j]}" \
-        '[.[] | select(.seq == $seq and .acceptance == $acceptance)] | last | .reason // empty' \
-        "$BC/mirror.already-proved.jsonl") || return 1
-      [[ -n $why ]] || continue
-      HELD+=("$j")
-      report_already_proved "$j" "$why" retry || return 1
-      (( ! KILL_STOP )) || break
-    done
-    drop_done
-    (( ! KILL_STOP )) || return 4
-    (( ! REPORT_FAILED )) || return 0
-  fi
   (( ${#SEQ[@]} )) || return 0
   mirror
+}
+
+# Normalize the signed expires field to epoch milliseconds, as verifyReceipt accepts seconds,
+# milliseconds or an ISO date. Invalid/missing values are expired, never permission to land.
+receipt_expiries() {
+  python3 -I - "$1" <<'PYEXP'
+import datetime, json, math, sys
+for line in open(sys.argv[1]):
+    exp = 0
+    try:
+        value = json.loads(json.loads(line)["receipt"]["record"])["expires"]
+        if type(value) is int and abs(value) <= 9007199254740991:
+            exp = value if value > 1000000000000 else value * 1000
+        elif isinstance(value, str):
+            date = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=datetime.timezone.utc)
+            exp = math.floor(date.timestamp() * 1000)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    print(exp if 0 < exp <= 9007199254740991 else 0)
+PYEXP
+}
+
+# Landed rows are recovered first. Unknown history cannot justify a definitive requeue.
+retry_requeues() {
+  local i reason
+  [[ -s $BC/mirror.already-proved.jsonl ]] || return 0
+  for (( i=0; i<${#SEQ[@]}; i++ )); do
+    [[ -z ${RECOVERED[$i]:-} ]] || continue
+    reason=$(jq -rs --argjson seq "${SEQ[$i]}" --argjson acceptance "${ACCEPTANCE[$i]}" \
+      '[.[] | select(.seq == $seq and .acceptance == $acceptance)] | last | .reason // empty' \
+      "$BC/mirror.already-proved.jsonl") || return 1
+    [[ -n $reason ]] || continue
+    HELD+=("$i")
+    [[ -z ${RECOVERY_UNKNOWN[$i]:-} ]] || continue
+    report_already_proved "$i" "$reason" retry || return 1
+    (( ! KILL_STOP && ! REPORT_FAILED )) || return 0
+  done
+}
+
+# Check the same review gate as site_batch.sh plan/accept_admit: new proofs, exact statement id,
+# both review files at LIVE. An unreadable flag set holds; it never means unflagged.
+review_on_live() {
+  local i id rc
+  local -A held=()
+  for i in "${HELD[@]}" "${ALREADY[@]}"; do held[$i]=1; done
+  for (( i=0; i<${#SEQ[@]}; i++ )); do
+    [[ -z ${held[$i]:-} && ${PATHS[$i]} == proofs/* && -z ${MB[${PATHS[$i]}]:-} ]] || continue
+    id=${PATHS[$i]#proofs/}; id=${id%.lean}; rc=0
+    flagged_on "$LIVE" "$id" || rc=$?
+    (( rc != 1 )) || continue
+    HELD+=("$i")
+    if (( rc == 0 )); then log "receipt ${SEQ[$i]} (${PATHS[$i]}): flagged_in_review: left pending"
+    else log "receipt ${SEQ[$i]} (${PATHS[$i]}): flags_unknown: left pending"; fi
+  done
+}
+
+# Called when planning AND after all waits/site checks, immediately before each push.
+# ALREADY holds completed landings; a later expiry cannot undo them.
+expiry_on_live() {
+  local i now
+  local -A held=()
+  now=$(python3 -I -c 'import time; print(time.time_ns() // 1000000)') || return 1
+  for i in "${HELD[@]}" "${ALREADY[@]}"; do held[$i]=1; done
+  for (( i=0; i<${#SEQ[@]}; i++ )); do
+    [[ -z ${held[$i]:-} ]] || continue
+    (( ${EXPIRES[$i]:-0} <= now )) || continue
+    HELD+=("$i")
+    if [[ -n ${RECOVERY_UNKNOWN[$i]:-} || ${MB[${PATHS[$i]}]:-} == "${BLOB[$i]}" ]]; then
+      log "receipt ${SEQ[$i]}: receipt expired but earlier landing unresolved: left pending"; continue
+    fi
+    report_already_proved "$i" "receipt expired" || return 1
+    (( ! KILL_STOP && ! REPORT_FAILED )) || return 0
+  done
+}
+
+# Recover reports across workflow turnover using the existing bounded first-parent API history.
+# A candidate must be an actual bot mirror commit that changed this path to the signed blob.
+# Missing history/trees is inconclusive, never permission to requeue an earlier landing.
+declare -A RECOVERED=() RECOVERY_UNKNOWN=()
+recover_landings() {
+  local i seq path sha c parent blob before meta author email committer cemail subject complete=0
+  local -A wanted=() history=() checked=()
+  RECOVERED=(); RECOVERY_UNKNOWN=()
+  for (( i=0; i<${#SEQ[@]}; i++ )); do wanted[${SEQ[$i]}]=$i; done
+  if ! mirror_history; then
+    for (( i=0; i<${#SEQ[@]}; i++ )); do
+      [[ ${SENV[$i]} == "$LIVE" ]] || RECOVERY_UNKNOWN[$i]=1
+    done
+    return 0
+  fi
+  jq -e '.complete' "$HISTORY_FILE" >/dev/null && complete=1
+  while IFS= read -r c; do history[$c]=1; done < <(jq -r '.commits[].sha' "$HISTORY_FILE")
+  jq -r '.commits | reverse[] | select((.parents | length) == 1) as $c |
+    select($c.message | split("\n")[0] | test("^\\[site\\] [0-9]+ files \\(claim m[0-9]+\\)$")) |
+    $c.message | split("\n")[] | select(test("^Mirrored: [0-9]+ [^ ]+ [0-9a-f]{64}$")) |
+    split(" ") | [.[1], .[2], .[3], $c.sha, $c.parents[0]] | @tsv' "$HISTORY_FILE" > "$BC/mirror.candidates" || return 1
+  while IFS=$'\t' read -r seq path sha c parent; do
+    [[ -n ${wanted[$seq]+x} ]] || continue; i=${wanted[$seq]}
+    [[ -z ${RECOVERED[$i]:-} && $path == "${PATHS[$i]}" && $sha == "${SHA[$i]}" ]] || continue
+    if [[ -z ${checked[$c]:-} ]]; then
+      if ! basis_recover "$c" || ! basis_recover "$parent"; then
+        RECOVERY_UNKNOWN[$i]=1; continue
+      fi
+      meta=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" show -s --format='%an%x1f%ae%x1f%cn%x1f%ce%x1f%s' "$c") || {
+        RECOVERY_UNKNOWN[$i]=1; continue;
+      }
+      IFS=$'\x1f' read -r author email committer cemail subject <<< "$meta"
+      checked[$c]=no
+      if [[ $author == "$BOT_NAME" && $email == "$BOT_EMAIL" && $committer == "$BOT_NAME" && $cemail == "$BOT_EMAIL" &&
+            $subject =~ ^\[site\]\ [0-9]+\ files\ \(claim\ m[0-9]+\)$ ]]; then checked[$c]=yes; fi
+    fi
+    [[ ${checked[$c]:-} == yes ]] || continue
+    blob=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree "$c" -- "$path") || { RECOVERY_UNKNOWN[$i]=1; continue; }
+    [[ $blob == "100644 blob ${BLOB[$i]}"$'\t'"$path" ]] || continue
+    before=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree "$parent" -- "$path") || { RECOVERY_UNKNOWN[$i]=1; continue; }
+    [[ $before != "$blob" ]] || continue
+    RECOVERED[$i]=$c; unset 'RECOVERY_UNKNOWN[$i]'
+  done < "$BC/mirror.candidates"
+  if (( ! complete )); then
+    for (( i=0; i<${#SEQ[@]}; i++ )); do
+      [[ -z ${RECOVERED[$i]:-} && -z ${history[${SENV[$i]:-missing}]:-} && ${SENV[$i]} != "$LIVE" ]] || continue
+      RECOVERY_UNKNOWN[$i]=1
+    done
+  fi
 }
 
 # The files in ADD on main as LIVE: a commit (C), or none when every file is there already.
@@ -500,14 +623,24 @@ plan_on_live() {
   printf '%s\n' "${PATHS[@]}" > "$BC/mirror.want"
   onmain=$(GIT_NO_LAZY_FETCH=1 GIT_INDEX_FILE=$idx "${G[@]}" ls-files -s -- proofs statements reductions |
     awk -F'\t' 'FNR == NR { W[$0] = 1; next } ($2 in W) { split($1, m, " "); print $2 "\t" m[2] }' "$BC/mirror.want" -) || { rm -f "$idx"; return 1; }
-  declare -A MB=()
+  MB=()
   while IFS=$'\t' read -r p b; do [[ -n $p ]] && MB[$p]=$b; done <<< "$onmain"
+  recover_landings || { rm -f "$idx"; return 1; }
+  for (( i=0; i<${#SEQ[@]}; i++ )); do
+    [[ -z ${RECOVERED[$i]:-} ]] || ALREADY+=("$i")
+  done
+  retry_requeues || { rm -f "$idx"; return 1; }
+  (( ! KILL_STOP && ! REPORT_FAILED )) || { C=""; rm -f "$idx"; return 0; }
   basis_on_live || { rm -f "$idx"; return 1; }
+  (( ! KILL_STOP && ! REPORT_FAILED )) || { C=""; rm -f "$idx"; return 0; }
+  expiry_on_live || { rm -f "$idx"; return 1; }
+  (( ! KILL_STOP && ! REPORT_FAILED )) || { C=""; rm -f "$idx"; return 0; }
+  review_on_live || { rm -f "$idx"; return 1; }
   recheck_on_live || { rm -f "$idx"; return 1; }
-  (( ! KILL_STOP )) || { C=""; rm -f "$idx"; return 0; }
+  (( ! KILL_STOP && ! REPORT_FAILED )) || { C=""; rm -f "$idx"; return 0; }
   declare -A HD=(); for i in "${HELD[@]}"; do HD[$i]=1; done
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
-    [[ -z ${HD[$i]:-} ]] || continue
+    [[ -z ${HD[$i]:-} && -z ${RECOVERED[$i]:-} ]] || continue
     if [[ -z ${MB[${PATHS[$i]}]:-} ]]; then ADD+=("$i")
     elif [[ ${MB[${PATHS[$i]}]} == "${BLOB[$i]}" ]]; then ALREADY+=("$i")
     else CONFLICT+=("$i"); fi
@@ -553,7 +686,7 @@ recheck_on_live() {
   local i reason winner rc=0
   local -A held=()
   local -a candidates=()
-  for i in "${HELD[@]}"; do held[$i]=1; done
+  for i in "${HELD[@]}" "${ALREADY[@]}"; do held[$i]=1; done
   for (( i=0; i<${#SEQ[@]}; i++ )); do
     [[ -z ${held[$i]:-} && ${MB[${PATHS[$i]}]:-} != "${BLOB[$i]}" ]] || continue
     candidates+=("$i")
@@ -581,21 +714,23 @@ recheck_on_live() {
   done < <(jq -r '.[] | select(.held_by != null) | [.index, .held_by] | @tsv' "$BC/mirror.recheck.json")
   while IFS=$'\t' read -r i reason; do
     HELD+=("$i")
+    if [[ -n ${RECOVERY_UNKNOWN[$i]:-} ]]; then
+      log "receipt ${SEQ[$i]}: $reason but landing history incomplete: left pending"; continue
+    fi
     skip_note "${SEQ[$i]}" "${BLOB[$i]}" "$reason"
     report_already_proved "$i" "$reason" || return 1
-    (( ! KILL_STOP )) || break
+    (( ! KILL_STOP && ! REPORT_FAILED )) || break
   done < <(jq -r '.[] | select(.reason != null) | [.index, .reason] | @tsv' "$BC/mirror.recheck.json")
 }
 # The signed env_commit must be an ancestor of LIVE, with identical watched tree entries. No blobs are read.
-# Proven ancestral watched tree changes enter mirror.skip; every other doubt stays retryable.
-# Not checked here: main's review flags (flagged_on needs a blob of main's); see the go-live preconditions.
+# Proven ancestral watched tree changes requeue unlanded rows; unresolved landings/ancestry stay pending.
 declare -F catalogue_files > /dev/null || catalogue_files() {
   local id=${1##*/}; id=${id%.lean}
   while [[ $id =~ ^(.+)\.R[0-9]+(\.H[0-9]+)?$ ]]; do id=${BASH_REMATCH[1]}; done
   [[ -n $id ]] || return 1
   printf 'content/proposals/%s.json\ncontent/physics/problems/%s.json\n' "$id" "$id"
 }
-BASIS_RULES=(tools/lint.py tools/prooflen.py data/twins.json data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz
+BASIS_RULES=(tools/lint.py tools/landing_recheck.py tools/prooflen.py data/twins.json data/catalog.json data/extra.json data/extra2.json data/extra3.json.gz
   data/placeholders.json data/cs_lean.json tools/check.sh tools/oma_guard.lean tools/oma_audit.lean tools/oma_stage.lean
   tools/step-disproofs-enabled tools/proof_checkout.py)
 # Recovery never interprets absence/non-ancestry as a definitive negative. Only an ancestral watched tree diff
@@ -849,10 +984,12 @@ basis_module() {
 basis_on_live() {
   local i e why f chg pre p depth rc label key at tier order now reason changed
   local -a watched=()
-  local -A OLDEST=() CHANGED=() CHANGED_MODULE=() DIFF_ERROR=()
+  local -A finalized=() OLDEST=() CHANGED=() CHANGED_MODULE=() DIFF_ERROR=()
+  for i in "${ALREADY[@]}" "${HELD[@]}"; do finalized[$i]=1; done
   basis_budget
   now=$(date +%s)
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
+    [[ -z ${finalized[$i]:-} ]] || continue
     [[ ${PREREQS[$i]:-} != '!invalid' ]] || continue
     e=${SENV[$i]:-}; [[ $e =~ ^[0-9a-f]{40}$ ]] || continue
     at=${ACC[$i]:-}
@@ -910,6 +1047,7 @@ basis_on_live() {
     else DIFF_ERROR[$e]=1; fi
   done
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
+    [[ -z ${finalized[$i]:-} ]] || continue
     e=${SENV[$i]:-}; why=""; changed=0
     if [[ ! $e =~ ^[0-9a-f]{40}$ ]]; then why="the receipt has no signed env_commit of 40 hex"
     elif [[ ${PREREQS[$i]:-} == '!invalid' ]]; then why="malformed signed prereqs: expected safe statement/reduction paths and 40-hex blobs"
@@ -973,8 +1111,14 @@ basis_on_live() {
     HELD+=("$i"); basis_hold "$i"
     if (( changed )); then
       label="basis changed"
-      log "receipt ${SEQ[$i]} (${PATHS[$i]}): basis_changed, $why: never mirrored, left pending, not retried in this job"
-      skip_note "${SEQ[$i]}" "${BLOB[$i]}" "basis_changed"
+      log "receipt ${SEQ[$i]} (${PATHS[$i]}): basis_changed, $why: excluded from landing"
+      if [[ -n ${RECOVERY_UNKNOWN[$i]:-} || ${MB[${PATHS[$i]}]:-} == "${BLOB[$i]}" ]]; then
+        log "receipt ${SEQ[$i]}: basis changed but earlier landing unresolved: left pending"
+      else
+        skip_note "${SEQ[$i]}" "${BLOB[$i]}" "basis_changed"
+        report_already_proved "$i" "basis changed: ${chg%% *}" || return 1
+        (( ! KILL_STOP && ! REPORT_FAILED )) || return 0
+      fi
     else
       label="basis unchecked"
       log "receipt ${SEQ[$i]} (${PATHS[$i]}): basis_unchecked, $why: never mirrored, left pending, retry on a later pass"
@@ -995,6 +1139,7 @@ basis_batch() {
     [[ -z $BASIS_MODULE ]] || modules[$BASIS_MODULE]+="$p "
   done
   for i in "${ADD[@]}" "${ALREADY[@]}"; do
+    [[ -z ${RECOVERED[$i]:-} ]] || continue
     key=${SEQ[$i]}:${BLOB[$i]}; chg=""
     while IFS= read -r p; do
       [[ -n $p ]] || continue
@@ -1103,8 +1248,7 @@ mirror() {
     if [[ -n ${PUSHED:-} ]]; then
       rc=0; recover_pushed || rc=$?
       if (( rc == 0 )); then
-        HELD=(); basis_on_live || die "cannot check the recovered push's basis"
-        drop_done
+        # The landing already happened; later rule edits or expiry cannot requeue it.
         log "the push of ${PUSHED:0:12} is on main (its answer was lost)"; landed "$PUSHED"; return 0
       elif (( rc == 1 )); then
         PUSHED=""   # positively absent: preserve the bounded push retry
@@ -1120,10 +1264,10 @@ mirror() {
     # merger's turn, the push gap) fetch again and reuse it while main has not moved; drop_done has taken out what was
     # reported or noted, so C and ADD still hold for LIVE)
     if [[ $planned != "$LIVE" ]]; then
-      # Obtain cadence evidence before failed envs consume the remaining API budget.
-      mirror_history || :
+      # Recovery obtains cadence history before basis checks consume the API budget.
       plan_on_live || die "cannot build the mirror commit"; planned=$LIVE
       (( ! KILL_STOP )) || return 4
+      (( ! REPORT_FAILED )) || return 0
     fi
     # (a mirror_conflict: the site credited an accept for a path main has with other bytes. Left pending, the others
     # go on: one conflict never stops the fast path; not looked at again in this job (mirror.skip). Loud: a warning
@@ -1145,7 +1289,18 @@ mirror() {
     fi
     (( ${#HELD[@]} == 0 )) || log "${#HELD[@]} file(s) excluded (basis hold or already-proved requeue); ${#ADD[@]} files to add"
     # (reported once; the conflicts and the held noted once: drop_done takes them out before the next attempt)
-    if (( ${#ALREADY[@]} )); then report_mirrored "$LIVE" true "${ALREADY[@]}"; fi
+    # Preserve the original landing SHA for recovered rows, including deleted/replaced files.
+    local landing_sha
+    local -a recovered_indexes=()
+    while read -r landing_sha; do
+      [[ -n $landing_sha ]] || continue
+      recovered_indexes=()
+      for i in "${ALREADY[@]}"; do
+        [[ ${RECOVERED[$i]:-$LIVE} != "$landing_sha" ]] || recovered_indexes+=("$i")
+      done
+      report_mirrored "$landing_sha" true "${recovered_indexes[@]}"
+      (( ! REPORT_FAILED )) || break
+    done < <(for i in "${ALREADY[@]}"; do echo "${RECOVERED[$i]:-$LIVE}"; done | sort -u)
     drop_done
     (( ! KILL_STOP )) || return 4
     (( ! REPORT_FAILED )) || { log "a report failed: nothing more pushed in this call"; return 0; }
@@ -1180,6 +1335,14 @@ mirror() {
     w=$merger_push_s; (( w >= 10 )) || w=150
     time_left 0 || { log "the run's deadline: not pushed, left pending"; MORE=0; DEFERRED=1; return 0; }
     [[ $(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse "$C^") == "$LIVE" ]] || die "unexpected parent of the mirror commit"
+    expiry_on_live || return 1
+    (( ! KILL_STOP )) || return 4
+    (( ! REPORT_FAILED )) || return 0
+    if (( ${#HELD[@]} )); then
+      drop_done; C=""; planned=""
+      (( ${#SEQ[@]} )) || return 0
+      continue   # rebuild the commit without expired rows; never push a stale plan
+    fi
     out=$(timeout -k 5 "$w" "${G[@]}" push -q origin --force-with-lease="refs/heads/main:$LIVE" "$C:refs/heads/main" 2>&1); rc=$?
     if (( rc == 0 )) || [[ $(timeout 30 "${G[@]}" ls-remote --refs --heads origin refs/heads/main 2>/dev/null | cut -f1) == "$C" ]]; then
       landed "$C"; return 0
@@ -1196,15 +1359,18 @@ mirror() {
   done
 }
 drop_done() {  # the files reported already on main, and the conflicts, are not planned again (ADD renumbered)
-  local -a s=() p=() b=() h=() e=() se=() pr=() a=() t=() ac=(); local i; local -A al=() to=()
+  local -a s=() p=() b=() h=() e=() se=() pr=() a=() t=() ac=() ex=(); local i; local -A al=() to=() unknown=()
   for i in "${ALREADY[@]}" "${CONFLICT[@]}" "${HELD[@]}"; do al[$i]=1; done
   (( ${#al[@]} )) || return 0
   for (( i = 0; i < ${#SEQ[@]}; i++ )); do
     [[ -n ${al[$i]:-} ]] && continue
-    to[$i]=${#s[@]}; s+=("${SEQ[$i]}"); p+=("${PATHS[$i]}"); b+=("${BLOB[$i]}"); h+=("${SHA[$i]}"); e+=("${ENV[$i]}"); se+=("${SENV[$i]}"); pr+=("${PREREQS[$i]}"); t+=("${ACC[$i]}"); ac+=("${ACCEPTANCE[$i]}")
+    [[ -z ${RECOVERY_UNKNOWN[$i]:-} ]] || unknown[${#s[@]}]=1
+    to[$i]=${#s[@]}; s+=("${SEQ[$i]}"); p+=("${PATHS[$i]}"); b+=("${BLOB[$i]}"); h+=("${SHA[$i]}"); e+=("${ENV[$i]}"); se+=("${SENV[$i]}"); pr+=("${PREREQS[$i]}"); t+=("${ACC[$i]}"); ac+=("${ACCEPTANCE[$i]}"); ex+=("${EXPIRES[$i]}")
   done
   for i in "${ADD[@]}"; do [[ -n ${to[$i]:-} ]] && a+=("${to[$i]}"); done
-  SEQ=("${s[@]}"); PATHS=("${p[@]}"); BLOB=("${b[@]}"); SHA=("${h[@]}"); ENV=("${e[@]}"); SENV=("${se[@]}"); PREREQS=("${pr[@]}"); ACC=("${t[@]}"); ACCEPTANCE=("${ac[@]}"); ADD=("${a[@]}"); ALREADY=(); CONFLICT=(); HELD=()
+  SEQ=("${s[@]}"); PATHS=("${p[@]}"); BLOB=("${b[@]}"); SHA=("${h[@]}"); ENV=("${e[@]}"); SENV=("${se[@]}"); PREREQS=("${pr[@]}"); ACC=("${t[@]}"); ACCEPTANCE=("${ac[@]}"); EXPIRES=("${ex[@]}"); RECOVERED=(); RECOVERY_UNKNOWN=()
+  for i in "${!unknown[@]}"; do RECOVERY_UNKNOWN[$i]=1; done
+  ADD=("${a[@]}"); ALREADY=(); CONFLICT=(); HELD=()
 }
 landed() {  # $1 the mirror commit, on main
   [[ -z ${BATCH_PUSH_STAMP:-} ]] || date +%s > "$BATCH_PUSH_STAMP"

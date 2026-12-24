@@ -70,6 +70,7 @@ setup() {   # main: statements/a.lean, proofs/old.lean, then proofs/pr.lean by a
   rm -f "$fx/compare-mode" "$fx/compare-calls" "$fx/compare-unsafe" "$fx/compare-caps" \
     "$fx/compare-modes.json" "$fx/compare-seconds.json" "$fx/compare-clock" "$fx/lost" \
     "$fx/compare-headers" "$fx/history-mode" "$fx/history-calls"
+  rm -f "$fx/expire-before-push" "$fx/expire-now"
   : > "$fx/rows"
 }
 # row <seq> <path> <content> [jq filter on the receipt record] [jq filter on the row]: one accepted row, its receipt
@@ -78,9 +79,9 @@ row() {
   local seq=$1 p=$2 f=${4:-.} rf=${5:-.} b s rec sig=""
   printf '%s' "$3" > "$fx/c.tmp"
   b=$(git hash-object "$fx/c.tmp"); s=$(sha256sum < "$fx/c.tmp" | cut -c1-64)
-  rec=$(jq -ncS --argjson q "$seq" --arg p "$p" --arg b "$b" --arg s "$s" --arg k "$KID" --arg e "$ENV0" \
+  rec=$(jq -ncS --argjson q "$seq" --arg p "$p" --arg b "$b" --arg s "$s" --arg k "$KID" --arg e "$ENV0" --argjson expires "$(( $(date +%s) + 86400 ))" \
     '{alg: "ed25519", v: 1, key_id: $k, seq: $q, path: $p, sha256: $s, git_blob: $b, verdict: "accepted",
-      env_commit: $e, snapshot_commit: null, prereqs: [], expires: 1797709900, failed_check: null}' | jq -cS "$f")
+      env_commit: $e, snapshot_commit: null, prereqs: [], expires: $expires, failed_check: null}' | jq -cS "$f")
   if [[ ${NOSIGN:-0} != 1 ]]; then printf '%s' "$rec" > "$fx/rec"; sig=$(openssl pkeyutl -sign -inkey "$KEY" -rawin -in "$fx/rec" | base64 -w0); fi
   jq -nc --argjson q "$seq" --arg p "$p" --rawfile c "$fx/c.tmp" --arg b "$b" --arg s "$s" --arg r "$rec" --arg g "$sig" --arg k "$KID" \
     --arg at "$(date -u -d "@$(( $(date +%s) - ${AGO:-60} ))" +%Y-%m-%dT%H:%M:%S.000Z)" \
@@ -107,6 +108,9 @@ if args and args[-1] == 'https://mirror.site.test/api/queue':
     site = Path(os.environ['MOCK_SITE'])
     body = json.load(sys.stdin)
     action = body['action']
+    fixture = Path(os.environ['FAKE_COMPARE_ROOT'])
+    if action == 'mirror_pending' and body['limit'] == 1 and (fixture / 'expire-before-push').exists():
+        (fixture / 'expire-now').touch()
     with (site / 'requests.log').open('a') as f:
         f.write(json.dumps(dict(body, method='POST')) + '\n')
     status = '200'
@@ -247,7 +251,10 @@ basis_probe() (
   source "$fx/basis-functions.sh"
   log() { :; }
   skip_note() { printf '%s\t%s\t%s\n' "$@" >> "$BC/mirror.skip"; }
-  declare -a SEQ=() PATHS=() SENV=() PREREQS=() ACC=() BLOB=() HELD=()
+  declare -a SEQ=() PATHS=() SENV=() PREREQS=() ACC=() BLOB=() HELD=() ALREADY=()
+  declare -A MB=() RECOVERY_UNKNOWN=()
+  REPORT_FAILED=0; KILL_STOP=0
+  report_already_proved() { printf '%s\t%s\n' "$@" >> "$BC/requeue-probe"; }
   "$@"
 )
 compare_tests() {
@@ -791,10 +798,143 @@ EOF_GIT
      $(jq -c '.seqs' "$MOCK_SITE/mirror_requeued.log") == '[1]' ]] || fail "missing cadence: reports/rechecks blocked or new row landed"
   echo "batch already-proved flow tests finished ($FAILS failures)"
 }
+safety_flow_tests() {
+  local -x OMA_SITE=https://mirror.site.test
+  local cbid mutation rule before landing src state exp realpython
+  # Production example: the site and hz1 count independently. Both supported batch forms bind.
+  for cbid in c20261219000000123-p1 c20261219000000123-r2-p3; do
+    setup
+    row 88023 proofs/independent.lean independent ".seq = 1712 | .client_batch_id = \"$cbid\"" \
+      '.acceptance.hzSeq = 1712 | .acceptance.claim = "c20261219000000123"'
+    publish; run
+    [[ $RC == 0 && $(landed_files "$main0" "$(omain)") == 'proofs/independent.lean ' &&
+       $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[88023]' && ! -s $MOCK_SITE/mirror_requeued.log ]] ||
+      fail "independent counters ($cbid): exact production case did not land ($RC): $(tail -5 "$fx/err")"
+  done
+  # Every part of the persisted identity is required; signed batch ids cannot name another claim.
+  for mutation in '.acceptance.hzSeq = 1713' '.acceptance.hzSeq = null' '.acceptance.hzKeyId = "other"' \
+      '.acceptance.hzKeyId = null' '.acceptance.seq = 88024' '.acceptance.claim = "c202612190000001234"' \
+      '.acceptance.claim = null' 'del(.acceptance)' '.acceptance.acceptedAt = null'; do
+    setup
+    row 88023 proofs/independent.lean independent '.seq = 1712 | .client_batch_id = "c20261219000000123-p1"' \
+      ".acceptance.hzSeq = 1712 | .acceptance.claim = \"c20261219000000123\" | $mutation"
+    publish; run
+    [[ $RC == 0 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log && ! -s $MOCK_SITE/mirror_requeued.log ]] ||
+      fail "independent counters ($mutation): mismatched identity landed/requeued"
+    grep -q 'MISMATCH.*binding' "$fx/err" || fail "independent counters: binding not checked"
+  done
+  for cbid in c20261219000000123evil-p1 c20261219000000123-p1-extra c20261219000000123-r1234567-p1; do
+    setup
+    row 88023 proofs/independent.lean independent ".seq = 1712 | .client_batch_id = \"$cbid\"" \
+      '.acceptance.hzSeq = 1712 | .acceptance.claim = "c20261219000000123"'
+    publish; run
+    [[ $RC == 0 && $(omain) == "$main0" && ! -s $MOCK_SITE/mirrored.log ]] || fail "claim batch ($cbid): landed"
+  done
+  for rule in tools/lint.py tools/large_proofs.txt; do
+    setup; row 1 proofs/new.lean candidate; publish
+    printf '\n# updated landing rule\n' >> "$fx/seed/$rule"
+    git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm 'rule changed' && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+    before=$(omain)
+    touch "$MOCK_SITE/mirror_requeue_fail"
+    echo 'sleep() { :; }' >> "$fx/repo/tools/batch_lib.sh"
+    run
+    [[ $RC == 5 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && $(cat "$fx/bc/mirror.cursor") == 0 ]] ||
+      fail "basis requeue ($rule): failed report did not stay retryable"
+    rm "$MOCK_SITE/mirror_requeue_fail"; run
+    [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log ]] &&
+      jq -e --arg why "basis changed: $rule" '.seqs == [1] and .reason == $why and .acceptances[0].seq == 1' \
+        "$MOCK_SITE/mirror_requeued.log" >/dev/null || fail "basis requeue ($rule): wrong reason/identity or landed"
+    [[ $(calls mirror_requeue) == 4 ]] || fail "basis requeue ($rule): retry lost or duplicated"
+    # Same bytes with a new acceptance under today's rules must not inherit the old skip.
+    ENV0=$before; : > "$fx/rows"
+    row 1 proofs/new.lean candidate '.seq = 2 | .client_batch_id = "newclaim1-p1"' \
+      '.acceptance.hzSeq = 2 | .acceptance.claim = "newclaim1"'
+    publish; run
+    [[ $RC == 0 && $(landed_files "$before" "$(omain)") == 'proofs/new.lean ' ]] || fail "basis requeue: new acceptance stuck"
+  done
+  # Incomplete landing history cannot justify requeue, even with a proven basis change.
+  setup; row 1 proofs/new.lean candidate; publish
+  printf '\n# changed\n' >> "$fx/seed/tools/lint.py"
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm changed && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  before=$(omain); echo incomplete > "$fx/history-mode"; run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && ! -s $MOCK_SITE/mirror_requeued.log &&
+     ! -s $fx/bc/mirror.skip ]] || fail "basis requeue: incomplete history did not hold"
+  # Reuse the site's exact review gate, including both sources and fail-closed reads.
+  for src in open_review community_review; do
+    for state in flagged malformed unreadable; do
+      setup; row 1 proofs/new.lean candidate; row 2 statements/other.lean statement; publish
+      mkdir -p "$fx/seed/content"
+      if [[ $state == malformed ]]; then echo '{bad' > "$fx/seed/content/$src.json"
+      else echo '{"flagged":{"new":{"reason":"incorrect statement"}}}' > "$fx/seed/content/$src.json"; fi
+      git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm review && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+      before=$(omain)
+      if [[ $state == unreadable ]]; then echo 'review_blob() { return 1; }' >> "$fx/repo/tools/batch_lib.sh"; fi
+      run
+      [[ $RC == 0 && $(landed_files "$before" "$(omain)") == 'statements/other.lean ' &&
+         $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[2]' && ! -s $MOCK_SITE/mirror_requeued.log ]] ||
+        fail "review gate ($src, $state): flagged proof landed or unrelated statement stalled ($RC): $(tail -5 "$fx/err")"
+      if [[ $state == flagged ]]; then grep -q flagged_in_review "$fx/err"
+      else grep -q flags_unknown "$fx/err"; fi || fail "review gate: missing hold reason"
+    done
+  done
+  # Expiry is signed, and invalid/missing dates fail closed too. All requeue with the exact reason.
+  for exp in 1 1797709900000 '"2020-01-01T01:00:00+01:00"' null '"invalid"'; do
+    setup
+    row 1 proofs/expired.lean expired ".expires = $exp" '.expires = 9999999999'
+    row 2 proofs/fresh.lean fresh ".expires = $(( ($(date +%s) + 86400) * 1000 ))"
+    publish
+    run
+    [[ $RC == 0 && $(landed_files "$main0" "$(omain)") == 'proofs/fresh.lean ' &&
+       $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[2]' ]] &&
+      jq -e '.seqs == [1] and .reason == "receipt expired" and .acceptances[0].seq == 1' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+      fail "expiry ($exp): landed expired row or lost fresh row/requeue ($RC): $(tail -5 "$fx/err")"
+  done
+  # Cross the expiry while the final site check runs, without sleeping or changing system time.
+  setup; exp=$(( $(date +%s) + 120 )); realpython=$(command -v python3)
+  row 1 proofs/expired.lean expired ".expires = $exp"; row 2 proofs/fresh.lean fresh; publish
+  cat >> "$fx/repo/tools/batch_lib.sh" <<EOF_CLOCK
+python3() {
+  if [[ \$* == '-I -c import time; print(time.time_ns() // 1000000)' && -f "$fx/expire-now" ]]; then
+    echo $(( exp * 1000 )); return 0
+  fi
+  "$realpython" "\$@"
+}
+EOF_CLOCK
+  touch "$fx/expire-before-push"; run
+  [[ $RC == 0 && -f $fx/expire-now && $(landed_files "$main0" "$(omain)") == 'proofs/fresh.lean ' &&
+     $(jq -c '.seqs' "$MOCK_SITE/mirrored.log") == '[2]' ]] &&
+    jq -e '.seqs == [1] and .reason == "receipt expired"' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+    fail "expiry during final site check: stale plan pushed ($RC): $(tail -6 "$fx/err")"
+  # A fresh workflow must recover a completed landing before basis changes, deletion and expiry.
+  setup; row 1 proofs/landed.lean landed; row 2 proofs/landedtoo.lean unchanged; publish; run; landing=$(omain)
+  [[ $RC == 0 && $landing != "$main0" ]] || fail "recovery fixture did not land"
+  rm -f "$MOCK_SITE/mirrored.done" "$MOCK_SITE/mirrored.log"; rm -rf "$fx/bc"
+  git -C "$fx/seed" fetch -q "file://$fx/origin.git" main && git -C "$fx/seed" reset -q --hard FETCH_HEAD
+  rm "$fx/seed/proofs/landed.lean"; printf '\n# changed\n' >> "$fx/seed/tools/lint.py"
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm 'delete after landing' && git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  before=$(omain); exp=$(( ($(date +%s) + 172800) * 1000 ))
+  cat >> "$fx/repo/tools/batch_lib.sh" <<EOF_CLOCK
+python3() {
+  if [[ \$* == '-I -c import time; print(time.time_ns() // 1000000)' ]]; then echo $exp; return 0; fi
+  "$realpython" "\$@"
+}
+EOF_CLOCK
+  run
+  [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirror_requeued.log && ! -s $fx/bc/mirror.skip ]] &&
+    jq -e --arg sha "$landing" '.seqs == [1,2] and .mirror_sha == $sha and .already == true' "$MOCK_SITE/mirrored.log" >/dev/null ||
+    fail "completed landing: basis/expiry requeued it or original SHA lost ($RC): $(tail -6 "$fx/err")"
+  # OFF remains the first gate, even with an expired row and no keys or workspace.
+  setup; row 1 proofs/off.lean expired '.expires = 1'; publish
+  FLAG=0 ACCEPT_MIRROR_KEYS='' run
+  [[ $RC == 0 && $(omain) == "$main0" && ! -e $MOCK_SITE/requests.log && ! -e $fx/bc ]] || fail "OFF behavior changed"
+  echo "mirror safety flow tests finished ($FAILS failures)"
+}
+
 compare_tests
 compare_flow_tests
 recheck_flow_tests
 batch_recheck_flow_tests
+safety_flow_tests
 if [[ ${1:-} == --offline ]]; then
   (( FAILS == 0 )) || exit 1
   echo 'offline accept_mirror tests passed'; exit 0
@@ -1004,6 +1144,18 @@ m=$(omain)
   [[ $(landed_files "$m^" "$m") == "proofs/K.lean " ]] || fail "race: $(git --git-dir="$fx/origin.git" log --format=%s -3 "$m" | tr '\n' '|') landed $(landed_files "$m^" "$m"): $(tail -8 "$fx/err")"
 grep -q 'receipt 1 (proofs/X.lean): basis_changed, .*content/proposals/X.json' "$fx/err" || fail "race: X not held on the new main"
 
+# A definite unlanded change requeues; identical bytes with unproven provenance must stay pending.
+assert_basis_outcome() {
+  local present=$1 context=$2
+  if [[ $present == new ]]; then
+    [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] &&
+      jq -e '.reason | startswith("basis changed: ")' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
+      fail "$context: changed unlanded row not requeued"
+  else
+    [[ ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirror_requeued.log ]] &&
+      grep -q 'earlier landing unresolved' "$fx/err" || fail "$context: unconfirmed identical bytes requeued/skipped"
+  fi
+}
 # transitive prerequisites: each edit/removal holds both a new file and identical bytes already on main
 for spec in 'proofs/Z.R1.H1.lean:statements/Z.lean:edit' 'proofs/Z.R1.H1.lean:statements/Z.lean:remove' \
             'reductions/Z.R1.H1.R2.lean:statements/Z.lean:edit' 'reductions/Z.R1.H1.R2.lean:statements/Z.lean:remove' \
@@ -1020,7 +1172,7 @@ for spec in 'proofs/Z.R1.H1.lean:statements/Z.lean:edit' 'proofs/Z.R1.H1.lean:st
     base=$(omain); run
     [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "chain ($spec, $present): exit $RC, mirrored or reported"
     grep -q "receipt 1 ($p): basis_changed, .*$pre" "$fx/err" || fail "chain ($spec, $present): not held: $(tail -3 "$fx/err")"
-    [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "chain ($spec, $present): not skipped"
+    assert_basis_outcome "$present" "chain ($spec, $present)"
     grep -q '^::warning title=Accept mirror held' "$fx/out" || fail "chain ($spec, $present): no warning"
   done
 done
@@ -1043,7 +1195,7 @@ for shape in array map; do
     else
       [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "hz1 prereqs ($shape): changed dependency mirrored"
       [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "hz1 prereqs ($shape): changed dependency not skip-listed"
-      [[ $(grep -o 'statements/TestOnly/Sample.lean' "$fx/err" | wc -l) == 1 ]] || fail "hz1 prereqs ($shape): paths not deduplicated/watched"
+      [[ $(grep 'basis_changed,' "$fx/err" | grep -o 'statements/TestOnly/Sample.lean' | wc -l) == 1 ]] || fail "hz1 prereqs ($shape): paths not deduplicated/watched"
     fi
   done
 done
@@ -1064,7 +1216,7 @@ for dep in reductions/build-only.lean reductions/build_only.lean statements/tran
     onmain "extra dependency changed" "$dep=changed"; base=$(omain); run
     [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "signed prereqs ($dep, $present): mirrored/reported"
     grep -q "basis_changed, .*$dep" "$fx/err" || fail "signed prereqs ($dep): missing tree diff"
-    [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "signed prereqs: not skip-listed"
+    assert_basis_outcome "$present" "signed prereqs ($dep, $present)"
   done
 done
 # A collider ADDED after acceptance was never in the signed list. It still changes the watched module.
@@ -1083,7 +1235,7 @@ for spelling in ascii unicode; do
       base=$(omain); LC_ALL=C run
       [[ $RC == 0 && $(omain) == "$base" && ! -s $MOCK_SITE/mirrored.log ]] || fail "added collider ($spelling, $kind, $present): mirrored/reported"
       grep -q "basis_changed, .*$collider" "$fx/err" || fail "added collider ($spelling, $kind, $present): not watched"
-      [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "added collider ($spelling, $kind, $present): not skipped"
+      assert_basis_outcome "$present" "added collider ($spelling, $kind, $present)"
     done
   done
 done
@@ -1112,7 +1264,7 @@ for present in new already; do
     [[ ! -s $fx/bc/mirror.skip ]] || fail "batch collider ($present, $order): provisional change skip-listed"
     # On the next pass the collider really is on main and ancestry proves a watched change.
     run
-    [[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "batch collider ($present, $order): landed change not checked"
+    assert_basis_outcome "$present" "batch collider ($present, $order)"
   done
 done
 # Signed lists cannot hide the structural chain; malformed lists hold instead of being silently dropped.
@@ -1196,12 +1348,10 @@ EOF
 chmod +x "$fx/bin/git"
 PATH="$fx/bin:$PATH" run; rm -rf "${fx:?}/bin"
 [[ $RC == 0 && -s $fx/lost && $(git --git-dir="$fx/origin.git" rev-parse 'main^') == "$(cat "$fx/lost")" ]] || fail "lost push: not recovered ($RC): $(tail -5 "$fx/err")"
-[[ $(jq -c '[.seqs, .mirror_sha, .already]' "$MOCK_SITE/mirrored.log") == "[[2],\"$(cat "$fx/lost")\",false]" ]] || fail "lost push: held row reported: $(cat "$MOCK_SITE/mirrored.log")"
+[[ $(jq -c '[.seqs, .mirror_sha, .already]' "$MOCK_SITE/mirrored.log") == "[[1,2],\"$(cat "$fx/lost")\",false]" ]] || fail "lost push: completed rows not both reported: $(cat "$MOCK_SITE/mirrored.log")"
 grep -q 'is on main (its answer was lost)' "$fx/err" || fail "lost push: recovery path not exercised"
 jq -e --arg live "$(omain)" 'select(.head == $live)' "$fx/history-calls" >/dev/null || fail "lost push: not checked through bounded history API"
-grep -q 'receipt 1 (proofs/X.lean): basis_changed, .*content/proposals/X.json' "$fx/err" || fail "lost push: X not held on fresh LIVE"
-[[ $(cut -f3 "$fx/bc/mirror.skip") == basis_changed ]] || fail "lost push: held row not skipped"
-grep -q '^::warning title=Accept mirror held' "$fx/out" || fail "lost push: no warning"
+[[ ! -s $fx/bc/mirror.skip && ! -s $MOCK_SITE/mirror_requeued.log ]] || fail "lost push: completed landing requeued or skipped"
 
 # --- 5. already on main: reported, no commit; other bytes on main: a conflict, left pending, not retried in the job ---
 setup
