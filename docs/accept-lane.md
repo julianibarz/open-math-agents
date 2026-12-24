@@ -54,7 +54,7 @@ when the index first and last held it, and the facts below) and `main_files`:
   `MAIN_HIST_KEEP` 500 commits by `first_at`). Until a sync carries them, every lane accept is deferred
   `land_stop_unknown`: nothing is credited through the lane, as before r7.
 - `facts.catalogue` (`{dir: tree id or null}`, both folders, sent only when each present entry is a tree) is stored in
-  `main_sync_hist.catalogue` (migration `0022_main_sync_hist_catalogue.sql`, a NO-OP: the Worker's init adds the column;
+  `main_sync_hist.catalogue` (migration `0023_main_sync_hist_catalogue.sql`, a NO-OP: the Worker's init adds the column;
   rows from before read NULL and defer `catalogue_unknown`). The check compares the index's commit only: a catalogue
   change on main that the index has not published yet (up to `MAIN_INDEX_MAX_AGE_MS`) is not seen, and nothing after
   acceptance re-checks it. So, before `OMA_ACCEPT_CREDIT=1` or the accept mirror goes live: (1) the mirror re-checks,

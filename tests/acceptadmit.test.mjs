@@ -219,7 +219,7 @@ test("catalogue: a contract changed or removed between env_commit and the index 
   const E1 = "1".repeat(40), E2 = "2".repeat(40), E3 = "3".repeat(40);
   hist(db, MAIN, 60_000);
   hist(db, E1, 3600_000, { catalogue: `content/proposals=${"a".repeat(40)};content/physics/problems=${"c".repeat(40)}` });   // a physics contract changed since
-  hist(db, E2, 3600_000, { catalogue: null });                // recorded before migration 0022: unknown
+  hist(db, E2, 3600_000, { catalogue: null });                // recorded before migration 0023: unknown
   hist(db, E3, 3600_000);                                     // the same catalogue as MAIN
   const f = async (seq, path, env) => laneFile(seq, path, await k.sign(record(seq, path, { env_commit: env })), { envCommit: env });
   const [[, body]] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [
