@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from tempfile import TemporaryFile
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -20,6 +21,11 @@ sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'tools')]
 import test_writer_publish as fixture
 import test_writer_mirror_r2 as mirror_fixture
 import writer_publish as writer
+
+
+def cleanup_timeout():
+    # Unknown membership (e.g. ps denied by a sandbox) uses the full shared bound.
+    return writer.PREPARE_TERM_GRACE + writer.PREPARE_GROUP_WAIT + 5
 
 
 def own_pool(config_path, ready_path):
@@ -78,7 +84,11 @@ def orphaned_grandchild(ready_path):
                            'else:\n'
                            '    pathlib.Path(sys.argv[1]).write_text(str(pid))\n', ready_path]) as leader:
         leader.wait(timeout=5)
-        assert leader.poll() == 0  # Reap before shutdown, with a live group member.
+        assert leader.poll() == 0  # Observe exit without reaping the PID pin.
+        assert not leader.reaped
+    # macOS getpgid() may report ESRCH for a zombie even though its PID is still
+    # allocated. WNOWAIT in the owning parent proves the leader is unreaped.
+    assert os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT).si_pid == leader.pid
     pgid, killpg = leader.pid, os.killpg
 
     def delayed_group_exit(group, sig):
@@ -91,6 +101,14 @@ def orphaned_grandchild(ready_path):
         return result
 
     os.killpg = delayed_group_exit
+    members = writer._prepare_group_members
+
+    def delayed_members(popen):
+        if ready.with_suffix('.killed').exists() and not ready.with_suffix('.release').exists():
+            return None
+        return members(popen)
+
+    writer._prepare_group_members = delayed_members
     return pgid, int(ready.read_text())
 
 
@@ -110,6 +128,7 @@ def watcher_exit_fixture(slot, ready_path, zombie=False):
             # Model an unreapable orphan zombie without creating one on the host.
 
         os.killpg = zombie_group
+        writer._prepare_group_members = lambda popen: None
     writer._pool_init([slot], owner)
     if zombie:
         with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
@@ -206,7 +225,7 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                 self.assertEqual(child.returncode, -signal.SIGKILL)
                 # _pool_init retains each flock until process exit. This also
                 # works when an OS leaves an exited orphan as an unreaped zombie.
-                self.until(self.slots_free, 5)
+                self.until(self.slots_free, cleanup_timeout())
                 if busy:
                     with self.assertRaises(ProcessLookupError):
                         os.kill(state['child'], 0)
@@ -306,11 +325,12 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
                 return True
-            self.until(released, 5)
+            self.until(released, cleanup_timeout())
         process.join(timeout=5)
         self.assertFalse(process.is_alive())
 
-    def test_reaped_leaders_grandchild_is_killed_and_claim_waits_for_empty_group(self):
+    @unittest.skipUnless(callable(getattr(os, 'waitid', None)), 'requires waitid/WNOWAIT')
+    def test_pinned_leaders_grandchild_is_killed_and_claim_waits_for_empty_group(self):
         pool = self.pool(1)
         self.assertEqual(pool.check(self.main, self.rows[:1]), [True])
         process, = pool.executor._processes.values()
@@ -318,8 +338,7 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         pgid, pid = pool.executor.submit(orphaned_grandchild, str(ready)).result(timeout=10)
         try:
             self.assertEqual(os.getpgid(pid), pgid)
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pgid, 0)  # The leader is already reaped, not merely exited.
+            # orphaned_grandchild verified the leader's WNOWAIT pin in its owner.
             pool.close()
             self.until(lambda: ready.with_suffix('.killed').exists(), 5)
             with (self.root / 'prepare-pool/w0/claim.lock').open('a') as claim:
@@ -339,15 +358,15 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                         os.kill(pid, 0)
                     return True
 
-                self.until(released, 5)
+                self.until(released, cleanup_timeout())
             process.join(timeout=5)
             self.assertFalse(process.is_alive())
         finally:
             ready.with_suffix('.release').touch()
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            # Only the owning worker may signal the pinned group; this test's
+            # saved PGID is unsafe once that worker has reaped the leader.
+            pool.close()
+            process.join(timeout=cleanup_timeout())
             if process.is_alive():
                 process.kill()
             process.join(timeout=5)
@@ -431,7 +450,7 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                     self.assertTrue((slot / '.git').exists())
                 self.assertNotIn('locked', self.git('worktree', 'list', '--porcelain'))
                 pool.close()
-                self.until(self.slots_free, 5)
+                self.until(self.slots_free, cleanup_timeout())
 
     def test_sigkill_during_serial_reset_keeps_claim_until_git_exits(self):
         config, ready = self.root / 'reset.json', self.root / 'reset-ready'
@@ -589,8 +608,9 @@ class PreparePoolRecoveryTest(unittest.TestCase):
             with writer._prepare_processes(claim) as processes:
                 with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
                     child.wait(timeout=5)
-                    with patch.object(os, 'killpg', wraps=os.killpg) as kill_group, \
-                            patch.object(child, 'poll', wraps=child.poll) as reap, \
+                    with patch.object(writer, '_prepare_group_members', return_value=None), \
+                            patch.object(os, 'killpg', side_effect=ProcessLookupError) as kill_group, \
+                            patch.object(child, 'reap', wraps=child.reap) as reap, \
                             patch.object(os, '_exit', side_effect=SystemExit):
                         with self.assertRaises(SystemExit):
                             writer._pool_watch(Mock(recv_bytes=Mock(side_effect=EOFError)), processes)
@@ -607,19 +627,23 @@ class PreparePoolRecoveryTest(unittest.TestCase):
 
                 def group_status(pgid, sig):
                     self.assertEqual(sig, 0, 'a reused group must never receive a signal')
-                    if state == 'empty':
-                        raise ProcessLookupError
 
-                with patch.object(os, 'killpg', side_effect=group_status) as kill_group:
+                def members(popen):
+                    return [(child.pid, child.pid)] + ([(child.pid + 1, child.pid)] if state == 'alive' else [])
+
+                with patch.object(os, 'killpg', side_effect=group_status) as kill_group, \
+                        patch.object(writer, '_prepare_group_members', side_effect=members):
                     with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
                         child.wait(timeout=5)
-                    self.assertIn(child, processes[1])  # Reaped leader, surviving group.
+                    self.assertFalse(child.reaped)
+                    self.assertIn(child, processes[1])
 
                     def poll_owner(interval):
                         nonlocal state
                         if state == 'alive':
                             state = 'empty'
                             return False
+                        self.assertTrue(child.reaped)
                         self.assertIsNone(child.pgid)
                         self.assertNotIn(child, processes[1])
                         state = 'reused'
@@ -644,17 +668,20 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                     with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
                         child.wait(timeout=5)
                         with patch.object(os, 'killpg', side_effect=[ProcessLookupError(), None]) as kill_group:
-                            child.send_signal(sig)
-                            self.assertIsNone(child.pgid)
-                            child.send_signal(sig)  # The OS would now report the reused ID as live.
-                            kill_group.assert_called_once_with(child.pid, 0)
+                            with patch.object(writer, '_prepare_group_members', return_value=None):
+                                child.send_signal(sig)
+                                self.assertTrue(child.group_gone)
+                                self.assertFalse(child.reaped)
+                                child.send_signal(sig)  # The OS would now report the reused ID as live.
+                                kill_group.assert_called_once_with(child.pid, 0)
 
     def test_permission_denied_does_not_forget_group(self):
         with (self.root / 'claim.lock').open('a') as claim:
             with writer._prepare_processes(claim):
                 with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
                     child.wait(timeout=5)
-                    with patch.object(os, 'killpg', side_effect=PermissionError):
+                    with patch.object(writer, '_prepare_group_members', return_value=None), \
+                            patch.object(os, 'killpg', side_effect=PermissionError):
                         self.assertTrue(child.group_exists())
                         with self.assertRaises(PermissionError):
                             child.kill()
@@ -671,9 +698,15 @@ class PreparePoolRecoveryTest(unittest.TestCase):
             elapsed += seconds
 
         children = [Mock(pgid=pgid, group_exists=Mock(return_value=True)) for pgid in (101, 102)]
+        tracked = set(children)
         for child in children:
             child.send_signal.side_effect = lambda sig, child=child: signals.append((child.pgid, sig, elapsed))
-        tracked = set(children)
+
+            def reap(child=child):
+                child.pgid = None
+                tracked.discard(child)
+
+            child.reap.side_effect = reap
         owner = Mock(poll=Mock(return_value=True), recv_bytes=Mock(side_effect=EOFError))
         output = io.StringIO()
         with patch.object(writer.time, 'monotonic', side_effect=lambda: elapsed), \
@@ -689,6 +722,7 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         for child in children:
             self.assertIsNone(child.pgid)
             child.wait.assert_not_called()
+            child.reap.assert_called_once_with()
         self.assertIn('releasing claim', output.getvalue())
 
     def test_open_owner_watcher_does_not_block_interpreter_exit(self):
@@ -737,9 +771,9 @@ class PreparePoolRecoveryTest(unittest.TestCase):
         started = time.monotonic()
         with patch.object(writer, 'PREPARE_TIMEOUT', .1):
             self.assertEqual(pool.check(self.main, self.rows), [True] * 3)
-        process.join(timeout=5)
+        process.join(timeout=cleanup_timeout())
         self.assertFalse(process.is_alive())
-        self.assertLess(time.monotonic() - started, 10)
+        self.assertLess(time.monotonic() - started, cleanup_timeout() + 5)
         with (self.root / 'prepare-pool/w0/claim.lock').open('a') as claim:
             fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertEqual(pool.workers, 0)
@@ -811,6 +845,102 @@ class PreparePoolRecoveryTest(unittest.TestCase):
                 with patch.object(writer, 'check_inputs', return_value=True) as check:
                     self.assertEqual(serial.check(self.main, self.rows[:1]), [True])
                 check.assert_called_once_with(self.repo, self.main, self.rows[0], None, sync=False)
+
+
+class OwnedProcessLifecycleTest(unittest.TestCase):
+    @unittest.skipUnless(callable(getattr(os, 'waitid', None)), 'requires waitid/WNOWAIT')
+    def test_subprocess_apis_observe_exit_without_reaping(self):
+        with TemporaryFile() as claim, writer._prepare_processes(claim) as (_, children), \
+                patch.object(writer, '_prepare_group_members', return_value=None), \
+                patch.object(os, 'killpg', return_value=None):
+            try:
+                for code in (0, 7, -signal.SIGTERM):
+                    with self.subTest(code=code):
+                        script = (f'import sys; sys.exit({code})' if code >= 0 else
+                                  f'import os; os.kill(os.getpid(), {-code})')
+                        result = subprocess.run([sys.executable, '-c', script], capture_output=True, timeout=5)
+                        self.assertEqual(result.returncode, code)
+                        child = next(c for c in children if c.returncode == code)
+                        self.assertEqual(child.poll(), code)
+                        self.assertEqual(child.wait(timeout=0), code)
+                        child._internal_poll()  # Also used by Popen's destructor/cleanup.
+                        child._wait(timeout=0)  # Also used on KeyboardInterrupt.
+                        self.assertFalse(child.reaped)
+                        self.assertEqual(os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT).si_pid,
+                                         child.pid)
+            finally:
+                for child in tuple(children):
+                    self.assertTrue(child.reap())
+                    with self.assertRaises(ChildProcessError):
+                        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+
+    @unittest.skipUnless(callable(getattr(os, 'waitid', None)), 'requires waitid/WNOWAIT')
+    def test_member_exit_and_id_reuse_never_signal_after_reap(self):
+        with TemporaryFile() as claim, writer._prepare_processes(claim) as processes:
+            child = subprocess.Popen([sys.executable, '-c', 'pass'])
+            child.wait(timeout=5)
+            self.assertFalse(child.reaped)
+            elapsed, replacement, events = 0, False, ['leader-exit']
+            reap = child.reap
+
+            def killpg(pgid, sig):
+                self.assertFalse(replacement, 'a signal or probe reached the replacement group')
+                self.assertEqual(pgid, child.pid)
+                self.assertEqual(os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT).si_pid, child.pid)
+                events.append(('killpg', sig))
+                if 'member-exit' not in events:
+                    events.append('member-exit')  # Disappears between probe and signal; no ESRCH.
+
+            def reaped():
+                nonlocal replacement
+                result = reap()
+                self.assertTrue(result)
+                events.append('reap')
+                replacement = True  # The kernel can now allocate this ID again.
+                return result
+
+            def sleep(seconds):
+                nonlocal elapsed
+                elapsed += seconds
+
+            owner = Mock(poll=Mock(return_value=True), recv_bytes=Mock(side_effect=EOFError))
+            try:
+                with patch.object(writer, '_prepare_group_members', return_value=None), \
+                        patch.object(os, 'killpg', side_effect=killpg), \
+                        patch.object(child, 'reap', side_effect=reaped), \
+                        patch.object(writer.time, 'monotonic', side_effect=lambda: elapsed), \
+                        patch.object(writer.time, 'sleep', side_effect=sleep), \
+                        patch.object(os, '_exit', side_effect=SystemExit), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        writer._pool_watch(owner, processes)
+                    child.terminate()
+                    child.kill()
+                    child.send_signal(signal.SIGINT)
+                    self.assertFalse(child.group_exists())
+                self.assertTrue(replacement)
+                self.assertEqual(events[-1], 'reap')
+                self.assertEqual([e[1] for e in events if isinstance(e, tuple) and e[1]],
+                                 [signal.SIGTERM, signal.SIGKILL])
+                self.assertLess(events.index('member-exit'), events.index(('killpg', signal.SIGTERM)))
+                self.assertFalse(processes[1])
+                self.assertIsNone(child.pgid)
+                self.assertAlmostEqual(elapsed, writer.PREPARE_TERM_GRACE + writer.PREPARE_GROUP_WAIT)
+            finally:
+                reap()
+
+    def test_without_waitid_never_signals_a_reaped_group(self):
+        with patch.object(os, 'waitid', None, create=True), TemporaryFile() as claim, \
+                writer._prepare_processes(claim) as (_, children):
+            with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
+                self.assertEqual(child.wait(timeout=5), 0)
+                self.assertTrue(child.reaped)
+                with patch.object(os, 'killpg') as killpg:
+                    child.terminate()
+                    child.kill()
+                    self.assertFalse(child.group_exists())
+                    killpg.assert_not_called()
+                self.assertIsNone(child.pgid)
+                self.assertNotIn(child, children)
 
 
 class MirrorFetchWaitTest(unittest.TestCase):

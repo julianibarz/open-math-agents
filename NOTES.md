@@ -375,3 +375,53 @@ Tests ran offline with `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=file`:
 Not run: 74 PostgreSQL-dependent tests were skipped; five HTTPS-server tests were excluded by the offline runner. No network or dependency installation.
 
 Open questions: none. Any resulting `[infra]` PR requires a maintainer/manual merge; no PR was created.
+
+---
+
+PGID-reuse fix, based on `6f8bc1b1428`; changes are uncommitted on the existing
+`claude/tenx-publisher-on-fixes` branch (the brief names `claude/tenx-publisher-mirror`).
+
+Files changed:
+
+- `tools/writer_publish.py:1942`: owned subprocesses observe exit with
+  `waitid(P_PID, pid, WEXITED | WNOWAIT | WNOHANG)`. Public and internal poll/wait
+  paths preserve the unreaped leader, while returning ordinary exit/signal statuses.
+  The leader pins the PGID through every group probe and signal; final reaping,
+  PGID removal, and claim release occur in that order. The reset timeout uses the
+  owned signal method. ESRCH stops further group signals; EPERM retains the pin.
+- `tools/writer_publish.py:1921`: inspect PID/PGID membership with an untracked `ps`
+  child so a zombie-only leader can be retired without stalling ordinary work.
+  Unknown membership retains the pin through the shared 0.5-second TERM grace and
+  30-second post-KILL deadline. Cleanup tolerates denied signals without abandoning
+  the watcher. Without `os.waitid`, legacy exit observation reaps normally, then
+  permanently disables group signalling; descendant cleanup after that reap is
+  deliberately unavailable on that fallback platform.
+- `tests/test_writer_prepare_pool.py:878`: regression simulates leader exit, member
+  exit between probe and signal, and replacement allocation at reap. Every `killpg`
+  call verifies the leader remains waitable with WNOWAIT; no signal or probe reaches
+  the replacement. Coverage also checks subprocess APIs, exit statuses, fallback,
+  ESRCH, claim ordering, and the shared deadline. Integration waits allow the
+  documented deadline when membership inspection is unavailable. The real-grandchild
+  fixture verifies its zombie pin with WNOWAIT (macOS getpgid can report ESRCH).
+- `NOTES.md`: this entry, appended as requested by the brief's final instruction.
+
+Switch/default: no new switch; behavior remains behind `OMA_PUBLISHER_MIRROR=1`,
+OFF when unset or `0`.
+
+Final offline validation used worktree-local temporary directories,
+`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=file`, and disabled database fixtures:
+
+- `python3 -B -I tests/test_writer_prepare_pool.py`: **40 passed**, 285.702 seconds.
+- `python3 -B -I tests/run_publisher_offline.py`: **209 passed, 74 skipped**
+  (**283 total**), 503.085 seconds; **five HTTPS-server tests excluded**.
+- Five focused lifecycle/deadline tests and seven simulated membership-probe cases:
+  **passed**. Python AST syntax checks and `git diff --check`: **passed**.
+
+Not run: PostgreSQL integration (74 skips), the five HTTPS-server tests, Linux
+runtime validation, or a successful native `ps` census (the sandbox denies `ps`).
+The denied-membership path ran in the real worker tests; census parsing, timeout,
+and failure behavior were checked with mocks. Temporary test files were removed.
+
+Open questions: no remaining implementation questions; native census/Linux
+validation remains outside this sandbox. No network access, dependency installation,
+commit, push, or PR creation. Any eventual `[infra]` PR requires maintainer/manual merge.

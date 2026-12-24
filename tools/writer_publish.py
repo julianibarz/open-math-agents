@@ -1885,7 +1885,9 @@ def sync_worktree(path, main):
                 result = process.wait(timeout=SWITCH_SECONDS)
             except subprocess.TimeoutExpired:
                 try:
-                    if process.poll() is None:
+                    if hasattr(process, 'group_exists'):
+                        process.kill()  # OwnedProcess serializes signalling with its final reap.
+                    elif process.poll() is None:
                         os.killpg(process.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
@@ -1916,10 +1918,32 @@ _WORKTREE_CLAIM = None
 _WORKTREE_PROCESSES = None
 
 
+def _prepare_group_members(popen):
+    # killpg(0) may include our pinned zombie leader. Inspect only IDs, using
+    # the original Popen so this bookkeeping child never joins the registry.
+    try:
+        with popen(['ps', '-A', '-o', 'pid=,pgid='], stdout=subprocess.PIPE,
+                   stderr=subprocess.DEVNULL) as probe:
+            try:
+                output, _ = probe.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                probe.kill()
+                probe.wait()
+                return None
+            if probe.returncode:
+                return None
+        members = [tuple(map(int, line.split())) for line in output.splitlines()]
+        return members if members and all(len(row) == 2 for row in members) else None
+    except (OSError, ValueError):
+        return None  # Unknown membership must retain the pin until the bound.
+
+
 @contextmanager
 def _prepare_processes(claim):
     """In a spawned pool worker only, keep claims in children and fence shutdown."""
     original, gate, children = subprocess.Popen, threading.RLock(), set()
+    can_waitid = callable(getattr(os, 'waitid', None)) and all(
+        hasattr(os, name) for name in ('P_PID', 'WEXITED', 'WNOWAIT', 'WNOHANG'))
 
     class OwnedProcess(original):
         def __init__(self, *args, **kwargs):
@@ -1928,41 +1952,103 @@ def _prepare_processes(claim):
                 kwargs['start_new_session'] = True
                 super().__init__(*args, **kwargs)
                 self.pgid = self.pid  # start_new_session makes the child its group leader.
+                self.reaped = False
+                self.group_gone = False
                 children.add(self)
+
+        def _internal_poll(self, _deadstate=None, **kwargs):
+            with gate:
+                if self.returncode is None:
+                    if can_waitid:
+                        try:
+                            status = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                        except ChildProcessError:
+                            # E.g. SIGCHLD ignored: there is no longer a PID pin.
+                            self.returncode = 0
+                            self.reaped = True
+                        else:
+                            if status is not None and status.si_pid:
+                                self.returncode = (status.si_status if status.si_code == os.CLD_EXITED
+                                                   else -status.si_status)
+                    else:
+                        # Without WNOWAIT retain legacy exit observation, but
+                        # abandon descendant signalling as soon as it reaps.
+                        super()._internal_poll(_deadstate=_deadstate, **kwargs)
+                        self.reaped = self.returncode is not None
+                if self.reaped:
+                    self.pgid = None
+                    children.discard(self)
+                return self.returncode
+
+        def _wait(self, timeout):
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                result = self._internal_poll()
+                if result is not None:
+                    return result
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                # Never hold gate while waiting: the owner watcher must be able
+                # to terminate a stuck child. Popen's KeyboardInterrupt path
+                # also calls this override rather than reaping through waitpid.
+                time.sleep(.01 if remaining is None else min(.01, remaining))
+
+        def reap(self):
+            with gate:
+                # Invariant: an unreaped leader pins both PID and PGID through
+                # every probe/signal. Only group completion or the final cleanup
+                # deadline permits reaping; no killpg (even signal 0) follows it.
+                # returncode is the WNOWAIT observation, not proof of a reap.
+                if not self.reaped:
+                    self.returncode = None
+                    super()._internal_poll()
+                    if self.returncode is None:
+                        return False
+                    self.reaped = True
+                self.pgid = None
+                children.discard(self)
+                return True
 
         def send_signal(self, sig):
             with gate:
-                if not self.group_exists():
+                if not self.group_exists(inspect_members=False):
                     return
                 try:
                     os.killpg(self.pgid, sig)
                 except ProcessLookupError:
-                    self.pgid = None
+                    self.group_gone = True
 
-        def group_exists(self):
+        def group_exists(self, *, inspect_members=True):
             with gate:
-                # A PGID is valid only while its group is non-empty: the kernel
-                # cannot reuse an ID still used as a PGID. Poll in the watcher
-                # and before every signal; the first ESRCH permanently forgets
-                # the ID, so a later reuse can never revive this handle.
-                if self.pgid is None:
+                if self.reaped or self.group_gone or self.pgid is None:
                     return False
+                if inspect_members and can_waitid and self.returncode is not None:
+                    members = _prepare_group_members(original)
+                    if members is not None and (self.pid, self.pgid) in members and not any(
+                            pgid == self.pgid and pid != self.pid for pid, pgid in members):
+                        self.group_gone = True
+                        return False
                 try:
                     os.killpg(self.pgid, 0)
                 except ProcessLookupError:
-                    self.pgid = None
+                    self.group_gone = True  # Never revive a group after ESRCH.
                     return False
                 except PermissionError:
-                    pass  # EPERM is not evidence that the group disappeared.
+                    return True  # EPERM is not evidence that the group disappeared.
                 return True
+
+        def finish_group(self):
+            with gate:
+                self._internal_poll()
+                if not self.group_exists():
+                    self.reap()
 
         def __exit__(self, *args):
             try:
                 return super().__exit__(*args)
             finally:
-                with gate:
-                    if not self.group_exists():
-                        children.discard(self)
+                self.finish_group()
 
     subprocess.Popen = OwnedProcess
     try:
@@ -1977,28 +2063,31 @@ def _pool_watch(owner, processes):
     # the write end out of workers; no Linux-only parent-death signal is needed.
     gate, children = processes
 
-    def poll_groups():
+    def poll_groups(deadline=None):
         for child in tuple(children):
-            child.poll()  # Reap leaders without an unbounded wait().
-            if not child.group_exists():
-                children.discard(child)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            child.finish_group()
 
     try:
         while True:
-            with gate:
-                poll_groups()
             if owner.poll(.05):
                 owner.recv_bytes()
                 break
+            with gate:
+                poll_groups()
     except (EOFError, OSError):
         pass
     with gate:  # No new child can race shutdown or the claim's release.
         for sig, seconds in ((signal.SIGTERM, PREPARE_TERM_GRACE), (signal.SIGKILL, PREPARE_GROUP_WAIT)):
-            for child in children:
-                child.send_signal(sig)
+            for child in tuple(children):
+                try:
+                    child.send_signal(sig)
+                except PermissionError:
+                    pass  # Retain the pin and the bound even if signalling is denied.
             deadline = time.monotonic() + seconds
             while children:
-                poll_groups()
+                poll_groups(deadline)
                 remaining = deadline - time.monotonic()
                 if not children or remaining <= 0:
                     break
@@ -2011,9 +2100,8 @@ def _pool_watch(owner, processes):
             print(f'durable writer: ERROR: prepare groups {[child.pgid for child in children]} '
                   f'still observable {PREPARE_GROUP_WAIT}s after SIGKILL; '
                   'forgetting PGIDs and releasing claim', file=sys.stderr, flush=True)
-            for child in children:
-                child.pgid = None
-            children.clear()
+            for child in tuple(children):
+                child.reap()
         os._exit(0)  # Release the claim, even if the main thread is stuck.
 
 
