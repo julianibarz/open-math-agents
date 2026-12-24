@@ -62,8 +62,8 @@
 # GITHUB_API_URL (https://api.github.com),
 # BATCH_PUSH_GAP, BATCH_PUSH_STAMP, SITE_LAND_YIELD_CAP.
 # Kill switch: the site's mirror actions refusing (OMA_ACCEPT_KILL or the D1 kill row: HTTP 409 accept_killed;
-# OMA_ACCEPT_CREDIT off: HTTP 409 accept_credit_off; also taken: 403/423 with such an error, and any 404) stop the run at
-# once, nothing pushed; checked again right before every push.
+# no submissions binding: HTTP 409 accept_credit_off; also taken: 403/423 with such an error, and any 404) stop the run
+# at once, nothing pushed; checked again right before every push. OMA_ACCEPT_CREDIT off still allows draining.
 # Mirror lag: accepted_at (the row's acceptedAt) -> on main, logged per report (min, median, max) and sent with it.
 # Already-proved hits are never landed: mirror_requeue returns their exact acceptance to the queue.
 # Intra-batch losers stay pending until a subsequent exact-parent check sees the winner on main.

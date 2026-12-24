@@ -38,6 +38,66 @@ credit is not clawed back or awarded again on a later acceptance/landing.
 The other team must decide whether a different policy is wanted; this port adds none of the
 credit-final-at-mirror changes.
 
+## Turning it off
+
+1. Set the Worker variable `OMA_ACCEPT_CREDIT=0` and apply the deployment configuration. This stops new live
+   acceptances; `OMA_ACCEPT_SHADOW=1`, if retained, only records shadow decisions. Do not set `OMA_ACCEPT_KILL`
+   or the D1 `accept_kill` row for a normal drain: either still blocks mirror actions and acceptance payments.
+2. Keep the repository variable `SITE_ACCEPT_MIRROR=1` until `mirror_pending` is zero. Continue the mirror lane,
+   or trigger it with `gh workflow run batch-pr.yml --ref main -f lane=mirror`. With acceptance credit off,
+   `mirror_pending`, `mirrored` and `mirror_requeue` still work, even with `OMA_ACCEPT_SHADOW=0`.
+   Existing accepted rows remain payable through `owed` and `/api/verdict`, including after mirroring.
+3. Once the pending count is zero, set `SITE_ACCEPT_MIRROR=0` (for example,
+   `gh variable set SITE_ACCEPT_MIRROR --body 0`).
+
+Watch the count in the `oma-submissions` D1 database:
+
+```sql
+SELECT COUNT(*) AS mirror_pending FROM sub_accept WHERE mirror_state = 'pending';
+```
+
+The equivalent empty-work check is `POST https://lefttosolve.com/api/queue` with
+`{"action":"mirror_pending","after":0,"limit":1,"oidc":"<batch-pr.yml OIDC token>"}`.
+Drain is complete only when `files` is empty **and** `more` is `false`; `more=true` with an empty page is not drained.
+Use a fresh token with audience `lefttosolve.com` from `batch-pr.yml` on `main`; an accept-lane key cannot do this.
+In that workflow's shell (`id-token: write`), this helper obtains a fresh token for each request:
+
+```bash
+queue() {
+  local oidc
+  oidc=$(curl -fsS --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+    "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=lefttosolve.com" | jq -er '.value') || return 1
+  SITE_OIDC="$oidc" jq -c '. + {oidc: env.SITE_OIDC}' <<< "$1" |
+    curl -fsS --max-time 60 -H 'Content-Type: application/json' --data-binary @- \
+      https://lefttosolve.com/api/queue
+}
+queue '{"action":"mirror_pending","after":0,"limit":1}'
+```
+
+Alternatively, after step 1, return the leftovers to normal GitHub lanes with `mirror_requeue` instead of mirroring
+them. Accepted rows are not claimable by lanes until requeued; disabling the flag alone never requeues them.
+Run this in the same authenticated shell, using the helper above. It echoes the exact acceptance identities and
+restarts at `after:0` after each batch; reports are idempotent and cannot requeue a completed mirror:
+
+```bash
+while :; do
+  page=$(queue '{"action":"mirror_pending","after":0,"limit":200}') || exit 1
+  jq -e '.ok == true' <<< "$page" >/dev/null || exit 1
+  if jq -e '.files | length == 0' <<< "$page" >/dev/null; then
+    jq -e '.more == false' <<< "$page" >/dev/null || { echo 'Pending bodies unavailable; not drained' >&2; exit 1; }
+    break
+  fi
+  report=$(jq -c '{action:"mirror_requeue", seqs:[.files[].seq], acceptances:[.files[].acceptance],
+    reason:"acceptance credit disabled"}' <<< "$page") || exit 1
+  queue "$report" | jq -e '.ok == true' >/dev/null || exit 1
+done
+```
+
+Confirm the SQL count is zero, then perform step 3. Requeued rows become claimable by normal GitHub lanes;
+their retained unpaid credit is not swept while queued or rejected, but is payable on a later acceptance/landing.
+Already-granted points never drop: disabling, mirroring, requeueing and later rejection do not revoke them.
+The retained credit also prevents a second award to another receipt on the same path.
+
 ## Known issues
 
 From the ON-fix r2 reviews (fresh Codex LGTM, Neon LGTM; no content, wrong-skip or OFF P1):
@@ -119,7 +179,7 @@ Only matching `accepted`/`pending` rows change. Authentication is identical to `
 
 - `accept_killed` when `OMA_ACCEPT_KILL` is `1` or the D1 kill row (`sub_meta 'accept_kill'`, set by a re-check
   mismatch) is present;
-- `accept_credit_off` when `OMA_ACCEPT_CREDIT` (or `OMA_ACCEPT_SHADOW`) is not `1`.
+- `accept_credit_off` when the submissions binding is unavailable. Turning acceptance credit off alone allows draining.
 
 The tool also treats HTTP 403 or 423 with any of these errors as a refusal (for older or future sites):
 
