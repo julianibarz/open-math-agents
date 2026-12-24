@@ -1,4 +1,4 @@
--- Rollback of 041_credit_awards.sql. PENDING REVIEW, NOT APPLIED. Idempotent. Exports the award log to a file, then
+-- Rollback of 058_credit_awards.sql. PENDING REVIEW, NOT APPLIED. Idempotent. Exports the award log to a file, then
 -- drops the log's triggers and functions and the log itself (it holds no award: the awards stay in oma_solutions,
 -- oma_reductions, oma_events, untouched), all in ONE transaction that first locks out every writer, so no award event
 -- can land after the export and be lost with the drop.
@@ -10,10 +10,10 @@
 -- !!! a command, no '(' it would read as \g options, no backslash or quote).
 -- !!! Run it with psql:
 -- !!!   psql -X -1 -v ON_ERROR_STOP=1 -v confirm_exported=1 -v export_file=awards_log_YYYYMMDD.csv \
--- !!!        -f supabase/pending-review/041_credit_awards_rollback.sql
+-- !!!        -f supabase/pending-review/058_credit_awards_rollback.sql
 -- !!! then keep the file (check: its line count is the row count printed, plus the header).
 -- It refuses (exit 3, drops nothing) unless confirm_exported is exactly 1 and export_file is as above, and unless it
--- runs as one transaction (-1; checked like 041) in READ COMMITTED (forced and checked like 041: the COPY and the
+-- runs as one transaction (-1; checked like 058) in READ COMMITTED (forced and checked like 058: the COPY and the
 -- count then take their snapshot after the locks, so an award committed while the lock waited is exported, not
 -- dropped unseen). psql only: any other client fails on the backslash lines and drops nothing.
 --
@@ -24,7 +24,7 @@
 --   2. COPY of the whole log to export_file; the copied row count must equal count(*) (the log cannot change: locked).
 --   3. drop trigger, drop function, drop table. COMMIT releases everything.
 -- (A run after the log is gone skips the lock and the export and drops what is left: idempotent.)
--- Run 042_credit_check_role_rollback.sql first (the policy of oma_credit_check lives on the log).
+-- Run 059_credit_check_role_rollback.sql first (the policy of oma_credit_check lives on the log).
 
 \set ON_ERROR_STOP on
 set transaction isolation level read committed;   -- (first, before any query takes a snapshot)
@@ -33,10 +33,10 @@ set local oma.single_transaction = 'on';
 do $$
 begin
   if coalesce(pg_catalog.current_setting('oma.single_transaction', true), '') operator(pg_catalog.<>) 'on' then
-    raise exception '041 rollback must run as one transaction: psql -X -1 -v ON_ERROR_STOP=1 -v confirm_exported=1 -v export_file=<new file> -f supabase/pending-review/041_credit_awards_rollback.sql';
+    raise exception '058 rollback must run as one transaction: psql -X -1 -v ON_ERROR_STOP=1 -v confirm_exported=1 -v export_file=<new file> -f supabase/pending-review/058_credit_awards_rollback.sql';
   end if;
   if pg_catalog.current_setting('transaction_isolation') operator(pg_catalog.<>) 'read committed' then
-    raise exception '041 rollback must run in READ COMMITTED (each statement then sees every write committed before its locks): run the file alone, nothing before it in the transaction';
+    raise exception '058 rollback must run in READ COMMITTED (each statement then sees every write committed before its locks): run the file alone, nothing before it in the transaction';
   end if;
 end $$;
 
@@ -52,7 +52,7 @@ select :'confirm_exported' operator(pg_catalog.=) '1' and not :export_file_exist
 \endif
 \if :rollback_confirmed
 \else
-\echo '041 rollback refused: run it with -v confirm_exported=1 -v export_file=<new file: only A-Za-z0-9._/- , no leading -, must not exist> (it exports the log there first; see the header)'
+\echo '058 rollback refused: run it with -v confirm_exported=1 -v export_file=<new file: only A-Za-z0-9._/- , no leading -, must not exist> (it exports the log there first; see the header)'
 select 1/0 as refused_export_the_award_log_first;
 \quit
 \endif
@@ -65,9 +65,9 @@ copy (select * from public.oma_credit_awards order by id) to stdout with (format
 select :ROW_COUNT::bigint operator(pg_catalog.=) (select pg_catalog.count(*) from public.oma_credit_awards) as award_log_exported,
        :ROW_COUNT::bigint as award_log_rows \gset
 \if :award_log_exported
-\echo '041 rollback: exported' :award_log_rows 'award log rows to' :export_file
+\echo '058 rollback: exported' :award_log_rows 'award log rows to' :export_file
 \else
-\echo '041 rollback refused: the export did not copy every row of the log; nothing dropped'
+\echo '058 rollback refused: the export did not copy every row of the log; nothing dropped'
 select 1/0 as refused_export_incomplete;
 \quit
 \endif

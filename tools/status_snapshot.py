@@ -52,7 +52,7 @@ GH_API = "https://api.github.com"
 PR_INGEST = "pr-ingest.yml"
 LOG_MAX = 64 * 1024 * 1024
 # the award log's counts (credit store, READ ONLY): new awards of the last hour, and whether this role sees ANY row
-# (041 backfills every award: an empty read is RLS without a SELECT policy for this role, or 041 not applied)
+# (058 backfills every award: an empty read is RLS without a SELECT policy for this role, or 058 not applied)
 # (full_view: this login sees every row of the log, credit_check's AWARD_LOG_FULL_VIEW; false: red, award_log_incomplete)
 AWARD_STATS_SQL = """SET TRANSACTION READ ONLY;
 SELECT json_build_object(
@@ -359,7 +359,7 @@ def credit_snapshot(now, since_arg, read_expected=None, read_aw=None, read_stats
         snap["awards_last_hour"] = last_hour
         if not any_row:   # (every receipt would read "no award": no count is given, only the error)
             log_empty = True
-            note("award_log_empty", "the award log reads empty (no SELECT policy for this role, or 041 not applied)")
+            note("award_log_empty", "the award log reads empty (no SELECT policy for this role, or 058 not applied)")
         elif not full:
             snap["awards_last_hour"] = None   # (a partial view undercounts)
             note("award_log_incomplete", "this login does not see every row of the award log")

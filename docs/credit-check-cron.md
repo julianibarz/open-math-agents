@@ -8,7 +8,7 @@ an optional `since`). It writes the two snapshots `GET /api/ledger-status` passe
 
 - **credit** — `tools/credit_check.py`'s own check (its `D1_SQL`, `awards_sql`, `load_awards`, `run_check`, imported,
   not changed) over `[since, now)`. D1 is read through the Cloudflare D1 HTTP API, and the award log
-  (`public.oma_credit_awards`, 041) through `psql -1` in a `READ ONLY` transaction. "Bad" is the reviewers' definition:
+  (`public.oma_credit_awards`, 058) through `psql -1` in a `READ ONLY` transaction. "Bad" is the reviewers' definition:
   per receipt exactly one `new` award with its `receipt_seq`, and per path exactly one. A missing award counts only
   once the landing and the credit are no longer pending (`queued`/`claimed`, or landed/accepted with the credit not yet
   `ok`/`refused`, for example `owed` until the site lane's claim closes). Pending rows are not bad. **Red** means a bad
@@ -45,7 +45,7 @@ Cloudflare message can quote a DSN, a host, a user or a token: `pg_error` keeps 
 | --- | --- |
 | `since_invalid` | `since` is not an ISO UTC time |
 | `award_stats_unreadable` | the award counts read failed or came back off shape |
-| `award_log_empty` | the award log reads no row at all (no SELECT policy for this login, or 041 not applied) |
+| `award_log_empty` | the award log reads no row at all (no SELECT policy for this login, or 058 not applied) |
 | `award_log_unreadable` | the award log read failed, or a row of it cannot be read |
 | `award_log_unmarked` | the export has no marker row (not the award log, or cut before its marker) |
 | `award_log_incomplete` | the marker's `log_rows` differs from the rows received, the marker is not last or not alone, or this login does not see every row (`log_full_view` false: RLS without a full `USING (true)` SELECT policy for it, or a restrictive policy) |

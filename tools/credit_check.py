@@ -32,7 +32,7 @@ The check (Julian's SQL, CHECK_SQL below; real_credits = those award rows, NOTHI
   only (the receipt landing the normal way gives the award it would have had at acceptance): a would-credit receipt
   that never got its award (rejected, refused later, still owed) can never pass; before the a4ebb677 review a made-up
   "would-credit" award filled the gap, which hid exactly the cases the window must show.
-  The awards come from the award log (supabase/pending-review/041_credit_awards.sql: public.oma_credit_awards,
+  The awards come from the award log (supabase/pending-review/058_credit_awards.sql: public.oma_credit_awards,
   append-only, one row per award event, a skipped double included). Without it (awards-sql --from tables: the current
   rows of oma_solutions, oma_reductions, oma_events) a double reduction and a withdrawn award cannot be seen, so the
   result never passes (exit 3).
@@ -322,7 +322,7 @@ AWARD_LOG_FULL_VIEW = f"""(SELECT c.relkind IN ('r', 'p') AND (
 
 def awards_sql(paths, source="log"):
     """One read-only SELECT over the credit store's award rows, for the problems of these paths (Supabase Postgres).
-    source 'log': the award log (041_credit_awards.sql), every award event, a skipped double and a withdrawn award
+    source 'log': the award log (058_credit_awards.sql), every award event, a skipped double and a withdrawn award
     included, plus one marker row (source 'origin', problem_id 'log') saying the export came from the log. 'tables': the
     award tables' current rows (no marker: such a result never passes).
     The log's marker row is the LAST row (ordered last, whatever the collation) and carries log_rows (the award rows this
@@ -498,7 +498,7 @@ def main(argv=None):
             p.add_argument("--d1-sqlite")
         if name == "awards-sql":
             p.add_argument("--from", dest="source", choices=["log", "tables"], default="log",
-                           help="log: the award log (041_credit_awards.sql); tables: the award tables (never passes)")
+                           help="log: the award log (058_credit_awards.sql); tables: the award tables (never passes)")
         if name == "check":
             p.add_argument("--mode", choices=["live", "shadow"], required=True)
             p.add_argument("--awards", required=True, help="the awards-sql result: CSV with a header, or a JSON array")
@@ -538,7 +538,7 @@ def _run(a):
     n_p = len(rows) - n_r
     empty = n_r == 0
     verdict = ("NOT credited exactly once" if bad else "NOT settled: pending rows (run again later)" if pend
-               else "NOT proven: the awards are not from the award log (041_credit_awards.sql)" if not from_log
+               else "NOT proven: the awards are not from the award log (058_credit_awards.sql)" if not from_log
                else "NOT proven: no expected receipt in the window" if empty else "clean")
     print(f"credit_check ({a.mode}, since {a.since}): {n_r} receipt rows, {n_p} path rows, {len(bad)} bad, {len(pend)} pending,"
           f" award log {'yes' if from_log else 'NO'}: {verdict}", file=sys.stderr)

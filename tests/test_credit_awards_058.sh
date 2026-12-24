@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# supabase/pending-review/041_credit_awards.sql (the award log) and 042_credit_check_role.sql (the credit-check cron's
+# supabase/pending-review/058_credit_awards.sql (the award log) and 059_credit_check_role.sql (the credit-check cron's
 # read-only login) on a PostgreSQL 16 built from supabase/migrations 001, 004 and 035 (isolated database from the PG*
 # environment, created and dropped here; the role oma_credit_check is a cluster role: refused if it exists already,
 # dropped at the end). Adapted from tests/test_credit_awards_migration.sh (claude/live-reserve-r3 b7ec669).
-# 041: applied twice (the same state, the backfill once); every award call is logged once per (source, problem, link),
+# 058: applied twice (the same state, the backfill once); every award call is logged once per (source, problem, link),
 # the second registration of a reduction that oma_reductions skips (on conflict (id) do nothing) included; an award
 # later set to 'rejected' stays in the log; a '#closed' parent credit is source 'closed'; the log refuses update,
 # delete and truncate (the owner too, also a no-row "where false"); its functions pin search_path and nobody but the
 # owner can execute them; they refuse to run as the trigger of any other table (no forged log row, no caller code run
 # as the owner through a pg_temp type); its lock modes are measured with pg_locks (readers run on, writers wait).
-# 042: applied twice; oma_credit_check can SELECT the log (every row) and nothing else, cannot write it, and
+# 059: applied twice; oma_credit_check can SELECT the log (every row) and nothing else, cannot write it, and
 # tools/credit_check.py's AWARD_LOG_FULL_VIEW is true for it; the cron's awards export read as it is complete; a role
 # made beforehand with anything extra (a grant, an owned object, CREATE, a default privilege) is refused.
 # Every file refuses to run outside one transaction (no -1) and forces READ COMMITTED (refused after a query under
-# REPEATABLE READ; under a REPEATABLE READ default an award committed while 041 or its rollback waits for its lock is
-# backfilled / exported); 042 also refuses what the role could reach through PUBLIC. Rollbacks: 041's refuses unless confirm_exported is
+# REPEATABLE READ; under a REPEATABLE READ default an award committed while 058 or its rollback waits for its lock is
+# backfilled / exported); 059 also refuses what the role could reach through PUBLIC. Rollbacks: 058's refuses unless confirm_exported is
 # exactly 1 and export_file is set; it exports the log itself under locks that stop every writer (a writer that holds
-# a lock makes it time out and keep the log; a writer arriving during it waits and lands after); 042's then 041's
+# a lock makes it time out and keep the log; a writer arriving during it waits and lands after); 059's then 058's
 # (twice each) drop the role, the log and its triggers, and keep every award.
-# Run: PGHOST=... PGPORT=... PGUSER=<superuser> bash tests/test_credit_awards_041.sh
-#  With OMA_TEST_OWNER=<name>, the migrations, 041, 042 and the rollbacks run as a new NON-superuser role of that name
+# Run: PGHOST=... PGPORT=... PGUSER=<superuser> bash tests/test_credit_awards_058.sh
+#  With OMA_TEST_OWNER=<name>, the migrations, 058, 059 and the rollbacks run as a new NON-superuser role of that name
 #  (LOGIN CREATEROLE, owner of the test database, Supabase-like default privileges to anon, authenticated and
 #  service_role), as Supabase's postgres; the role is created here (refused if it exists) and dropped at the end.
 set -euo pipefail
@@ -97,42 +97,42 @@ q -c "insert into oma_solutions (problem_id, handle, pr_url, verdict) values ('o
       insert into oma_solutions (problem_id, handle, pr_url, verdict) values ('gone', 'h1', '$REPO/pull/2', 'rejected');
       select oma_register_reduction('old.R1', 'old', 'h1', '$REPO/pull/3', 'M', '[\"a\", \"b\"]'::json, 2);" >/dev/null
 # outside one transaction (no -1): refused, exit 3, nothing applied
-rc=0; q -f "$dir/041_credit_awards.sql" > "$tmp/out" 2>&1 || rc=$?
-[[ $rc == 3 && $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "041 without -1: rc $rc"
-grep -q "041 must run as one transaction" "$tmp/out" || fail "041 without -1: $(cat "$tmp/out")"
-rc=0; psql -XAtq "${ownu[@]}" -d "$db" -f "$dir/041_credit_awards.sql" > "$tmp/out" 2>&1 || rc=$?   # (no ON_ERROR_STOP given)
-[[ $rc == 3 && $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "041 without -1 or ON_ERROR_STOP: rc $rc"
-echo "ok: 041 refuses outside one transaction (no -1; also without ON_ERROR_STOP): exit 3, nothing applied"
+rc=0; q -f "$dir/058_credit_awards.sql" > "$tmp/out" 2>&1 || rc=$?
+[[ $rc == 3 && $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "058 without -1: rc $rc"
+grep -q "058 must run as one transaction" "$tmp/out" || fail "058 without -1: $(cat "$tmp/out")"
+rc=0; psql -XAtq "${ownu[@]}" -d "$db" -f "$dir/058_credit_awards.sql" > "$tmp/out" 2>&1 || rc=$?   # (no ON_ERROR_STOP given)
+[[ $rc == 3 && $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "058 without -1 or ON_ERROR_STOP: rc $rc"
+echo "ok: 058 refuses outside one transaction (no -1; also without ON_ERROR_STOP): exit 3, nothing applied"
 # a query before the file in its transaction (snapshot taken): it cannot switch to READ COMMITTED: refused, exit 3
 for lvl in "repeatable\\ read" serializable; do
-  rc=0; PGOPTIONS="$PGOPTIONS -c default_transaction_isolation=$lvl" q -1 -c "select 1" -f "$dir/041_credit_awards.sql" > "$tmp/out" 2>&1 || rc=$?
-  [[ $rc == 3 && $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "041 after a query under $lvl: rc $rc"
-  grep -q "SET TRANSACTION ISOLATION LEVEL must be called before any query" "$tmp/out" || fail "041 under $lvl: $(cat "$tmp/out")"
+  rc=0; PGOPTIONS="$PGOPTIONS -c default_transaction_isolation=$lvl" q -1 -c "select 1" -f "$dir/058_credit_awards.sql" > "$tmp/out" 2>&1 || rc=$?
+  [[ $rc == 3 && $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "058 after a query under $lvl: rc $rc"
+  grep -q "SET TRANSACTION ISOLATION LEVEL must be called before any query" "$tmp/out" || fail "058 under $lvl: $(cat "$tmp/out")"
 done
-echo "ok: 041 refuses (exit 3, nothing applied) when a query ran before it in the transaction under a REPEATABLE READ or SERIALIZABLE default (it cannot force READ COMMITTED)"
+echo "ok: 058 refuses (exit 3, nothing applied) when a query ran before it in the transaction under a REPEATABLE READ or SERIALIZABLE default (it cannot force READ COMMITTED)"
 
 # the first apply, measured: the locks it holds until COMMIT; a reader runs, a writer waits (lock_timeout 1 s here).
 # Under a REPEATABLE READ session default, with a writer holding oma_events that commits an award 2 s later, while
-# 041 waits for its lock: the award must be backfilled (the file forces READ COMMITTED: the backfill's snapshot is
+# 058 waits for its lock: the award must be backfilled (the file forces READ COMMITTED: the backfill's snapshot is
 # taken after the locks)
 racer oma041racer R-race
-PGOPTIONS=$rr probe oma041probe "$dir/041_credit_awards.sql"
+PGOPTIONS=$rr probe oma041probe "$dir/058_credit_awards.sql"
 wait $racer_pid || fail "the racing writer: $(cat "$tmp/oma041racer.out")"
 [[ $(q -c "set lock_timeout = '1s'; select count(*) from oma_solutions; select count(*) from oma_reductions; select count(*) from oma_events" | wc -l) == 3 ]] \
-  || fail "a reader was blocked by 041"
+  || fail "a reader was blocked by 058"
 if q -c "set lock_timeout = '1s'; insert into oma_events (kind, problem_id, handle) values ('probe', 'probe', 'probe')" >/dev/null 2>&1; then
-  fail "a writer was not blocked by 041"; fi
-wait $probe_pid || fail "041's first apply: $(cat "$tmp/oma041probe.out")"
+  fail "a writer was not blocked by 058"; fi
+wait $probe_pid || fail "058's first apply: $(cat "$tmp/oma041probe.out")"
 [[ $locks == "oma_events:AccessShareLock oma_events:ShareRowExclusiveLock oma_reductions:AccessShareLock oma_reductions:ShareRowExclusiveLock oma_solutions:AccessShareLock oma_solutions:ShareRowExclusiveLock" ]] \
-  || fail "041's locks: $locks"
-echo "ok: 041's locks until COMMIT (pg_locks; the log is new, invisible to others): $locks; a reader of the award tables ran, a writer waited"
-probe oma041probe2 "$dir/041_credit_awards.sql"
-wait $probe_pid || fail "041's second apply: $(cat "$tmp/oma041probe2.out")"
-[[ $locks != *AccessExclusive* && $locks == *oma_credit_awards:ShareRowExclusiveLock* ]] || fail "041's locks on a re-run: $locks"
-echo "ok: 041's locks on a re-run (no ACCESS EXCLUSIVE, so the log's readers run on): $locks"
+  || fail "058's locks: $locks"
+echo "ok: 058's locks until COMMIT (pg_locks; the log is new, invisible to others): $locks; a reader of the award tables ran, a writer waited"
+probe oma041probe2 "$dir/058_credit_awards.sql"
+wait $probe_pid || fail "058's second apply: $(cat "$tmp/oma041probe2.out")"
+[[ $locks != *AccessExclusive* && $locks == *oma_credit_awards:ShareRowExclusiveLock* ]] || fail "058's locks on a re-run: $locks"
+echo "ok: 058's locks on a re-run (no ACCESS EXCLUSIVE, so the log's readers run on): $locks"
 [[ $(q -c "select string_agg(source || ':' || problem_id || ':' || backfilled, ' ' order by source, problem_id) from oma_credit_awards") \
    == "formalized:R:true reduction:old.R1:true solution:old:true" ]] || fail "backfill: $(q -c 'table oma_credit_awards')"
-echo "ok: 041 applies twice (the first time under a REPEATABLE READ default); the awards already recorded are backfilled once (a rejected row is not an award), the one a writer committed while 041 waited for its lock included"
+echo "ok: 058 applies twice (the first time under a REPEATABLE READ default); the awards already recorded are backfilled once (a rejected row is not an award), the one a writer committed while 058 waited for its lock included"
 
 # a reduction registered by its receipt, then by a pull request: one oma_reductions row, two award events
 q -c "select oma_register_reduction('Q.R1', 'Q', 'h2', '$SITE/r/1#reductions/Q.R1.lean', 'M', '[\"a\", \"b\"]'::json, 2);
@@ -181,7 +181,7 @@ for r in anon authenticated service_role public; do
              or has_function_privilege('$r', 'public.oma_credit_award_event()', 'EXECUTE')") == f ]] \
     || fail "$r has a privilege on the log, its sequence or its functions"
 done
-echo "ok: 041 hygiene: the owner cannot update or delete either (also a no-row 'where false'); the 4 functions pin search_path = pg_catalog, pg_temp; anon, authenticated, service_role and PUBLIC have nothing on the log, its sequence or the 4 functions"
+echo "ok: 058 hygiene: the owner cannot update or delete either (also a no-row 'where false'); the 4 functions pin search_path = pg_catalog, pg_temp; anon, authenticated, service_role and PUBLIC have nothing on the log, its sequence or the 4 functions"
 
 # a writer without EXECUTE on the award functions (like service_role: BYPASSRLS, a table grant) still fires them
 qs -c "create role oma_test_cc_writer nologin bypassrls; grant usage on schema public to oma_test_cc_writer;
@@ -226,11 +226,11 @@ qs -c "revoke all on function public.oma_credit_award_solution(), public.oma_cre
 [[ $(q -c "select count(*) from oma_credit_awards") == "$n_log" ]] || fail "a forged row landed"
 echo "ok: with EXECUTE granted on purpose, each award function refuses as the trigger of a caller's temp table (no forged row) and a pg_temp type's implicit cast is never reached (no caller code as the owner)"
 
-# 042: the cron's read-only login. Outside one transaction: refused, nothing applied.
-rc=0; q -f "$dir/042_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
-[[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "042 without -1: rc $rc"
-rc=0; PGOPTIONS=$rr q -1 -c "select 1" -f "$dir/042_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
-[[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "042 after a query under repeatable read: rc $rc"
+# 059: the cron's read-only login. Outside one transaction: refused, nothing applied.
+rc=0; q -f "$dir/059_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
+[[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "059 without -1: rc $rc"
+rc=0; PGOPTIONS=$rr q -1 -c "select 1" -f "$dir/059_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
+[[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "059 after a query under repeatable read: rc $rc"
 # what the role could reach through PUBLIC (a writing SECURITY DEFINER function, a large object, a foreign server or
 # wrapper, a default privilege): refused, exit 3, nothing applied (setup|cleanup, as the superuser)
 for c in "grant execute on function public.oma_log(text, text, text, text) to public|revoke execute on function public.oma_log(text, text, text, text) from public" \
@@ -241,13 +241,13 @@ for c in "grant execute on function public.oma_log(text, text, text, text) to pu
          "create schema cc_hidden; revoke all on schema cc_hidden from public; create sequence cc_hidden.s; grant update on sequence cc_hidden.s to public|drop schema cc_hidden cascade" \
          "create schema cc_hidden; revoke all on schema cc_hidden from public; alter default privileges in schema cc_hidden grant usage on sequences to public|alter default privileges in schema cc_hidden revoke usage on sequences from public; drop schema cc_hidden"; do
   qs -c "${c%%|*}" >/dev/null
-  rc=0; q -1 -f "$dir/042_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
-  [[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "042 accepted: ${c%%|*} (rc $rc)"
-  grep -q "re-run 042" "$tmp/out" || fail "042 with [${c%%|*}] failed otherwise: $(cat "$tmp/out")"
+  rc=0; q -1 -f "$dir/059_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
+  [[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "059 accepted: ${c%%|*} (rc $rc)"
+  grep -q "re-run 059" "$tmp/out" || fail "059 with [${c%%|*}] failed otherwise: $(cat "$tmp/out")"
   qs -c "${c#*|}" >/dev/null
 done
-echo "ok: 042 refuses (exit 3, nothing applied) after a query in its transaction under REPEATABLE READ, and when the role could reach through PUBLIC: EXECUTE on a writing SECURITY DEFINER function (oma_log), a large-object grant, USAGE on a foreign-data wrapper or server, a default privilege on tables, UPDATE on a sequence or a default privilege on sequences in a schema it has no USAGE on (setval/nextval take an OID)"
-# a role made beforehand with anything beyond what 042 grants: refused (exit 3), nothing applied
+echo "ok: 059 refuses (exit 3, nothing applied) after a query in its transaction under REPEATABLE READ, and when the role could reach through PUBLIC: EXECUTE on a writing SECURITY DEFINER function (oma_log), a large-object grant, USAGE on a foreign-data wrapper or server, a default privilege on tables, UPDATE on a sequence or a default privilege on sequences in a schema it has no USAGE on (setval/nextval take an OID)"
+# a role made beforehand with anything beyond what 059 grants: refused (exit 3), nothing applied
 for extra in "grant truncate on public.oma_events to oma_credit_check" \
              "grant update on public.oma_credit_awards to oma_credit_check" \
              "grant update (handle) on public.oma_credit_awards to oma_credit_check" \
@@ -263,18 +263,18 @@ for extra in "grant truncate on public.oma_events to oma_credit_check" \
              "alter role oma_credit_check createdb" \
              "create policy cc_other on public.oma_events for select to oma_credit_check using (true)"; do
   q -c "create role oma_credit_check nologin noinherit" >/dev/null; qs -c "$extra" >/dev/null
-  rc=0; q -1 -f "$dir/042_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
+  rc=0; q -1 -f "$dir/059_credit_check_role.sql" > "$tmp/out" 2>&1 || rc=$?
   [[ $rc == 3 && $(q -c "select count(*) from pg_policies where tablename = 'oma_credit_awards'") == 0 ]] \
-    || fail "042 accepted a role with: $extra (rc $rc)"
-  grep -q "re-run 042" "$tmp/out" || fail "042 with [$extra] failed otherwise: $(cat "$tmp/out")"
+    || fail "059 accepted a role with: $extra (rc $rc)"
+  grep -q "re-run 059" "$tmp/out" || fail "059 with [$extra] failed otherwise: $(cat "$tmp/out")"
   qs -c "drop table if exists public.cc_owned" -c "drop owned by oma_credit_check" -c "drop role oma_credit_check" >/dev/null
 done
-echo "ok: 042 refuses outside one transaction, and refuses (exit 3, nothing applied) a pre-made oma_credit_check with any extra: a table grant (TRUNCATE on oma_events, UPDATE or a column UPDATE or GRANT OPTION on the log), a sequence grant, CREATE on public or the database, EXECUTE on a revoked function, an owned table, default privileges (its own or for it), a membership, CREATEDB, a policy for it on another table (first apply: no 042 policy yet)"
+echo "ok: 059 refuses outside one transaction, and refuses (exit 3, nothing applied) a pre-made oma_credit_check with any extra: a table grant (TRUNCATE on oma_events, UPDATE or a column UPDATE or GRANT OPTION on the log), a sequence grant, CREATE on public or the database, EXECUTE on a revoked function, an owned table, default privileges (its own or for it), a membership, CREATEDB, a policy for it on another table (first apply: no 059 policy yet)"
 # Supabase-like: a schema the role cannot use (no USAGE), holding a view PUBLIC can SELECT (pg_stat_statements): ignored
 qs -c "create schema extensions; create view extensions.cc_stats as select 1 as x; grant select on extensions.cc_stats to public" >/dev/null
-probe oma042probe "$dir/042_credit_check_role.sql"
-wait $probe_pid || fail "042's first apply: $(cat "$tmp/oma042probe.out")"
-echo "ok: 042's locks until COMMIT (pg_locks): $locks"
+probe oma042probe "$dir/059_credit_check_role.sql"
+wait $probe_pid || fail "059's first apply: $(cat "$tmp/oma042probe.out")"
+echo "ok: 059's locks until COMMIT (pg_locks): $locks"
 snap042() { q -c "select (select row(rolsuper, rolcreatedb, rolcreaterole, rolinherit, rolbypassrls, rolreplication, rolcanlogin)::text
                   from pg_roles where rolname = 'oma_credit_check') || ' ' || coalesce((select array_agg(policyname || ':' || permissive
                   || ':' || cmd || ':' || roles::text || ':' || qual order by policyname)::text from pg_policies
@@ -283,12 +283,12 @@ snap042() { q -c "select (select row(rolsuper, rolcreatedb, rolcreaterole, rolin
                   join pg_roles r on r.oid = s.setrole where r.rolname = 'oma_credit_check'
                   and s.setconfig @> array['default_transaction_read_only=on'])"; }
 first=$(snap042)
-q -1 -f "$dir/042_credit_check_role.sql" >/dev/null
-[[ $(snap042) == "$first" ]] || fail "042 twice: $first / $(snap042)"
-[[ $first == '(f,f,f,f,f,f,f) {"oma_credit_check_read:PERMISSIVE:SELECT:{oma_credit_check}:true"} '*',oma_credit_check=r/'* ]] || fail "042 state: $first"
+q -1 -f "$dir/059_credit_check_role.sql" >/dev/null
+[[ $(snap042) == "$first" ]] || fail "059 twice: $first / $(snap042)"
+[[ $first == '(f,f,f,f,f,f,f) {"oma_credit_check_read:PERMISSIVE:SELECT:{oma_credit_check}:true"} '*',oma_credit_check=r/'* ]] || fail "059 state: $first"
 [[ $first == *" 1" ]] || fail "default_transaction_read_only not set: $first"
 qs -c "drop schema extensions cascade" >/dev/null
-echo "ok: 042 applies twice (the same state; a PUBLIC-readable view in a schema without USAGE for it, like Supabase's extensions.pg_stat_statements, does not block it): role nologin, no privileged attribute, read-only default, one permissive SELECT policy USING (true)"
+echo "ok: 059 applies twice (the same state; a PUBLIC-readable view in a schema without USAGE for it, like Supabase's extensions.pg_stat_statements, does not block it): role nologin, no privileged attribute, read-only default, one permissive SELECT policy USING (true)"
 
 as_cc() { psql -XAtq -v ON_ERROR_STOP=1 -d "$db" -c "set role oma_credit_check" "$@"; }
 [[ $(as_cc -c "select count(*) from public.oma_credit_awards") == $(q -c "select count(*) from oma_credit_awards") ]] \
@@ -364,7 +364,7 @@ rc=0; python3 -I "$repo/tools/credit_check.py" check --since 2026-12-19T14:43:00
 echo "ok: credit_check: the reduction's double is bad from the log; from the award tables (one row) it is not clean (exit $rc); the log export read as oma_credit_check, marker full_view true"
 
 n_sol=$(q -c "select count(*) from oma_solutions") n_red=$(q -c "select count(*) from oma_reductions") n_ev=$(q -c "select count(*) from oma_events")
-rb41() { q -1 "$@" -f "$dir/041_credit_awards_rollback.sql"; }
+rb41() { q -1 "$@" -f "$dir/058_credit_awards_rollback.sql"; }
 log_kept() { [[ $(q -c "select to_regclass('public.oma_credit_awards') is not null") == t ]]; }
 x=$tmp/export.csv
 for args in "" "-v confirm_exported=1" "-v export_file=$x" "-v confirm_exported=0 -v export_file=$x" \
@@ -372,29 +372,29 @@ for args in "" "-v confirm_exported=1" "-v export_file=$x" "-v confirm_exported=
             "-v confirm_exported=true -v export_file=$x" "-v confirm_exported=on -v export_file=$x" \
             "-v confirm_exported=1 -v export_file="; do
   rc=0; rb41 $args > "$tmp/out" 2>&1 || rc=$?
-  [[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "041 rollback ran with [$args] (rc $rc)"
+  [[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "058 rollback ran with [$args] (rc $rc)"
 done
 mkdir "$tmp/ef"   # (run from here: nothing may appear in it)
 for f in " " "$tmp/ef/a b" "|touch $tmp/ef/piped" "" "(x" "a\\b" "$tmp/ef/a\\b" "-x" "x'y"; do
   rc=0; (cd "$tmp/ef" && rb41 -v confirm_exported=1 -v export_file="$f") > "$tmp/out" 2>&1 || rc=$?
-  [[ $rc == 3 ]] && log_kept && [[ -z $(ls -A "$tmp/ef") ]] || fail "041 rollback ran with export_file [$f] (rc $rc): $(ls -A "$tmp/ef")"
+  [[ $rc == 3 ]] && log_kept && [[ -z $(ls -A "$tmp/ef") ]] || fail "058 rollback ran with export_file [$f] (rc $rc): $(ls -A "$tmp/ef")"
 done
 : > "$x"; rc=0; rb41 -v confirm_exported=1 -v export_file="$x" > "$tmp/out" 2>&1 || rc=$?
-[[ $rc == 3 && ! -s $x ]] && log_kept || fail "041 rollback ran with an existing export_file (rc $rc)"; rm -f "$x"
+[[ $rc == 3 && ! -s $x ]] && log_kept || fail "058 rollback ran with an existing export_file (rc $rc)"; rm -f "$x"
 rc=0; PGOPTIONS=$rr rb41 -c "select 1" -v confirm_exported=1 -v export_file="$x" > "$tmp/out" 2>&1 || rc=$?
-[[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "041 rollback after a query under repeatable read (rc $rc)"
-rc=0; psql -XAtq -1 "${ownu[@]}" -d "$db" -f "$dir/041_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?   # (no ON_ERROR_STOP given)
-[[ $rc == 3 ]] && log_kept || fail "041 rollback ran without ON_ERROR_STOP (rc $rc)"
-rc=0; q -v confirm_exported=1 -v export_file="$x" -f "$dir/041_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?   # (no -1)
-[[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "041 rollback ran without -1 (rc $rc)"
-echo "ok: 041's rollback refuses (exit 3, the log kept, no export) unless confirm_exported is exactly 1 and export_file is set (unset, 0, empty, foo, true, on; no export_file; also without ON_ERROR_STOP), unless export_file is a new name of only A-Za-z0-9._/- not starting with - (' ', 'a b', '|cmd', empty, '(x', 'a\\b', '-x', a quote, an existing file), outside one transaction, and after a query under REPEATABLE READ"
-rc=0; q -f "$dir/042_credit_check_role_rollback.sql" > "$tmp/out" 2>&1 || rc=$?
-[[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 1 ]] || fail "042 rollback without -1: rc $rc"
-q -1 -f "$dir/042_credit_check_role_rollback.sql" >/dev/null
-q -1 -f "$dir/042_credit_check_role_rollback.sql" >/dev/null
-[[ $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "042 rollback left the role"
-[[ $(q -c "select count(*) from pg_policies where tablename = 'oma_credit_awards'") == 0 ]] || fail "042 rollback left the policy"
-echo "ok: 042's rollback refuses outside one transaction; run twice it drops the policy and the role; the log is kept"
+[[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "058 rollback after a query under repeatable read (rc $rc)"
+rc=0; psql -XAtq -1 "${ownu[@]}" -d "$db" -f "$dir/058_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?   # (no ON_ERROR_STOP given)
+[[ $rc == 3 ]] && log_kept || fail "058 rollback ran without ON_ERROR_STOP (rc $rc)"
+rc=0; q -v confirm_exported=1 -v export_file="$x" -f "$dir/058_credit_awards_rollback.sql" > "$tmp/out" 2>&1 || rc=$?   # (no -1)
+[[ $rc == 3 ]] && log_kept && [[ ! -e $x ]] || fail "058 rollback ran without -1 (rc $rc)"
+echo "ok: 058's rollback refuses (exit 3, the log kept, no export) unless confirm_exported is exactly 1 and export_file is set (unset, 0, empty, foo, true, on; no export_file; also without ON_ERROR_STOP), unless export_file is a new name of only A-Za-z0-9._/- not starting with - (' ', 'a b', '|cmd', empty, '(x', 'a\\b', '-x', a quote, an existing file), outside one transaction, and after a query under REPEATABLE READ"
+rc=0; q -f "$dir/059_credit_check_role_rollback.sql" > "$tmp/out" 2>&1 || rc=$?
+[[ $rc == 3 && $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 1 ]] || fail "059 rollback without -1: rc $rc"
+q -1 -f "$dir/059_credit_check_role_rollback.sql" >/dev/null
+q -1 -f "$dir/059_credit_check_role_rollback.sql" >/dev/null
+[[ $(q -c "select count(*) from pg_roles where rolname = 'oma_credit_check'") == 0 ]] || fail "059 rollback left the role"
+[[ $(q -c "select count(*) from pg_policies where tablename = 'oma_credit_awards'") == 0 ]] || fail "059 rollback left the policy"
+echo "ok: 059's rollback refuses outside one transaction; run twice it drops the policy and the role; the log is kept"
 
 # a writer in an open transaction: the rollback cannot lock it out within lock_timeout (5 s): it fails, drops nothing
 PGAPPNAME=oma041writer psql -XAtq "${ownu[@]}" -d "$db" -c "begin" \
@@ -404,27 +404,27 @@ for _ in $(seq 1 100); do
   [[ $(qs -c "select count(*) from pg_stat_activity where application_name = 'oma041writer' and query like '%pg_sleep%'") == 1 ]] && break; sleep 0.1
 done
 rc=0; rb41 -v confirm_exported=1 -v export_file="$x" > "$tmp/out" 2>&1 || rc=$?
-[[ $rc == 3 ]] && log_kept && grep -q "lock timeout" "$tmp/out" || fail "041 rollback with an open writer: rc $rc $(cat "$tmp/out")"
+[[ $rc == 3 ]] && log_kept && grep -q "lock timeout" "$tmp/out" || fail "058 rollback with an open writer: rc $rc $(cat "$tmp/out")"
 wait $wpid
 [[ $(q -c "select count(*) from oma_credit_awards where link = 'W-open'") == 1 ]] || fail "the open writer's award is not in the log"
 n_ev=$(q -c "select count(*) from oma_events")
-echo "ok: 041's rollback with a writer's transaction open: lock timeout, exit 3, nothing dropped; the writer's award lands in the log"
+echo "ok: 058's rollback with a writer's transaction open: lock timeout, exit 3, nothing dropped; the writer's award lands in the log"
 
 # the rollback, measured: it exports and drops under locks; a writer arriving meanwhile waits and lands after COMMIT
 # Under a REPEATABLE READ default, with a writer that commits an award while the rollback waits for its lock: the
 # award must be in the export (the COPY's snapshot is taken after the locks), not dropped unseen
 n_log=$(($(q -c "select count(*) from oma_credit_awards") + 1))
 racer oma041racer2 W-race
-PGOPTIONS=$rr probe oma041rollback "$dir/041_credit_awards_rollback.sql" -v confirm_exported=1 -v export_file="$x"
+PGOPTIONS=$rr probe oma041rollback "$dir/058_credit_awards_rollback.sql" -v confirm_exported=1 -v export_file="$x"
 wait $racer_pid || fail "the racing writer: $(cat "$tmp/oma041racer2.out")"
 PGAPPNAME=oma041late q -c "insert into oma_events (kind, problem_id, handle, detail) values ('formalized', 'W', 'hw', 'W-late')" >/dev/null & wpid=$!
 sleep 1
 [[ $(qs -c "select count(*) from pg_stat_activity where application_name = 'oma041late' and wait_event_type = 'Lock'") == 1 ]] \
   || fail "the late writer did not wait for the rollback"
-wait $probe_pid || fail "041 rollback: $(cat "$tmp/oma041rollback.out")"
+wait $probe_pid || fail "058 rollback: $(cat "$tmp/oma041rollback.out")"
 wait $wpid || fail "the late writer failed"
 [[ $locks == "oma_credit_awards:AccessExclusiveLock oma_credit_awards:AccessShareLock oma_events:AccessExclusiveLock oma_events:AccessShareLock oma_reductions:AccessExclusiveLock oma_reductions:AccessShareLock oma_solutions:AccessExclusiveLock oma_solutions:AccessShareLock" ]] \
-  || fail "041 rollback's locks: $locks"
+  || fail "058 rollback's locks: $locks"
 grep -q "exported $n_log award log rows to $x" "$tmp/oma041rollback.out" || fail "rollback output: $(cat "$tmp/oma041rollback.out")"
 [[ $(($(wc -l < "$x") - 1)) == "$n_log" && $(head -1 "$x") == "id,source,problem_id,link,handle,kept,backfilled,created_at" ]] \
   || fail "the export: $(wc -l < "$x") lines"
@@ -432,9 +432,9 @@ grep -q ",W-open," "$x" || fail "the export lacks the open writer's award"
 grep -q ",W-race," "$x" || fail "the export lacks the award committed while the rollback waited for its lock"
 [[ $(q -c "select count(*) from oma_events where detail = 'W-late'") == 1 ]] || fail "the late writer's award is lost"
 n_ev=$((n_ev + 2))
-echo "ok: 041's rollback (under a REPEATABLE READ default) exported all $n_log log rows to the file, the award a writer committed while it waited for its lock included, and dropped the log, holding (pg_locks, ACCESS EXCLUSIVE taken up front) $locks; a writer arriving meanwhile waited and landed after COMMIT"
+echo "ok: 058's rollback (under a REPEATABLE READ default) exported all $n_log log rows to the file, the award a writer committed while it waited for its lock included, and dropped the log, holding (pg_locks, ACCESS EXCLUSIVE taken up front) $locks; a writer arriving meanwhile waited and landed after COMMIT"
 rm -f "$x"
-q -1 -v confirm_exported=1 -v export_file="$x" -f "$dir/041_credit_awards_rollback.sql" >/dev/null
+q -1 -v confirm_exported=1 -v export_file="$x" -f "$dir/058_credit_awards_rollback.sql" >/dev/null
 [[ ! -e $x ]] || fail "a second rollback exported something"
 [[ $(q -c "select to_regclass('public.oma_credit_awards') is null") == t ]] || fail "rollback left the log"
 [[ $(q -c "select count(*) from pg_proc where proname like 'oma_credit_award%'") == 0 ]] || fail "rollback left a function"
@@ -442,4 +442,4 @@ q -1 -v confirm_exported=1 -v export_file="$x" -f "$dir/041_credit_awards_rollba
    == "$n_sol $n_red $n_ev" ]] || fail "rollback changed an award table"
 q -c "select oma_verdict2('P2', 'h4', '$REPO/pull/9', 'accepted', 'proof', 'a', 'm', 1)" >/dev/null
 echo "ok: the rollback (twice) drops the log, its triggers and functions, keeps every award, and credits still work"
-echo "credit awards 041 + 042: all cases passed"
+echo "credit awards 058 + 059: all cases passed"

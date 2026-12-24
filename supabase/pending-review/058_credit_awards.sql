@@ -1,4 +1,4 @@
--- 041: the award log (public.oma_credit_awards): append-only, one row per award event, for "credited exactly once"
+-- 058: the award log (public.oma_credit_awards): append-only, one row per award event, for "credited exactly once"
 -- (tools/credit_check.py). 20 Dec 2026. PENDING REVIEW, NOT APPLIED. Idempotent (run twice: the same state).
 --
 -- Why (Codex + Neon review of live-prep-3 a4ebb677, P1): the award tables are current state, not award history:
@@ -27,8 +27,8 @@
 -- (and a credit must never be lost); the double is reported, a person decides.
 --
 -- Apply as ONE transaction (psql only; the file refuses otherwise, see below), in a QUIET WINDOW:
---   psql -X -1 -v ON_ERROR_STOP=1 -f supabase/pending-review/041_credit_awards.sql
--- Locks (measured on PostgreSQL 16 with pg_locks from a second session, tests/test_credit_awards_041.sh): the transaction
+--   psql -X -1 -v ON_ERROR_STOP=1 -f supabase/pending-review/058_credit_awards.sql
+-- Locks (measured on PostgreSQL 16 with pg_locks from a second session, tests/test_credit_awards_058.sh): the transaction
 -- holds SHARE ROW EXCLUSIVE on oma_solutions, oma_reductions and oma_events (create or replace trigger) from the trigger
 -- statements through the backfill until COMMIT. SHARE ROW EXCLUSIVE does not block SELECT (ACCESS SHARE): readers run
 -- on; every award WRITE (ROW EXCLUSIVE: oma_verdict2, oma_verdict_batch, oma_register_reduction, oma_log, any insert or
@@ -38,7 +38,7 @@
 -- alter table runs only when RLS is off, so no ACCESS EXCLUSIVE anywhere and the log's readers (the cron) run on.
 -- READ COMMITTED, forced (set transaction ..., the first statement, before any snapshot) and checked: each statement
 -- takes a fresh snapshot, so the backfill (after every trigger statement, i.e. after the three locks) sees every award
--- a writer committed while 041 waited for its lock; under REPEATABLE READ / SERIALIZABLE (a session default) the
+-- a writer committed while 058 waited for its lock; under REPEATABLE READ / SERIALIZABLE (a session default) the
 -- snapshot would predate the locks and such an award would be neither triggered nor backfilled. If anything ran
 -- before the file in the same transaction, set transaction fails (or the check raises): exit 3, nothing applied.
 -- lock_timeout (5 s, set first) makes the file fail and roll back instead of queueing behind a long transaction (and
@@ -52,9 +52,9 @@
 -- code (a pg_temp type with an implicit cast, reached through NEW) as the owner; (2) is EXECUTE-revoked from PUBLIC,
 -- anon, authenticated and service_role (CREATE TRIGGER needs EXECUTE; firing the owner's triggers does not); (3) pins
 -- search_path = pg_catalog, pg_temp and schema-qualifies every table.
--- Rollback: 041_credit_awards_rollback.sql (exports the log and drops it, the triggers and the functions in one locked
+-- Rollback: 058_credit_awards_rollback.sql (exports the log and drops it, the triggers and the functions in one locked
 -- transaction; no award table row is touched).
--- Tested on a local PostgreSQL 16 (tests/test_credit_awards_041.sh): applied twice, the four cases, with 042.
+-- Tested on a local PostgreSQL 16 (tests/test_credit_awards_058.sh): applied twice, the four cases, with 059.
 
 \set ON_ERROR_STOP on
 set transaction isolation level read committed;   -- (first, before any query takes a snapshot)
@@ -63,10 +63,10 @@ set local oma.single_transaction = 'on';
 do $$
 begin
   if coalesce(pg_catalog.current_setting('oma.single_transaction', true), '') operator(pg_catalog.<>) 'on' then
-    raise exception '041 must run as one transaction: psql -X -1 -v ON_ERROR_STOP=1 -f supabase/pending-review/041_credit_awards.sql';
+    raise exception '058 must run as one transaction: psql -X -1 -v ON_ERROR_STOP=1 -f supabase/pending-review/058_credit_awards.sql';
   end if;
   if pg_catalog.current_setting('transaction_isolation') operator(pg_catalog.<>) 'read committed' then
-    raise exception '041 must run in READ COMMITTED (each statement then sees every write committed before its locks): run the file alone, nothing before it in the transaction';
+    raise exception '058 must run in READ COMMITTED (each statement then sees every write committed before its locks): run the file alone, nothing before it in the transaction';
   end if;
 end $$;
 
