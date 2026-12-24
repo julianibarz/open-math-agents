@@ -1011,12 +1011,13 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                 if now - last_renew >= cfg.renew_s:
                     if FEEDER is not None:
                         FEEDER.renew(claim)
+                        request_started = time.time()
                     st, rn = site.post({"action": "renew", "claim": claim}, timeout=30)
                     last_renew = now
                     if st == 200 and isinstance((rn or {}).get("held"), list):
                         held = [s for s in rn["held"] if isinstance(s, int)]
                         if FEEDER is not None:
-                            FEEDER.reconciled(claim, held)
+                            FEEDER.reconciled(claim, held, request_started)
                 if now - last_lease >= cfg.lease / 3:
                     gateway_call("POST", f"/v1/batches/{urllib.parse.quote(bid, safe='')}/renew", {}, timeout=10)
                     last_lease = now
@@ -1157,9 +1158,10 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                 # Recovery renewals have a durable deadline; STOP bounds all waits.
                 if FEEDER.renew(claim, recovery=True):
                     try:
+                        request_started = time.time()
                         st, rn = site.post({"action": "renew", "claim": claim}, timeout=30, tries=1)
                         if st == 200 and isinstance((rn or {}).get("held"), list):
-                            FEEDER.reconciled(claim, rn["held"])
+                            FEEDER.reconciled(claim, rn["held"], request_started)
                     except (FEEDER_LIB.CoolingDown, FEEDER_LIB.Stopped):
                         pass
                 if not FEEDER.wait(max(cfg.backoff_max, FEEDER.cooldown_left())):
@@ -1503,11 +1505,12 @@ def recover_claims(cfg, site, stats):
             held = row["seqs"]
             if not FEEDER.stopping() and FEEDER.renew(claim, recovery=True):
                 # A single bounded attempt: retries must recheck the durable deadline.
+                request_started = time.time()
                 st, ans = site.post({"action": "renew", "claim": claim, "detail": True}, timeout=30, tries=1)
                 current = ans.get("held") if st == 200 and isinstance(ans, dict) else None
                 if isinstance(current, list) and all(type(s) is int for s in current):
                     held = current
-                    FEEDER.reconciled(claim, held)
+                    FEEDER.reconciled(claim, held, request_started)
             if row["batch"] and not recover_feeder_batch(cfg, claim, site, row["batch"], row["mode"]):
                 continue
             files = [{"seq": s} for s in held]

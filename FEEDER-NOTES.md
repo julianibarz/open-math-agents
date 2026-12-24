@@ -104,9 +104,14 @@ records its renewal deadline once (default 90 seconds) and the longest possible 
 including attempts whose response is lost. Once the deadline passes it logs that renewal has stopped, continues
 release attempts, and lets the lease expire; the renewal cutoff itself is not an abandonment. An unknown-receipt journal cannot
 be deleted just because its original intent deadline passed: a lost renewal may have extended its lease.
-Recovery asks `renew {claim, detail: true}` for held receipts and sends `report/defer` for them. Before the original
-assignment deadline, even an empty reply leaves the intent reserved against late assignments; afterward a valid
-reply can settle it. Without a valid reply/release, only the maximum possible lease expiry permits removal.
+Recovery asks `renew {claim, detail: true}` for held receipts and sends `report/defer` for them. An empty reply proves
+settlement only when its query started before the journaled claim intent time plus 3600 seconds minus a 120-second
+safety margin; later empty replies can hide an expired lease and leave unresolved claims to count as abandonments.
+The original claim timestamp survives renewals and restarts. Older journals recover it from the original intent
+deadline when available; an unknown timestamp cannot establish empty settlement. Successful releases/defers still
+settle receipts, and an earlier established settlement survives a later empty reply. Before the original assignment
+deadline, even a timely empty reply leaves the intent reserved against late assignments. Without settlement,
+only the maximum possible lease expiry permits removal, subject to the existing two-per-96-hour abandonment gate.
 Restarting never resets these deadlines. Old journals are upgraded
 conservatively and saved before requests. Startup recovery finishes before any new work; admission also counts
 pending intents against inflight and reserves checker room until batch submission is acknowledged.
