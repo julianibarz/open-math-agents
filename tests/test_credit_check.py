@@ -485,6 +485,12 @@ def landing_award(i, seq, problem="ordinary", source="solution"):
 ordinary = (501, "proofs/ordinary.lean", IN, "landed", "ok")
 ordinary_cases = [
     ("one award", [ordinary], [landing_award(1, 501)], 0, [], "ok"),
+    ("credited then requeued", [(501, "proofs/ordinary.lean", IN, "queued", "ok")],
+     [landing_award(1, 501)], 0, [], "ok"),
+    ("credited then rejected", [(501, "proofs/ordinary.lean", IN, "rejected", "ok")],
+     [landing_award(1, 501)], 0, [], "ok"),
+    ("requeued without a new award", [(501, "proofs/ordinary.lean", IN, "queued", "ok")], [], 3, [], "pending"),
+    ("rejected without a new award", [(501, "proofs/ordinary.lean", IN, "rejected", "ok")], [], 0, [], "ok"),
     ("two new awards for one receipt", [ordinary], [landing_award(1, 501), landing_award(2, 501)], 1,
      [("path", "proofs/ordinary.lean", None), ("receipt", "proofs/ordinary.lean", 501)], "bad"),
     ("two new awards on one path", [ordinary, (502, *ordinary[1:])],
@@ -552,7 +558,7 @@ con.execute("UPDATE sub_queue SET landed_at = ? WHERE seq = 506", (IN,))
 con.commit(); con.close()
 awards_csv(awwin, [landing_award(1, 501), landing_award(2, 506, "late")])
 rc, rows, err = check(dbwin, awwin, "live")
-if rc != 0 or seqs(rows) != [501, 506] or any(r["kind"] != "landing" for r in rows):
+if rc != 0 or seqs(rows) != [501, 505, 506] or any(r["kind"] != "landing" for r in rows):
     fail(f"ordinary window: rc {rc}, {rows}; {err}")
 else:
     print("ok: ordinary window uses landed_at, includes its lower bound and a receipt accepted before the window")
@@ -607,6 +613,71 @@ for name, exported in (("kind missing", [{k: v for k, v in r.items() if k != "ki
     if rc != 2 or rows or "d1_rows_partial" not in err:
         fail(f"ordinary export {name}: rc {rc}, {rows}; {err}")
 print("ok: partial ordinary exports and invalid/missing kind fail closed with existing codes")
+
+# Count credited receipts in any state, with or without the optional credited_at column.
+for has_credited_at in (True, False):
+    dbrequeue = os.path.join(tmp, f"requeue-{has_credited_at}.sqlite")
+    awrequeue = os.path.join(tmp, f"requeue-{has_credited_at}.csv")
+    path = "proofs/requeued.lean"
+    d1(dbrequeue, [(1, path, 1, IN, None, "accepted", "ok"),
+                  (2, path, 1, IN, IN, "accepted", "ok")])
+    awards_csv(awrequeue, [landing_award(1, 1, "requeued"), landing_award(2, 2, "requeued")])
+    con = sqlite3.connect(dbrequeue)
+    if has_credited_at:
+        con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+        con.execute("UPDATE sub_accept SET credited_at = ? WHERE seq = 1", (IN,))
+    con.execute("UPDATE sub_queue SET landed_at = ? WHERE seq = 1", (IN,))
+    con.commit()
+    # Requeue and rejection may change eligibility without removing the previous credit or its award.
+    for state in ("queued", "rejected"):
+        con.execute("UPDATE sub_queue SET state = ? WHERE seq = 1", (state,))
+        con.execute("UPDATE sub_accept SET would_credit = 0 WHERE seq = 1")
+        con.commit()
+        before_read = open(dbrequeue, "rb").read()
+        rc, rows, err = check(dbrequeue, awrequeue, "live")
+        paths = [r for r in rows if r["scope"] == "path"]
+        if rc != 1 or seqs(rows) != [1, 2] or len(paths) != 1 or paths[0]["expected"] != 2 \
+                or paths[0]["actual"] != 2 or paths[0]["status"] != "bad" \
+                or open(dbrequeue, "rb").read() != before_read:
+            fail(f"credited then {state}, credited_at column {has_credited_at}: rc {rc}, {rows}; {err}")
+    con.close()
+print("ok: credited, requeued, then rejected receipts still count on a twice-credited path; both schemas stay read-only")
+
+# Each credit indicator independently retains a receipt; pending receipt/award rules remain unchanged.
+for has_credited_at in (True, False):
+    for marker in (("credited_at",) if has_credited_at else ()) + ("queue_ok", "mirror_pending", "mirror_done"):
+        dbmarker = os.path.join(tmp, f"marker-{has_credited_at}-{marker}.sqlite")
+        awmarker = os.path.join(tmp, f"marker-{has_credited_at}-{marker}.csv")
+        path = "proofs/marked.lean"
+        d1(dbmarker, [(1, path, 0, IN, None, "accepted", None)])
+        con = sqlite3.connect(dbmarker)
+        if has_credited_at:
+            con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+        if marker == "credited_at":
+            con.execute("UPDATE sub_accept SET credited_at = ?", (IN,))
+        elif marker == "queue_ok":
+            con.execute("UPDATE sub_queue SET credit = 'ok'")
+        else:
+            con.execute("UPDATE sub_accept SET mirror_state = ?", (marker.removeprefix("mirror_"),))
+        con.commit()
+        kind = "landing" if marker == "queue_ok" else "accept"
+        for state in ("accepted", "queued", "claimed", "landed", "rejected", "quarantined"):
+            con.execute("UPDATE sub_queue SET state = ?", (state,))
+            con.commit()
+            awards_csv(awmarker, [landing_award(1, 1, "marked")])
+            rc, rows, err = check(dbmarker, awmarker, "live")
+            if rc != 0 or len(rows) != 2 or any(r["status"] != "ok" or r["kind"] != kind for r in rows):
+                fail(f"{marker}, {state}, credited_at column {has_credited_at}: rc {rc}, {rows}; {err}")
+            awards_csv(awmarker, [])
+            status = ("pending" if state in ("queued", "claimed") or
+                      (state in ("accepted", "landed") and marker != "queue_ok")
+                      else "ok" if kind == "landing" else "bad")
+            rc, rows, err = check(dbmarker, awmarker, "live")
+            if rc != {"pending": 3, "ok": 0, "bad": 1}[status] or len(rows) != 2 \
+                    or any(r["status"] != status for r in rows):
+                fail(f"missing award: {marker}, {state}, column {has_credited_at}: rc {rc}, {rows}; {err}")
+        con.close()
+print("ok: each credit indicator counts in every state, with unchanged exactly-one/at-most-one pending semantics")
 
 if FAILS:
     print(f"{len(FAILS)} failure(s)", file=sys.stderr)

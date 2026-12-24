@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Credited exactly once: the independent credits-vs-accepted check (Julian, 19 Dec 2026 21:09Z, from Codex's live-prep
-review). READ ONLY everywhere: two SELECTs (one on D1, one on Supabase) and an in-memory SQLite.
+"""Credited exactly once: the independent credits-vs-accepted check.
+READ ONLY everywhere: a D1 schema probe and SELECT, a Supabase SELECT, and an in-memory SQLite.
 
 Why: the shadow scorecard (tools/shadow_scorecard.sql) reads D1 only. D1 knows what the accept decided (sub_accept,
 sub_accept_double) and a receipt's credit STATE (sub_queue.credit = 'ok'), but not the awards themselves: a receipt
@@ -21,8 +21,13 @@ The check (Julian's SQL, CHECK_SQL below; real_credits = those award rows, NOTHI
             credit: COALESCE(sub_accept_double.credit_at, sub_accept.accepted_at when would_credit = 1) >= --since. A
             receipt first evaluated before the window and credited inside it is in (credit_at); so is one eligible and
             later refused (credit_at is its FIRST eligible evaluation, never cleared).
-            Also ordinary sub_queue landings (state 'landed', credit 'ok') with landed_at >= --since, plus landings
-            still awaiting credit so a missing award stays pending. Their path is sub_receipts.path, keyed by seq. A receipt
+            Count credited receipts in any state: sub_accept.credited_at or mirror_state pending/done retains
+            acceptance receipts; sub_queue credit 'ok' retains other receipts after a requeue or rejection.
+            The optional credited_at follows sub_accept_double.credit_at in the credit-time fallback; mirror_state
+            uses accepted_at. Without credited_at, the read uses queue credit and mirror_state only.
+            Also ordinary sub_queue receipts with credit 'ok' and landed_at >= --since, plus landings
+            still awaiting credit so a missing award stays pending. If landed_at is absent, an acceptance's accepted_at
+            supplies the time. Their path is sub_receipts.path, keyed by seq. A receipt
             already selected through acceptance is checked only once. Other landings have kind 'landing' (acceptance:
             'accept'); a path involving either kind of receipt is grouped ONCE, tagged 'landing' if any is a landing.
   receipt   per acceptance receipt: exactly 1 'new' award with that receipt_seq and path; per ordinary landing: at most 1.
@@ -35,8 +40,7 @@ The check (Julian's SQL, CHECK_SQL below; real_credits = those award rows, NOTHI
   not 'ok' or 'refused'); unknown (the receipt has no sub_queue row: nothing can be said, counted as bad).
   --mode shadow (OMA_ACCEPT_CREDIT "0": nothing is credited at acceptance) checks the same rows against the REAL awards
   only (the receipt landing the normal way gives the award it would have had at acceptance): a would-credit receipt
-  that never got its award (rejected, refused later, still owed) can never pass; before the a4ebb677 review a made-up
-  "would-credit" award filled the gap, which hid exactly the cases the window must show.
+  that never got its award (rejected, refused later, still owed) can never pass.
   The awards come from the award log (supabase/pending-review/041_credit_awards.sql: public.oma_credit_awards,
   append-only, one row per award event, a skipped double included). Without it (awards-sql --from tables: the current
   rows of oma_solutions, oma_reductions, oma_events) a double reduction and a withdrawn award cannot be seen, so the
@@ -51,7 +55,8 @@ How to run (docs/accept-live-runbook.md, "Credited exactly once"):
                        python3 tools/credit_check.py check --since <ISO> --mode shadow|live --d1 remote --awards <file>
      --d1 remote runs that SELECT through `npx --no-install wrangler d1 execute oma-submissions --remote --json`
      (CLOUDFLARE_API_TOKEN with D1 read, CLOUDFLARE_ACCOUNT_ID). Or export it yourself (the same command with --json,
-     saved to a file) and pass --d1-json <file>.
+     saved to a file) and pass --d1-json <file>. Automatic reads first run PRAGMA table_info(sub_accept).
+     For a manual d1-sql export, add --has-credited-at only if that probe lists credited_at; the default SQL omits it.
   2. Supabase (read only): python3 tools/credit_check.py awards-sql --since <ISO> --d1 remote > awards.sql
      prints ONE SELECT over the award log (--from tables: the award tables, which never pass), limited to the problems
      of the expected paths. Run it in the Supabase SQL
@@ -64,7 +69,7 @@ the in-memory check), never as text: '...T14:43Z' sorts after '...T14:43:05.000Z
 rows. A D1 row whose credit time does not parse is returned anyway and stops the check (exit 2, its seq printed); so
 does an award row credit_check cannot read (its award_id and the reason printed, nothing else of the row).
 
-Fail closed (Julian, review round 2, P1 1 and 2). Every stop carries a fixed code (CheckInputError.code, one of
+Fail closed. Every stop carries a fixed code (CheckInputError.code, one of
 docs/ledger-status.md's CREDIT_CHECK_ERROR_CODES), so tools/status_snapshot.py publishes the code, never text.
   - D1: every row of D1_SQL carries every column of D1_COLUMNS, of its type, and n_total (COUNT(*) OVER (), the same
     statement): a row missing a column or of the wrong type, a repeated seq, or fewer rows than n_total stops the check
@@ -82,10 +87,11 @@ RECEIPT_URL = re.compile(r"/r/(\d{1,18})#(.+)$")
 PR_URL = re.compile(r"^https://github\.com/[^/]+/[^/]+/pull/(\d+)(?:#(.+))?$")
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 # the columns of every D1_SQL row (n_total: how many rows the statement returned, COUNT(*) OVER ())
-# (base_tables: how many of the four sources are base tables in sqlite_master, review round 3 follow-up: a view swapped
+# (base_tables: how many of the four sources are base tables in sqlite_master: a view swapped
 # in for one of them could hide rows; anything but 4 stops the check)
 D1_COLUMNS = ("seq", "path", "would_credit", "accepted_at", "credit_at", "state", "credit", "kind", "n_total", "base_tables")
 D1_SOURCES = ("sub_accept", "sub_accept_double", "sub_queue", "sub_receipts")
+D1_ACCEPT_INFO_SQL = "PRAGMA table_info(sub_accept)"
 
 
 class CheckInputError(ValueError):
@@ -112,22 +118,29 @@ MS = "CAST(ROUND((julianday({x}) - 2440587.5) * 86400000) AS INTEGER)"
 # (lib/acceptshadow.ts; both created together); sub_queue and sub_receipts are the store's. {since_ms}: an integer
 # (since_ms()). A row
 # whose credit time is set but does not parse is returned too (fail closed: run_check stops on it, naming its seq).
-# credit_at for kind 'landing' is landed_at (not updated_at, which retries can change). The ordinary branch also keeps
-# credit-pending landings; refused landings are not expected to receive a new award. An invalid/missing landing time
+# Count credited receipts in any state. Acceptance credit uses credited_at when available, or mirror_state;
+# queue credit 'ok' also retains receipts after a requeue. The ordinary branch also keeps credit-pending landings.
+# credit_at for kind 'landing' is landed_at, falling back to accepted_at for an acceptance without a landing time
+# (never updated_at, which retries can change). An invalid/missing landing time
 # or receipt path must reach validation, never disappear. n_total counts the whole union in the same SELECT.
-D1_SQL = """WITH accept_window AS (
-SELECT a.seq, a.path, a.would_credit, a.accepted_at, d.credit_at, q.state, q.credit, 'accept' AS kind
+D1_SQL = """WITH accept_rows AS (
+SELECT a.seq, a.path, a.would_credit, a.accepted_at,
+       COALESCE(d.credit_at, {credited_at}, CASE WHEN a.mirror_state IN ('pending', 'done') THEN a.accepted_at END) AS credit_at,
+       q.state, q.credit, 'accept' AS kind
 FROM sub_accept a LEFT JOIN sub_accept_double d ON d.seq = a.seq LEFT JOIN sub_queue q ON q.seq = a.seq
-WHERE """ + MS.format(x=CREDIT_AT.format(d="d", a="a")) + """ >= {since_ms}
-   OR (""" + CREDIT_AT.format(d="d", a="a") + """ IS NOT NULL AND julianday(""" + CREDIT_AT.format(d="d", a="a") + """) IS NULL)
+), accept_window AS (
+SELECT * FROM accept_rows a
+WHERE """ + MS.format(x=CREDIT_AT.format(d="a", a="a")) + """ >= {since_ms}
+   OR (""" + CREDIT_AT.format(d="a", a="a") + """ IS NOT NULL AND julianday(""" + CREDIT_AT.format(d="a", a="a") + """) IS NULL)
 ), expected AS (
 SELECT * FROM accept_window
 UNION ALL
 SELECT q.seq, (SELECT r.path FROM sub_receipts r WHERE r.seq = q.seq),
-       NULL, NULL, q.landed_at, q.state, q.credit, 'landing'
-FROM sub_queue q
-WHERE q.state = 'landed' AND COALESCE(q.credit, '') <> 'refused'
-  AND (""" + MS.format(x="q.landed_at") + """ >= {since_ms} OR julianday(q.landed_at) IS NULL)
+       NULL, NULL, COALESCE(q.landed_at, a.accepted_at), q.state, q.credit, 'landing'
+FROM sub_queue q LEFT JOIN sub_accept a ON a.seq = q.seq
+WHERE (q.credit = 'ok' OR (q.state = 'landed' AND COALESCE(q.credit, '') <> 'refused'))
+  AND (""" + MS.format(x="COALESCE(q.landed_at, a.accepted_at)") + """ >= {since_ms}
+       OR julianday(COALESCE(q.landed_at, a.accepted_at)) IS NULL)
   AND NOT EXISTS (SELECT 1 FROM accept_window a WHERE a.seq = q.seq)
 )
 SELECT e.*, COUNT(*) OVER () AS n_total,
@@ -204,9 +217,19 @@ def since_ms(s):
     return ms
 
 
-def d1_sql(since):
-    """D1_SQL for this --since (ISO text or ms)."""
-    return D1_SQL.format(since_ms=since_ms(since))
+def d1_sql(since, has_credited_at=False):
+    """D1_SQL for this --since (ISO text or ms), using only columns present in sub_accept."""
+    return D1_SQL.format(since_ms=since_ms(since), credited_at="a.credited_at" if has_credited_at else "NULL")
+
+
+def read_d1_expected(query, since):
+    """Detect the optional credited_at column read-only, then read the expected receipts."""
+    since = since_ms(since)
+    columns = query(D1_ACCEPT_INFO_SQL)
+    if not isinstance(columns, list) or not columns or any(
+            not isinstance(c, dict) or not isinstance(c.get("name"), str) for c in columns):
+        raise CheckInputError("d1_unreadable", "sub_accept schema read off shape")
+    return query(d1_sql(since, has_credited_at=any(c["name"] == "credited_at" for c in columns)))
 
 
 def since_arg(s):
@@ -246,7 +269,8 @@ def check_d1_rows(rows):
             raise CheckInputError("d1_rows_partial", f"D1 row seq {seq}: a column of the wrong type")
         if r["kind"] not in ("accept", "landing"):
             raise CheckInputError("d1_rows_partial", f"D1 row seq {seq}: kind off shape")
-        if r["kind"] == "landing" and (r["state"] != "landed" or r["credit"] == "refused" or ms_of(r["credit_at"]) is None):
+        if r["kind"] == "landing" and (not (r["credit"] == "ok" or (r["state"] == "landed" and r["credit"] != "refused"))
+                                       or ms_of(r["credit_at"]) is None):
             raise CheckInputError("d1_rows_partial", f"D1 row seq {seq}: landing state or time off shape")
         if not (isinstance(n, int) and not isinstance(n, bool) and n == len(rows)):
             raise CheckInputError("d1_rows_partial", f"D1 export: {len(rows)} rows, the statement counted {str(n)[:20]}")
@@ -261,12 +285,11 @@ def check_d1_rows(rows):
 def d1_rows(args):
     """The D1 export: rows of D1_SQL, from wrangler (--d1 remote), a saved wrangler --json file, or a SQLite file;
     checked whole (check_d1_rows) before anything reads it."""
-    sql = d1_sql(args.since)
     if args.d1_sqlite:
         con = sqlite3.connect(f"file:{args.d1_sqlite}?mode=ro", uri=True)
         con.row_factory = sqlite3.Row
         try:
-            return check_d1_rows([dict(r) for r in con.execute(sql)])
+            return check_d1_rows(read_d1_expected(lambda sql: [dict(r) for r in con.execute(sql)], args.since))
         except sqlite3.Error:
             raise CheckInputError("d1_unreadable", "D1 SQLite read failed") from None
         finally:
@@ -278,11 +301,17 @@ def d1_rows(args):
         db = os.environ.get("OMA_SCORECARD_DB", "oma-submissions")
         if db in ("oma-catalog", "lts-bio-desk", "lts-proposals"):
             die(f"refused database {db}")
-        out = subprocess.run(["npx", "--no-install", "wrangler", "d1", "execute", db, "--remote", "--json", "--command", sql],
-                             capture_output=True, text=True, timeout=300)
-        if out.returncode != 0:
-            die(f"wrangler failed: {out.stderr[-400:] or out.stdout[-400:]}")
-        data = json.loads(out.stdout)
+        def query(sql):
+            out = subprocess.run(["npx", "--no-install", "wrangler", "d1", "execute", db, "--remote", "--json", "--command", sql],
+                                 capture_output=True, text=True, timeout=300)
+            if out.returncode != 0:
+                raise CheckInputError("d1_unreadable", "D1 read failed")  # never echo wrangler's output (upstream text)
+            try:
+                data = json.loads(out.stdout)
+            except ValueError:
+                raise CheckInputError("d1_unreadable", "D1 read failed") from None
+            return d1_statement_rows(data)
+        return check_d1_rows(read_d1_expected(query, args.since))
     else:
         die("one of --d1 remote, --d1-json <file>, --d1-sqlite <file> is needed")
     return check_d1_rows(d1_statement_rows(data))
@@ -300,7 +329,7 @@ def _d1_clean(o):
 
 
 def d1_statement_rows(data, api_only=False):
-    """The rows of ONE D1 statement, fail closed (review round 3, P1 1): the API's answer {"success": true, "errors": [],
+    """The rows of ONE D1 statement, fail closed: the API's answer {"success": true, "errors": [],
     "result": [statement]} or (unless api_only) wrangler --json's [statement], the statement {"success": true,
     "results": [...]}. A missing or non-true success, or a non-empty errors array, at either level is
     CheckInputError d1_unreadable, even beside rows (a partial result next to an error is never read as whole); so are
@@ -336,7 +365,7 @@ def problem_of(path):
 # for SELECT that applies to it. Anything else (a narrower USING, no policy) may show part of the log: false.
 _APPLIES = ("EXISTS (SELECT 1 FROM pg_catalog.unnest(p.roles) AS x(rn) WHERE CASE WHEN x.rn = 'public' THEN true "
             "ELSE pg_catalog.pg_has_role(current_user, x.rn, 'USAGE') END)")
-# (review round 3, P1 2: only a real table counts, relkind 'r' or partitioned 'p', checked before every RLS branch: a view
+# (only a real table counts, relkind 'r' or partitioned 'p', checked before every RLS branch: a view
 # has relrowsecurity false and could hide rows; every catalog name is pg_catalog-qualified, so no object on the
 # search_path can stand in for one)
 AWARD_LOG_FULL_VIEW = f"""(SELECT c.relkind IN ('r', 'p') AND (
@@ -523,6 +552,9 @@ def main(argv=None):
     for name in ("d1-sql", "awards-sql", "check"):
         p = sub.add_parser(name)
         p.add_argument("--since", required=True, type=since_arg)
+        if name == "d1-sql":
+            p.add_argument("--has-credited-at", action="store_true",
+                           help="include sub_accept.credited_at after confirming it with PRAGMA table_info(sub_accept)")
         if name != "d1-sql":
             p.add_argument("--d1", choices=["remote"])
             p.add_argument("--d1-json")
@@ -536,7 +568,7 @@ def main(argv=None):
             p.add_argument("--json", action="store_true", help="print the rows as JSON lines")
     a = ap.parse_args(argv)
     if a.cmd == "d1-sql":
-        print(d1_sql(a.since) + ";")
+        print(d1_sql(a.since, has_credited_at=a.has_credited_at) + ";")
         return 0
     try:
         return _run(a)
