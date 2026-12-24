@@ -48,10 +48,10 @@ const CLAIM = "c20261219000000abcd", ENV = "e".repeat(40), STMT = "statements/s1
 const sha = (n) => String(n % 10).repeat(64), blob = (n) => String(n % 10).repeat(40);
 /** A store with its tables, an index of main (fresh unless `stale`), receipts: [seq, path, state, claim?], and a PR
  *  ledger seeded complete through NOW with no open pull request (unless ledger: false: none). */
-async function setup(rows, { stale = false, ledger = true } = {}) {
+async function setup(rows, { stale = false, ledger = true, creditFinal = false } = {}) {
   resetAcceptSchema(); resetPrLedgerSchema(); resetAcceptUnmirrored();
   const db = new DatabaseSync(":memory:");
-  const store = new D1SubmitStore(d1(db));
+  const store = new D1SubmitStore(d1(db), { creditFinal });
   await store.init();
   db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at, observed_at, obs_commit, gen, load_gen) VALUES (1, ?, ?, ?, ?, 3, 2)")
     .run(ENV, ISO(-60_000), stale ? ISO(-3 * 3600_000) : ISO(-60_000), ENV);
@@ -79,7 +79,7 @@ const file = (seq, path, o = {}) => ({ seq, path, sha256: sha(seq), gitBlob: blo
 async function deps(o = {}) {
   const k = o.key ?? await makeKey();
   const keys = await parseReceiptKeys({ [k.id]: k.pub, ...(o.test ? { [S.key_id]: S.pub_b64 } : {}) }, { allowTest: o.test === true });
-  return { k, deps: { maxAgeMs: 30 * 60_000, verify: (rc, e, now) => verifyReceipt(rc, keys, e, now),
+  return { k, deps: { creditFinal: o.creditFinal === true, maxAgeMs: 30 * 60_000, verify: (rc, e, now) => verifyReceipt(rc, keys, e, now),
     ...(o.store ? { live: (q, c, n) => o.store.acceptCreditStmts(q, c, n) } : {}) } };
 }
 const receiptFor = (k, f, o = {}) => k.sign({
@@ -231,8 +231,8 @@ test("prerequisites: null (unknown) is never 'none'; [] is none; a blob not main
 
 // --- LIVE (OMA_ACCEPT_CREDIT): lib/submitstore.ts acceptCreditStmts in the action's batch ---------------------------
 test("live: accepted waits without credit; mirrored latches final credit, independently of catalogue history", async () => {
-  const t = await setup([[60, "proofs/a.lean", "claimed", CLAIM], [61, "proofs/b.lean", "queued"], [62, "proofs/c.lean", "claimed", CLAIM]]);
-  const { k, deps: dp } = await deps({ store: t.store }); t.deps = dp;
+  const t = await setup([[60, "proofs/a.lean", "claimed", CLAIM], [61, "proofs/b.lean", "queued"], [62, "proofs/c.lean", "claimed", CLAIM]], { creditFinal: true });
+  const { k, deps: dp } = await deps({ store: t.store, creditFinal: true }); t.deps = dp;
   const others = () => ({ q: t.db.prepare("SELECT * FROM sub_queue WHERE seq != 60 ORDER BY seq").all(),
     rest: Object.fromEntries(Object.entries(dump(t.db)).filter(([n]) => !["sub_queue", "sub_waste_hours"].includes(n))) });
   const before = others();
@@ -265,7 +265,7 @@ test("live: accepted waits without credit; mirrored latches final credit, indepe
   assert.equal((await t.store.counts()).credit_owed ?? 0, 0);
   assert.equal((await t.store.counts()).credit_ok ?? 0, 0);
   assert.equal((await t.store.submission("sub1", NOW)).receipts.find((r) => r.seq === 60).mirrorState, "pending");
-  assert.deepEqual(acceptedCreditGate("accepted", true, await t.store.acceptedReceipt(60), ENV), { ok: false, error: "not_landed" });
+  assert.deepEqual(acceptedCreditGate("accepted", true, await t.store.acceptedReceipt(60), ENV, true), { ok: false, error: "not_landed" });
   // OIDC accepts need no history row. Clock observations, even far ahead, cannot make a pending accept final.
   t.db.prepare("UPDATE main_sync SET observed_at = ?").run(ISO(3600_000));
   assert.deepEqual(await t.store.owed(NOW, 10, true), []);
@@ -295,15 +295,15 @@ test("live: accepted waits without credit; mirrored latches final credit, indepe
   assert.deepEqual(credited.map((r) => [r.accepted, r.credited]), [[true, true]]);
   const due = async () => (await t.store.owed(NOW, 10, true)).map((x) => [x.seq, x.state, x.landedSha]);
   assert.deepEqual(await due(), [[60, "accepted", m]], "no history at all: mirror commit, never env_commit");
-  assert.deepEqual(acceptedCreditGate("accepted", true, await t.store.acceptedReceipt(60), m), { ok: true });
-  assert.deepEqual(acceptedCreditGate("accepted", true, await t.store.acceptedReceipt(60), ENV), { ok: false, error: "not_landed" });
+  assert.deepEqual(acceptedCreditGate("accepted", true, await t.store.acceptedReceipt(60), m, true), { ok: true });
+  assert.deepEqual(acceptedCreditGate("accepted", true, await t.store.acceptedReceipt(60), ENV, true), { ok: false, error: "not_landed" });
   // Unrelated later catalogue edits and a full history reset must never undo finality.
   t.db.prepare("INSERT INTO main_sync_hist (commit_sha, first_at, last_at, rules) VALUES (?, ?, ?, ?)").run(m, ISO(0), ISO(0), "rules-before");
   t.db.exec("UPDATE main_sync_hist SET rules = 'rules-after'; UPDATE main_sync SET pending = 'reload'");
   assert.deepEqual(await due(), [[60, "accepted", m]]);
   t.db.exec("DELETE FROM main_sync_hist; DELETE FROM main_sync");
   assert.deepEqual(await due(), [[60, "accepted", m]]);
-  assert.deepEqual(acceptedCreditGate("accepted", true, await t.store.acceptedReceipt(60), m), { ok: true });
+  assert.deepEqual(acceptedCreditGate("accepted", true, await t.store.acceptedReceipt(60), m, true), { ok: true });
   assert.equal(await t.store.mirrorRequeue(mirrorAcceptances(t.db, [60]), "basis_changed", NOW), 0, "a late held report cannot revoke finality");
   // Completed rows from the earlier mirror need no queue landing backfill to settle their final credit.
   t.db.exec("UPDATE sub_queue SET landed_sha = NULL WHERE seq = 60");
@@ -335,13 +335,13 @@ test("live: never a test key, unknown prerequisites, an unsigned, unheld or expi
 
 test("the verdict gate: only state accepted, the switch on, a creditable row finalized at its mirror commit", () => {
   const acc = { creditable: true, mirrorState: "done", mirrorSha: ENV };
-  assert.deepEqual(acceptedCreditGate("accepted", true, { ...acc, mirrorState: "pending" }, ENV), { ok: false, error: "not_landed" });
-  assert.deepEqual(acceptedCreditGate("accepted", true, acc, ENV), { ok: true });
-  assert.deepEqual(acceptedCreditGate("accepted", false, acc, ENV), { ok: false, error: "not_landed" }, "switch off: as today");
-  assert.deepEqual(acceptedCreditGate("landed", true, acc, ENV), { ok: false, error: "not_landed" });
-  assert.deepEqual(acceptedCreditGate("accepted", true, null, ENV), { ok: false, error: "not_creditable" });
-  assert.deepEqual(acceptedCreditGate("accepted", true, { ...acc, creditable: false }, ENV), { ok: false, error: "not_creditable" });
-  assert.deepEqual(acceptedCreditGate("accepted", true, acc, "f".repeat(40)), { ok: false, error: "not_landed" });
+  assert.deepEqual(acceptedCreditGate("accepted", true, { ...acc, mirrorState: "pending" }, ENV, true), { ok: false, error: "not_landed" });
+  assert.deepEqual(acceptedCreditGate("accepted", true, acc, ENV, true), { ok: true });
+  assert.deepEqual(acceptedCreditGate("accepted", false, acc, ENV, true), { ok: false, error: "not_landed" }, "switch off: as today");
+  assert.deepEqual(acceptedCreditGate("landed", true, acc, ENV, true), { ok: false, error: "not_landed" });
+  assert.deepEqual(acceptedCreditGate("accepted", true, null, ENV, true), { ok: false, error: "not_creditable" });
+  assert.deepEqual(acceptedCreditGate("accepted", true, { ...acc, creditable: false }, ENV, true), { ok: false, error: "not_creditable" });
+  assert.deepEqual(acceptedCreditGate("accepted", true, acc, "f".repeat(40), true), { ok: false, error: "not_landed" });
 });
 
 // --- Julian's field notes: snapshot_commit, checker_sha256 ------------------------------------------------------------
@@ -858,8 +858,8 @@ test("no ledger (pr_ledger_unknown on every row): would_credit_sans_ledger and t
 
 // --- the kill switch and the runner re-check --------------------------------------------------------------------------
 test("a re-check mismatch sets the kill switch in D1: nothing more is credited at acceptance or mirrored; what was credited stays", async () => {
-  const t = await setup([[110, "proofs/a.lean", "claimed", CLAIM], [111, "proofs/b.lean", "claimed", CLAIM], [112, "proofs/c.lean", "claimed", CLAIM]]);
-  const { k, deps: dp } = await deps({ store: t.store }); t.deps = dp;
+  const t = await setup([[110, "proofs/a.lean", "claimed", CLAIM], [111, "proofs/b.lean", "claimed", CLAIM], [112, "proofs/c.lean", "claimed", CLAIM]], { creditFinal: true });
+  const { k, deps: dp } = await deps({ store: t.store, creditFinal: true }); t.deps = dp;
   const sig = async (n, p) => { const f = file(n, p); return { ...f, receipt: await receiptFor(k, f) }; };
   assert.deepEqual((await run(t, [await sig(110, "proofs/a.lean")])).map((r) => [r.accepted, r.credited]), [[true, false]]);
   assert.equal(await acceptKillRecord(t.dbx), null);
@@ -958,8 +958,8 @@ test("P1-7 (reproduced first): more than 100 prerequisites are refused (prereqs_
 });
 
 test("P1-4 (reproduced first): a file the lane's own landing rules do not admit now (headers, flags, rules, stop) is never credited (not_admitted)", async () => {
-  const t = await setup([[190, "proofs/a.lean", "claimed", CLAIM], [191, "proofs/b.lean", "claimed", CLAIM], [192, "proofs/c.lean", "claimed", CLAIM]]);
-  const { k, deps: dp } = await deps({ store: t.store }); t.deps = dp;
+  const t = await setup([[190, "proofs/a.lean", "claimed", CLAIM], [191, "proofs/b.lean", "claimed", CLAIM], [192, "proofs/c.lean", "claimed", CLAIM]], { creditFinal: true });
+  const { k, deps: dp } = await deps({ store: t.store, creditFinal: true }); t.deps = dp;
   const sig = async (f) => ({ ...f, receipt: await receiptFor(k, f) });
   // (08045ec credited a shorter replacement that dropped main's -- Credit: line: the lane's header rule runs only in plan())
   const res = await run(t, [await sig(file(190, "proofs/a.lean", { admit: "replacement proof for proofs/a.lean must preserve existing -- Credit: and -- Source: header lines" })),
@@ -1252,8 +1252,8 @@ test("RED ALERT (shadow): a would-double-credit row is alerted: a durable row, a
 });
 
 test("RED ALERT (live): a credited row whose path main holds with other bytes, and a path credited twice, are alerted; the credits stay, the rows stay on their path", async () => {
-  const t = await setup([[340, "proofs/q.lean", "claimed", CLAIM], [341, "proofs/q.lean", "claimed", CLAIM], [342, "proofs/w.lean", "claimed", CLAIM]]);
-  const { k, deps: dp } = await deps({ store: t.store }); t.deps = dp;
+  const t = await setup([[340, "proofs/q.lean", "claimed", CLAIM], [341, "proofs/q.lean", "claimed", CLAIM], [342, "proofs/w.lean", "claimed", CLAIM]], { creditFinal: true });
+  const { k, deps: dp } = await deps({ store: t.store, creditFinal: true }); t.deps = dp;
   const go = async (n, path) => { const f = file(n, path); return (await logged(async () => (await run(t, [{ ...f, receipt: await receiptFor(k, f) }]))[0])); };
   const a = await go(340, "proofs/q.lean");
   assert.deepEqual([a.value.accepted, a.value.credited, a.lines.length], [true, false, 0], "the first acceptance: no credit or alert");
@@ -1424,8 +1424,8 @@ test("receipt id: an unverified receipt never takes the slot; a different hz1 se
 });
 
 async function requeueFixture(credit = 'owed', attempts = 1, legacy = false) {
-  const t = await setup([[800, 'proofs/requeue.lean', 'claimed', CLAIM]]);
-  const { k, deps: dp } = await deps({ store: t.store }); t.deps = dp;
+  const t = await setup([[800, 'proofs/requeue.lean', 'claimed', CLAIM]], { creditFinal: true });
+  const { k, deps: dp } = await deps({ store: t.store, creditFinal: true }); t.deps = dp;
   const f = file(800, 'proofs/requeue.lean');
   await run(t, [{ ...f, receipt: await receiptFor(k, f, { seq: 1712, client_batch_id: `${CLAIM}-p1` }) }]);
   t.db.prepare("INSERT INTO sub_submissions VALUES ('sub1', 'alice', ?, 'ag', 'mo', '', '', 'k', 1, 1, 'live', '[]')").run(ISO(-86_400_000));
@@ -1617,8 +1617,8 @@ test('mirror requeue never makes attempts negative and releases reservations by 
 
 test("definitively skipped mirror rows requeue without credit and release reservations; retries and late reports are harmless", async () => {
   for (const reason of ["basis_changed", "mirror_conflict", "duplicate", "already_proved:twin other is on main"]) {
-    const t = await setup([[800, "proofs/requeue.lean", "claimed", CLAIM]]);
-    const { k, deps: dp } = await deps({ store: t.store }); t.deps = dp;
+    const t = await setup([[800, "proofs/requeue.lean", "claimed", CLAIM]], { creditFinal: true });
+    const { k, deps: dp } = await deps({ store: t.store, creditFinal: true }); t.deps = dp;
     const f = file(800, "proofs/requeue.lean");
     await run(t, [{ ...f, receipt: await receiptFor(k, f) }]);
     t.db.prepare("INSERT INTO sub_submissions VALUES ('sub1', 'alice', ?, 'ag', 'mo', '', '', 'k', 1, 1, 'live', '[]')").run(ISO(-86_400_000));
@@ -1654,8 +1654,8 @@ test("mirror finalization and requeue roll back atomically on failure", async ()
 
 
 test("queue credit counts ignore legacy pending credit labels and count only latched mirror finals", async () => {
-  const t = await setup([[820, "proofs/legacy.lean", "claimed", CLAIM]]);
-  const { k, deps: dp } = await deps({ store: t.store }); t.deps = dp;
+  const t = await setup([[820, "proofs/legacy.lean", "claimed", CLAIM]], { creditFinal: true });
+  const { k, deps: dp } = await deps({ store: t.store, creditFinal: true }); t.deps = dp;
   const f = file(820, "proofs/legacy.lean");
   await run(t, [{ ...f, receipt: await receiptFor(k, f) }]);
   t.db.exec("UPDATE sub_queue SET credit = 'owed'");
@@ -1693,8 +1693,8 @@ test("mirror reports bind the persisted claim and signed counter atomically acro
 
 test("a legacy pending acceptance never reopens settled credit on mirror finalization", async () => {
   for (const credit of ["ok", "refused"]) {
-    const t = await setup([[850, "proofs/settled.lean", "claimed", CLAIM]]);
-    const { k, deps: dp } = await deps({ store: t.store }); t.deps = dp;
+    const t = await setup([[850, "proofs/settled.lean", "claimed", CLAIM]], { creditFinal: true });
+    const { k, deps: dp } = await deps({ store: t.store, creditFinal: true }); t.deps = dp;
     const f = file(850, "proofs/settled.lean");
     await run(t, [{ ...f, receipt: await receiptFor(k, f) }]);
     t.db.prepare("UPDATE sub_queue SET credit = ?").run(credit);

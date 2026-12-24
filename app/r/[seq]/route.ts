@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { guarded, json } from "@/lib/desk";
 import { receiptLine } from "@/lib/submitcore";
 import { submitStore } from "@/lib/submitenv";
+import { acceptCreditAtAcceptance } from "@/lib/acceptenv";
 
 /**
  * A receipt's public link (/r/<seq>, the ledger's link for a file landed from the site, with "#<path>"): the receipt's
@@ -21,7 +22,7 @@ async function get(_req: Request, ctx: { params: Promise<{ seq: string }> }) {
     seq, line: receiptLine(r), entryHash: r.entryHash, handle: r.handle, path: r.path, receivedAt: r.receivedAt,
     submission: `/api/submissions/${r.submission}`,
     ...(mine?.state ? { state: mine.state, ...(mine.landed ? { landed: mine.landed } : {}), ...(mine.reason ? { reason: mine.reason } : {}) } : {}),
-    ...(mine?.state === "accepted" ? {
+    ...(!acceptCreditAtAcceptance() && mine?.state === "accepted" ? {
       mirrorState: mine.mirrorState ?? null,
       ...(mine.mirrorState === "done"
         ? {

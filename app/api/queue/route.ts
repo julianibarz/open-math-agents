@@ -96,8 +96,9 @@ async function get(req: Request) {
  *          state, a credit or the claims' order: {ok, shadow: true, results: [{seq, wouldCredit, wouldCreditSansLedger, refuse (all reasons),
  *          sigOk, credited, accepted?}]}.
  *          With OMA_ACCEPT_CREDIT "1" (LIVE, off by default): a file whose row says would_credit with a production receipt,
- *          still held by this claim, becomes 'accepted' (checked, waiting to land; no credit yet) in the same batch;
- *          accepted: true and credited: false until mirrored for each such file (shadow: false); the first ~75 s after the switch is first seen on (the D1
+ *          still held by this claim, becomes 'accepted' with credit owed in the same batch. OMA_ACCEPT_CREDIT_FINAL "1"
+ *          defers that credit until mirrored (accepted: true, credited: false); otherwise credited: true (shadow: false).
+ *          The first ~75 s after the switch is first seen on (the D1
  *          row sub_meta 'accept_credit_on') still a shadow (shadow: true). With a lane key (the accept lane): admit,
  *          envOnMain, admitAt and replacesBlob are the site's own (lib/acceptadmit.ts laneAdmit), the lane's ignored;
  *          refuse carries "admit:<code>"
@@ -105,7 +106,7 @@ async function get(req: Request) {
  *          [{seq, path, sha256, gitBlob, content, acceptedAt, envCommit, acceptance, receipt: {record, sig, key_id}}]}, ascending seq
  *   mirror_requeue {seqs, acceptances, reason}: atomically return matching pending acceptances to the queue.
  *   mirrored {seqs, acceptances, mirror_sha, mergedAt?, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state
- *          'done'); latches finality and makes credit due idempotently: {ok, updated}. All three: 409 accept_killed (the kill switch) or
+ *          'done'); latches finality and, with FINAL on, makes credit due idempotently: {ok, updated}. All three: 409 accept_killed (the kill switch) or
  *          accept_credit_off (OMA_ACCEPT_CREDIT off)
  *   pr_ledger_put {gen, part, parts, seed, base_gen, final, through_at, from_at, rows: [{path, filing_at, pr, merged, blob}], epoch,
  *          contract: 12} (or the probe {probe: true}, or {invalidate: true, reason, contract: 12}): the PR ledger bridge
@@ -266,7 +267,7 @@ async function post(req: Request) {
       return json({ ok: true, released, ...(released.length ? {} : { note: "that receipt is not quarantined" }) });
     }
     case "owed": {
-      // (OMA_ACCEPT_CREDIT on and not killed: final mirrored receipts too, landedSha their mirror commit)
+      // CREDIT on and not killed: accepted receipts too; FINAL selects the mirror commit instead of env_commit.
       const sh = (await acceptEnv())?.acceptShadowEnv();
       const withAccepted = !!sh && sh.credit && !sh.kill && (await acceptKillRecord(sh.db)) === null;
       if (withAccepted) await ensureAcceptSchema(sh!.db);
@@ -330,7 +331,7 @@ async function post(req: Request) {
       // (lib/acceptshadow.ts acceptCreditArmed: until then a shadow); off: shadow only
       const armed = sh.credit && (await acceptCreditArmed(sh.db, now));
       const live = armed ? (seq: number, claim: string, at: Date) => store.acceptCreditStmts(seq, claim, at) : undefined;
-      return json({ ok: true, shadow: !armed, results: await acceptShadow(sh.db, b.claim, files, now, { verify: sh.verify, maxAgeMs: sh.maxAgeMs, live }) });
+      return json({ ok: true, shadow: !armed, results: await acceptShadow(sh.db, b.claim, files, now, { verify: sh.verify, maxAgeMs: sh.maxAgeMs, live, creditFinal: !sh.credit || sh.creditFinal }) });
     }
     case "mirrored":
     case "mirror_requeue":

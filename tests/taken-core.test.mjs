@@ -192,7 +192,7 @@ test("site queue: an accepted receipt is checked and waiting to land whatever it
     ["proofs/oeis-a212211.lean", { seq: 7, handle: "bob", receivedAt: old, accepted: true }], // through the twin
     ["proofs/plain.lean", { seq: 11, handle: "bob", receivedAt: old }],                        // not accepted: 24 hours only
   ]);
-  const v = takenView(["old", "mine", "g", "oeis-a212210", "plain"], "alice", m, new Set(), "o/r", q, NOW, new Set(["griefer"]));
+  const v = takenView(["old", "mine", "g", "oeis-a212210", "plain"], "alice", m, new Set(), "o/r", q, NOW, new Set(["griefer"]), true);
   assert.deepEqual(Object.keys(v).sort(), ["g", "mine", "oeis-a212210", "old"]);
   for (const k of ["old", "mine", "g", "oeis-a212210"]) {
     assert.equal(v[k].why, "site"); assert.equal(v[k].passed, true); assert.equal(v[k].accepted, true);

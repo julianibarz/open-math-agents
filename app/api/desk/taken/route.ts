@@ -8,6 +8,7 @@ import { takenView, twinOf, type Queued } from "@/lib/taken-core";
 import { freshMainSnapshot } from "@/lib/mainindex";
 import { queueBudget, readDeskHolds } from "@/lib/deskholds";
 import { ON_MAIN_MAX_AGE_MS } from "@/lib/deskonmain";
+import { acceptCreditAtAcceptance } from "@/lib/acceptenv";
 
 const ID_RE = /^[A-Za-z0-9_.'-]{1,200}$/;
 
@@ -62,6 +63,6 @@ export async function GET(req: Request) {
       sources.push("queue");
     }
   } catch { /* the queue cannot tell: nothing added */ }
-  return NextResponse.json({ by, sources, taken: takenView(ids, by, pending, onMain, REPO, queued, Date.now(), capped) },
+  return NextResponse.json({ by, sources, taken: takenView(ids, by, pending, onMain, REPO, queued, Date.now(), capped, !acceptCreditAtAcceptance()) },
     { headers: { "Cache-Control": "public, s-maxage=60", "Access-Control-Allow-Origin": "*" } });
 }

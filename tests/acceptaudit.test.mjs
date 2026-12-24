@@ -32,7 +32,7 @@ let n = 0;
 async function fixture(build) {
   const file = join(dir, `f${++n}.sqlite`);
   const db = new DatabaseSync(file);
-  const store = new D1SubmitStore(d1(db));
+  const store = new D1SubmitStore(d1(db), { creditFinal: true });
   await store.init();
   for (const q of [...ACCEPT_SCHEMA, ...PR_LEDGER_SCHEMA]) db.exec(q);
   db.exec("ALTER TABLE sub_accept ADD COLUMN hz_key_id TEXT; ALTER TABLE sub_accept ADD COLUMN hz_seq INTEGER");

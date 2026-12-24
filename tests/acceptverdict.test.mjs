@@ -44,7 +44,7 @@ const stubs = {
     export const submitRestoreGuardStrict = submitRestoreGuard;
     export const submitSeqMark = {floor:async () => 0, strictFloor:async () => 0, seen:async () => {}};
     export const mainIndexMaxAgeMs = () => 1800000;`,
-  "@/lib/acceptenv": "export const acceptShadowEnv = () => globalThis.fixture.accept;",
+  "@/lib/acceptenv": "export const acceptShadowEnv = () => globalThis.fixture.accept; export const acceptCreditAtAcceptance = () => globalThis.fixture.accept.credit && !globalThis.fixture.accept.creditFinal;",
   "@/lib/ghoidc": `export const PR_INGEST_FILE = 'pr-ingest.yml'; export const verifyWorkflowToken = async token => token === 'batch' ? {
     repository:'o/r', workflow_ref:'o/r/.github/workflows/batch-pr.yml@refs/heads/main'
   } : null;`,
@@ -95,7 +95,7 @@ function d1(db, queries) {
 async function setup(t) {
   const db = new DatabaseSync(":memory:"), queries = [], dbx = d1(db, queries);
   t.after(() => db.close());
-  const store = new D1SubmitStore(dbx);
+  const store = new D1SubmitStore(dbx, {creditFinal:true});
   await store.init();
   for (const sql of ACCEPT_SCHEMA) db.exec(sql);
   db.exec("ALTER TABLE sub_accept ADD COLUMN hz_key_id TEXT; ALTER TABLE sub_accept ADD COLUMN hz_seq INTEGER");
@@ -107,7 +107,7 @@ async function setup(t) {
   db.prepare(`INSERT INTO sub_accept (seq, path, sha256, env_commit, key_id, sig_ok, accepted_at, updated_at,
     would_credit, would_credit_sans_ledger, mirror_state) VALUES (1, 'proofs/a.lean', ?, ?, 'production', 1, ?, ?, 1, 1, 'pending')`)
     .run(sha, ENV, ACCEPTED, ACCEPTED);
-  globalThis.fixture = {db, dbx, store, queries, content, accept:{db:dbx, credit:true, kill:false},
+  globalThis.fixture = {db, dbx, store, queries, content, accept:{db:dbx, credit:true, creditFinal:true, kill:false},
     writes:[], ledger:new Map(), events:[], scored:[], catalogueReads:0, sourceReads:0};
   queries.length = 0;
   return globalThis.fixture;
@@ -183,9 +183,9 @@ test("all visible credit views: provisional acceptance earns nothing and requeue
         agent: null, model: null, last_seen: ACCEPTED}], now.getTime(), solved, now.getTime(), extra, world);
       const holds = (await f.store.deskFinalHolds(true)).holds;
       for (const [p, rows] of await f.store.deskWindowHolds([path], 1, RECEIVED)) if (!holds.has(p)) holds.set(p, rows[0]);
-      const taken = takenView(["a"], "bob", new Map(), world.ids, "o/r", holds, now.getTime()).a;
+      const taken = takenView(["a"], "bob", new Map(), world.ids, "o/r", holds, now.getTime(), new Set(), true).a;
       const receipt = await (await receiptRoute.GET(new Request("https://site.test/r/1"), {params: Promise.resolve({seq: "1"})})).json();
-      const status = await ledgerStatus(f.dbx, {shadow: true, credit: f.accept.credit, kill: false, versionId: null}, now);
+      const status = await ledgerStatus(f.dbx, {shadow: true, credit: f.accept.credit, creditFinal: true, kill: false, versionId: null}, now);
       for (const view of [taken, receipt, response.results[0]]) assert.equal("points" in view, false);
       assert.equal(response.results[0].credited, false, "the lane cannot advertise provisional credit");
       for (const key of ["credit", "credited", "final", "landingFinal"]) assert.equal(key in receipt, false, key);

@@ -12,6 +12,7 @@ import type { D1Like } from "@/lib/submitstore";
  * else changes while every switch is off:
  *   OMA_ACCEPT_SHADOW "1"     the 'accept' action records sub_accept (shadow; declared "0" in cloudflare.config.ts)
  *   OMA_ACCEPT_CREDIT "1"     LIVE: also accepted for mirroring (declared "0"; the owner's and Julian's go)
+ *   OMA_ACCEPT_CREDIT_FINAL "1" defer live credit until mirrored (declared "0"; needs OMA_ACCEPT_CREDIT too)
  *   OMA_ACCEPT_KILL "1"       the kill switch: no accept write at all, the mirror's actions refused (declared "0"); the
  *                             same as the D1 row sub_meta 'accept_kill' (written by a runner re-check mismatch)
  *   OMA_HZ1_RECEIPT_KEYS      JSON key_id -> base64 raw Ed25519 public key (declared "{}"; a production key's id must be
@@ -26,6 +27,14 @@ import type { D1Like } from "@/lib/submitstore";
 export function acceptCreditLive(): boolean {
   return acceptCreditOn((env as unknown as { OMA_ACCEPT_CREDIT?: unknown }).OMA_ACCEPT_CREDIT);
 }
+/** Deferred credit is opt-in, and cannot enable acceptance credit on its own. */
+export function acceptCreditFinal(): boolean {
+  return acceptCreditLive() && acceptCreditOn((env as unknown as { OMA_ACCEPT_CREDIT_FINAL?: unknown }).OMA_ACCEPT_CREDIT_FINAL);
+}
+/** Only this mode restores base acceptance credit; OFF keeps provisional rows behind the existing landing gates. */
+export function acceptCreditAtAcceptance(): boolean {
+  return acceptCreditLive() && !acceptCreditFinal();
+}
 export function acceptKillEnv(): boolean {
   return acceptShadowOn((env as unknown as { OMA_ACCEPT_KILL?: unknown }).OMA_ACCEPT_KILL);
 }
@@ -38,7 +47,7 @@ function maxAgeMs(): number {
 }
 let receiptKeys: { src: string; keys: Promise<Map<string, Uint8Array>> } | null = null;
 export type AcceptEnv = {
-  db: D1Like; maxAgeMs: number; credit: boolean; kill: boolean;
+  db: D1Like; maxAgeMs: number; credit: boolean; creditFinal: boolean; kill: boolean;
   verify: (rc: unknown, expect: ReceiptExpect, now: Date) => Promise<ReceiptCheck>;
 };
 /**
@@ -59,7 +68,7 @@ export function acceptShadowEnv(): AcceptEnv | null {
   const src = `${allowTest ? 1 : 0}|${typeof e.OMA_HZ1_RECEIPT_KEYS === "string" ? e.OMA_HZ1_RECEIPT_KEYS : ""}`;
   if (!receiptKeys || receiptKeys.src !== src) receiptKeys = { src, keys: parseReceiptKeys(e.OMA_HZ1_RECEIPT_KEYS ?? "{}", { allowTest }) };
   const keys = receiptKeys.keys;
-  return { db: e.SUBMISSIONS, maxAgeMs: maxAgeMs(), credit, kill: acceptKillEnv(),
+  return { db: e.SUBMISSIONS, maxAgeMs: maxAgeMs(), credit, creditFinal: acceptCreditFinal(), kill: acceptKillEnv(),
     verify: async (rc, expect, now) => verifyReceipt(rc, await keys, expect, now) };
 }
 

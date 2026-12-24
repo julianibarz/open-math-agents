@@ -123,7 +123,7 @@ test("tables present: every field", async () => {
     contract: PR_LEDGER_CONTRACT, seeded_c12: true, idle: true });
   assert.ok(!("op" in body.ledger));
   assert.deepEqual(body.ledger_known, { known: true, reason: "ok", receipts_from: ISO(-7 * 86_400_000), receipts_through: ISO(-60_000) });
-  assert.deepEqual(body.switches, { accept_shadow: true, accept_credit: false, accept_kill_env: false,
+  assert.deepEqual(body.switches, { accept_shadow: true, accept_credit: false, accept_credit_final: false, accept_kill_env: false,
     kill: { present: true, at: ISO(-5_000) }, path_reserve: { required: false, active: true, unmirrored: false } });
   const h = body.would_credit_last_hour;
   assert.ok(Math.abs(Date.parse(h.since) - (Date.now() - 3600_000)) < 60_000);
@@ -168,7 +168,7 @@ test("ledger-status does not count provisional acceptance as credit, including a
   const { db, dbx } = await fullDb();
   db.prepare("DELETE FROM sub_accept").run();
   acceptRow(db, 21, ISO(-60_000), 1, "pending");
-  globalThis.__env = env(dbx, { OMA_ACCEPT_CREDIT: "1" });
+  globalThis.__env = env(dbx, { OMA_ACCEPT_CREDIT: "1", OMA_ACCEPT_CREDIT_FINAL: "1" });
   const counts = async () => {
     const { accepted, would_credit, credited } = (await get()).body.would_credit_last_hour;
     return { accepted, would_credit, credited };
@@ -244,7 +244,7 @@ test("fail closed: each read error makes its part null; ledger_known unreadable;
     [/./, (b) => {
       assert.deepEqual({ ...b, now: null }, { now: null, worker: { contract: PR_LEDGER_CONTRACT, version_id: null }, ledger: null,
         ledger_known: { known: false, reason: "unreadable", receipts_from: null, receipts_through: null },
-        switches: { accept_shadow: true, accept_credit: false, accept_kill_env: false, kill: null, path_reserve: { required: true, active: true, unmirrored: true } },
+        switches: { accept_shadow: true, accept_credit: false, accept_credit_final: false, accept_kill_env: false, kill: null, path_reserve: { required: true, active: true, unmirrored: true } },
         would_credit_last_hour: null, sender: null, credit_check: null, main: null });
     }],
   ];
@@ -270,7 +270,7 @@ test("tables missing: every D1 part null, no CREATE/ALTER/write issued, nothing 
   assert.equal(body.would_credit_last_hour, null);
   assert.deepEqual(body.ledger_known, { known: false, reason: "unreadable", receipts_from: null, receipts_through: null });
   // (no sub_accept: nothing unmirrored, as acceptUnmirroredExist reads it; the shadow keeps the reservation active)
-  assert.deepEqual(body.switches, { accept_shadow: true, accept_credit: false, accept_kill_env: false, kill: null,
+  assert.deepEqual(body.switches, { accept_shadow: true, accept_credit: false, accept_credit_final: false, accept_kill_env: false, kill: null,
     path_reserve: { required: false, active: true, unmirrored: false } });
   for (const s of SENT) assert.doesNotMatch(s, /\b(CREATE|ALTER|INSERT|UPDATE|DELETE|REPLACE|DROP)\b/i, s);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master").get().n, 0);
@@ -293,7 +293,7 @@ test("no D1 binding: every D1 part null; the switches still answer", async () =>
   assert.equal(res.status, 200);
   assert.deepEqual({ ...body, now: null }, { now: null, worker: { contract: PR_LEDGER_CONTRACT, version_id: null }, ledger: null,
     ledger_known: { known: false, reason: "unreadable", receipts_from: null, receipts_through: null },
-    switches: { accept_shadow: true, accept_credit: true, accept_kill_env: true, kill: null, path_reserve: null },
+    switches: { accept_shadow: true, accept_credit: true, accept_credit_final: false, accept_kill_env: true, kill: null, path_reserve: null },
     would_credit_last_hour: null, sender: null, credit_check: null, main: null });
 });
 

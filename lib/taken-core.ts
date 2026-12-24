@@ -194,7 +194,7 @@ export function siteHolds(e: { handle: string; receivedAt: string; accepted?: tr
  * never the asker's own; a receipt waiting for the mirror (accepted) counts whatever its age, handle or author, passed
  * (r2 review P2: those three filters dropped it and labelled it passed: false). */
 export function takenView(ids: string[], me: string, taken: ReadonlyMap<string, Taken>, onMain: ReadonlySet<string>, repo: string,
-  queued: Queued = new Map(), now = Date.now(), capped: ReadonlySet<string> = new Set()) {
+  queued: Queued = new Map(), now = Date.now(), capped: ReadonlySet<string> = new Set(), creditFinal = false) {
   const out: Record<string, TakenAnswer> = {};
   for (const id of ids) {
     const twin = twinOf(id);
@@ -220,7 +220,9 @@ export function takenView(ids: string[], me: string, taken: ReadonlyMap<string, 
         if (e.accepted) {   // checked and holding its place until the mirror lands or requeues it
           out[id] = {
             taken: true, why: "site", seq: e.seq, by: e.handle, since: e.receivedAt, passed: true, accepted: true, ...(q !== id ? { twin: q } : {}),
-            hint: `${q !== id ? `proofs/${q}.lean${also}` : "This"} is checked, waiting to land (receipt ${e.seq}, ${e.receivedAt}); its place is held until the mirror lands or requeues it: take another problem.`,
+            hint: creditFinal
+              ? `${q !== id ? `proofs/${q}.lean${also}` : "This"} is checked, waiting to land (receipt ${e.seq}, ${e.receivedAt}); its place is held until the mirror lands or requeues it: take another problem.`
+              : `${q !== id ? `proofs/${q}.lean${also}` : "This"} was accepted and credited (receipt ${e.seq}, ${e.receivedAt}); it reaches main shortly: a copy earns 0 points, take another problem.`,
           };
           break;
         }

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 
 const STUBS = {
+  "@/lib/acceptenv": "export const acceptCreditAtAcceptance = () => false;",
   "next/server": `export const NextResponse = { json: (b, init = {}) => new Response(JSON.stringify(b), { status: init.status ?? 200, headers: init.headers }) };`,
   "@/lib/desk": `export const guarded = f => f; export const json = (b, status = 200) => new Response(JSON.stringify(b), { status });`,
   "@/lib/submitenv": `export const submitStore = () => globalThis.__receiptStore;`,

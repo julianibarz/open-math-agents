@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 
 const STUBS = {
+  "@/lib/acceptenv": "export const acceptCreditAtAcceptance = () => false;",
   "@/lib/submitenv": "export const submitStore = () => globalThis.__pointsStore;",
   "@/lib/desk": "export const guarded = f => f; export const json = (b, s) => Response.json(b, {status: s});",
   "next/server": "export const NextResponse = {json: (b, init) => Response.json(b, init)};",
@@ -48,7 +49,7 @@ const NOW = new Date("2026-12-24T00:00:00Z"), AT = NOW.toISOString(), PATH = "pr
 for (const finish of ["accepted", "landed"]) test(`displayed credit survives requeue, stale recheck and ${finish} without duplication`, async t => {
   resetAcceptSchema(); resetAcceptUnmirrored(); resetPrLedgerSchema();
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
-  const dbx = d1(db), store = new D1SubmitStore(dbx);
+  const dbx = d1(db), store = new D1SubmitStore(dbx, { creditFinal: true });
   globalThis.__pointsStore = store;
   await store.init(); await ensureAcceptSchema(dbx); await ensurePrLedgerSchema(dbx);
   db.prepare("INSERT INTO sub_submissions VALUES ('sub1', 'alice', ?, 'ag', 'mo', '', '', 'k', 1, 1, 'live', '[]')").run(AT);
@@ -76,9 +77,9 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
       if (!holds.has(path)) holds.set(path, entries[0]);
     }
     const onMain = world.ids;
-    const taken = takenView(["requeue"], "bob", new Map(), onMain, "fixture/repo", holds, NOW.getTime()).requeue;
+    const taken = takenView(["requeue"], "bob", new Map(), onMain, "fixture/repo", holds, NOW.getTime(), new Set(), true).requeue;
     const receipt = await (await receiptRoute.GET(new Request("https://example.test/r/1"), { params: Promise.resolve({ seq: "1" }) })).json();
-    const hour = (await ledgerStatus(dbx, { shadow: true, credit: true, kill: false, versionId: null }, NOW)).would_credit_last_hour;
+    const hour = (await ledgerStatus(dbx, { shadow: true, credit: true, creditFinal: true, kill: false, versionId: null }, NOW)).would_credit_last_hour;
     assert.ok(taken?.taken);
     // Pending holds quote no points; copy warnings still promise zero.
     // /r exposes settlement only after the mirror is final, and never a points total.
@@ -116,7 +117,7 @@ for (const finish of ["accepted", "landed"]) test(`displayed credit survives req
   const files = parseAcceptFiles([{ seq: 1, path: PATH, sha256: "a".repeat(64), gitBlob: "b".repeat(40),
     envCommit: env, verdict: "accepted", prereqs: [], admit: "ok", admitAt: env,
     envOnMain: { env, main: env }, replacesBlob: null, receipt: { key_id: "production-key" } }]);
-  const deps = { maxAgeMs: 30 * 60_000, live: (seq, claim, now) => store.acceptCreditStmts(seq, claim, now),
+  const deps = { creditFinal: true, maxAgeMs: 30 * 60_000, live: (seq, claim, now) => store.acceptCreditStmts(seq, claim, now),
     verify: async () => ({ ok: true, record: { key_id: "production-key", seq: 1, verdict: "accepted", prereqs: [],
       checker_sha256: "c".repeat(64) } }) };
   for (const retained of ["owed", "ok"]) {

@@ -8,7 +8,8 @@
  * On only while the Worker variable OMA_ACCEPT_SHADOW is "1" (default "0": the action answers 404 accept_shadow_disabled).
  * LIVE (OMA_ACCEPT_CREDIT "1", default "0", only with the owner's and Julian's go): the same evaluation, and a file it
  * would credit (a production-key receipt, never hz1-test*) waits for the mirror in the same batch (AcceptDeps.live: lib/
- * submitstore.ts acceptCreditStmts). Only the mirror report makes credit final; skipped rows return to the queue and HOLD stays pending.
+ * submitstore.ts acceptCreditStmts). Credit is owed at acceptance unless OMA_ACCEPT_CREDIT_FINAL is also "1": then
+ * only the mirror report makes credit due; skipped rows return to the queue and HOLD stays pending.
  * Everything above holds for the shadow and any file the live path leaves alone.
  *
  * Per file, in ONE D1 transaction (one INSERT ... SELECT per file, all in one batch, the answer read in the same batch),
@@ -534,6 +535,8 @@ export type AcceptDeps = {
   /** OMA_ACCEPT_CREDIT only (else absent: shadow): lib/submitstore.ts acceptCreditStmts, run in the same batch right after
    *  each file's row, so a file is accepted for mirroring only on that row's own evaluation. */
   live?: (seq: number, claim: string, now: Date) => D1Stmt[];
+  /** OMA_ACCEPT_CREDIT_FINAL (effective only with live credit): defer the credited response until mirrored. */
+  creditFinal?: boolean;
   /** The PR ledger's freshness (default PR_LEDGER_MAX_LAG_MS): read in SQL, in the row's own statement. */
   ledgerMaxLagMs?: number;
 };
@@ -631,24 +634,25 @@ export async function acceptShadow(db: D1Like, claim: string, files: AcceptFile[
   stmts.push(db.prepare(ACCEPT_FILL_ADVANCE), db.prepare(ACCEPT_DOUBLE_FILL).bind(nowIso),
     db.prepare(ACCEPT_ALERT_DOUBLE).bind(nowIso, seqs, op), db.prepare(ACCEPT_ALERT_ON_MAIN).bind(nowIso, seqs, op), db.prepare(ACCEPT_ALERT_TWICE).bind(nowIso, seqs, op),
     db.prepare(ACCEPT_OUTCOME_FILL).bind(nowIso), db.prepare(ALERT_READ).bind(nowIso, op));
-  // Accepted rows wait for the mirror; only its latched done state is final credit. Retries report the same state.
+  // FINAL waits for the mirror latch; base mode reports credit at acceptance. Retries report the same state.
   stmts.push(db.prepare(`SELECT a.seq, a.would_credit, a.would_credit_sans_ledger, a.refuse_reason, a.mirror_state, q.state FROM sub_accept a LEFT JOIN sub_queue q ON q.seq = a.seq
       WHERE a.seq IN (SELECT value FROM json_each(?)) ORDER BY a.seq`).bind(seqs));
   const res = (await db.batch(stmts)) as { results?: { seq: number; would_credit: number; would_credit_sans_ledger: number; refuse_reason: string | null; mirror_state: string | null; state: string | null }[] }[];
   logRedAlerts((res.at(-2)?.results ?? []) as unknown as AlertRow[]);
   return (res.at(-1)?.results ?? []).map((x) => ({
     seq: Number(x.seq), wouldCredit: Number(x.would_credit) === 1, wouldCreditSansLedger: Number(x.would_credit_sans_ledger) === 1, refuse: x.refuse_reason ? x.refuse_reason.split(",") : [], sigOk: sigOk.get(Number(x.seq)) ?? false,
-    credited: x.state === "accepted" && x.mirror_state === "done",
+    credited: x.state === "accepted" && (!deps.creditFinal || x.mirror_state === "done"),
     ...(x.state === "accepted" ? { accepted: true as const } : {}),
   }));
 }
 
-/** Final accepted credit names the mirror's landing commit, with no clock or catalogue-history dependency. */
-export function acceptedCreditGate(state: string, creditOn: boolean, acc: { creditable: boolean; mirrorState: string | null; mirrorSha: string | null } | null, mergeSha: string):
+/** Base credit names env_commit; opt-in final credit requires the mirror's latched landing commit. */
+export function acceptedCreditGate(state: string, creditOn: boolean, acc: { envCommit?: string | null; creditable: boolean; mirrorState?: string | null; mirrorSha?: string | null } | null, mergeSha: string, creditFinal = false):
   { ok: true } | { ok: false; error: string } {
   if (state !== "accepted" || !creditOn) return { ok: false, error: "not_landed" };
   if (!acc || !acc.creditable) return { ok: false, error: "not_creditable" };
-  if (acc.mirrorState !== "done" || !acc.mirrorSha || acc.mirrorSha !== mergeSha) return { ok: false, error: "not_landed" };
+  if (creditFinal ? acc.mirrorState !== "done" || !acc.mirrorSha || acc.mirrorSha !== mergeSha
+    : !acc.envCommit || acc.envCommit !== mergeSha) return { ok: false, error: "not_landed" };
   return { ok: true };
 }
 

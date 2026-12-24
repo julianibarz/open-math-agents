@@ -723,10 +723,12 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private mainMaxAgeMs: number | undefined;
   private prereqDeps: PrereqHoldDeps | null;
   private blobs: BlobStoreOpts;
+  private creditFinal: boolean;
   readonly blobStats: BlobStats = { put: 0, exists: 0, putFailed: 0, got: 0, getFailed: 0 };
   readonly mirrorStats: MirrorStats = { put: 0, exists: 0, failed: 0, got: 0, getFailed: 0 };
-  constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps; blobStore?: BlobStoreOpts } = {}) {
+  constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps; blobStore?: BlobStoreOpts; creditFinal?: boolean } = {}) {
     this.db = db;
+    this.creditFinal = opts.creditFinal === true;
     this.blobs = opts.blobStore ?? { mode: "d1", bucket: null };
     this.mainMaxAgeMs = opts.mainIndexMaxAgeMs && opts.mainIndexMaxAgeMs > 0 ? opts.mainIndexMaxAgeMs : undefined;   // (mainSnapshot's default)
     this.prereqDeps = opts.prereqHold ?? null;
@@ -808,7 +810,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         `SELECT t.sha256, t.path, t.seq, t.handle, q.state, q.landed_sha FROM (VALUES ${vals}) AS v
          JOIN sub_taken t ON t.sha256 = v.column1 AND t.path = v.column2 LEFT JOIN sub_queue q ON q.seq = t.seq`,
       ).bind(...args).all<{ sha256: string; path: string; seq: number; handle: string; state: string | null; landed_sha: string | null }>();
-      for (const row of r.results) out.set(takenKey(row.sha256, row.path), { seq: Number(row.seq), handle: row.handle, landed: row.state === "landed" || (row.state === "accepted" && row.landed_sha !== null) });
+      for (const row of r.results) out.set(takenKey(row.sha256, row.path), { seq: Number(row.seq), handle: row.handle, landed: row.state === "landed" || (row.state === "accepted" && (!this.creditFinal || row.landed_sha !== null)) });
       if (by.live) continue;
       // shadow: the sender's own earlier receipt of the same file is "already received" (a resend adds nothing); it
       // claims nothing, so no one else's file is kept out by it
@@ -1342,7 +1344,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     ).bind(id).all<ReceiptRow & { q_state: string | null; q_reason: string | null; q_sha: string | null; q_credit: string | null; q_slow: number | null }>(), this.waste(String(s.handle), now)]);
     const mirrorStates = new Map<number, string | null>();
     const accepted = r.results.filter((x) => x.q_state === "accepted").map((x) => x.seq);
-    if (accepted.length) {
+    if (this.creditFinal && accepted.length) {
       try {
         const states = await this.db.prepare("SELECT seq, mirror_state FROM sub_accept WHERE seq IN (SELECT value FROM json_each(?))")
           .bind(JSON.stringify(accepted)).all<{ seq: number; mirror_state: string | null }>();
@@ -1353,7 +1355,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       ...s, rejected: JSON.parse(String(s.rejected ?? "[]")), waste,
       receipts: r.results.map((x) => ({
         ...toReceipt(x),
-        ...(x.q_state === "accepted" ? { mirrorState: mirrorStates.get(x.seq) ?? null, credit: x.q_credit } : {}),
+        ...(this.creditFinal && x.q_state === "accepted" ? { mirrorState: mirrorStates.get(x.seq) ?? null, credit: x.q_credit } : {}),
         ...(x.q_state ? { state: x.q_state === "claimed" ? "queued" : x.q_state, ...(x.q_sha ? { landed: x.q_sha } : {}), ...(x.q_state === "rejected" || x.q_state === "quarantined" ? { reason: x.q_reason ?? "" }
           : (x.q_state === "queued" || x.q_state === "claimed") && /^(mirror:|already proved:)/.test(x.q_reason ?? "") ? { reason: x.q_reason! }
           : (x.q_state === "queued" || x.q_state === "claimed") && Number(x.q_slow ?? 0) > 0 ? { reason: SECOND_TRY_NOTE } : {}) } : {}),
@@ -2624,8 +2626,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * receipt the checking server accepted wait for the mirror, for the action's own D1 batch, right after its
    * sub_accept row: only while this claim holds it (as a landing's report) AND its sub_accept row says would_credit with a
    * receipt signed by a production key (sig_ok, never a test key hz1-test*): the waste window counts it decided (as a
-   * landing), its state becomes 'accepted' without new credit or a landing time. Previously recorded credit and
-   * its original score time survive reacceptance; its sub_accept row becomes
+   * landing), its state becomes 'accepted' with credit owed and the acceptance's score time. With creditFinal, both
+   * wait for the mirror. Previously recorded credit and its original score time survive reacceptance; its row becomes
    * mirror_state 'pending' (tools/accept_mirror*, the 'mirrored' action). Any other row is left as it is.
    */
   acceptCreditStmts(seq: number, claim: string, now: Date): D1Stmt[] {
@@ -2634,11 +2636,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     return [
       ...this.tallyWaste(seq, claim, false, now, ` AND ${ACCEPT_CREDITABLE("?1")} AND q.claim_until >= '${nowIso}'`),
       this.db.prepare(
-        `UPDATE sub_queue SET state = 'accepted',
+        `UPDATE sub_queue SET state = 'accepted', ${this.creditFinal ? `
            landed_sha = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN landed_sha ELSE NULL END,
            landed_at = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN landed_at ELSE NULL END,
            credit = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN credit ELSE NULL END,
-           credit_due = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN credit_due ELSE NULL END,
+           credit_due = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN credit_due ELSE NULL END,` : `
+           landed_sha = NULL, landed_at = COALESCE(landed_at, ?3),
+           credit = COALESCE(credit, 'owed'), credit_due = CASE WHEN credit IS NULL THEN NULL ELSE credit_due END,`}
            claim_until = NULL, updated_at = ?3 WHERE seq = ?1 AND claim = ?2 AND state = 'claimed' AND claim_until >= ?3 AND ${ACCEPT_CREDITABLE("?1")}`,
       ).bind(seq, claim, nowIso),
       this.db.prepare(
@@ -2661,7 +2665,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   }
   /**
    * The mirror rechecked the exact LIVE parent before pushing these bytes. Latch finality and make credit due in one
-   * transaction. A replay cannot change the landing, reopen settled credit, or un-finalize a receipt.
+   * transaction when creditFinal is on. Otherwise only record the mirror; credit stays at acceptance.
+   * A replay cannot change the landing, reopen settled credit, or un-finalize a receipt.
    */
   async mirrored(acceptances: MirrorAcceptance[], sha: string, now: Date, mergedAt?: string): Promise<number> {
     const landedAt = mirrorLandingTime(mergedAt, now);
@@ -2671,51 +2676,51 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // Compare against the matched persisted acceptance inside both writes, including legacy rows.
     const landed = `${MIRROR_ACCEPTANCES} AND julianday(a.accepted_at) <= julianday(?4)`;
     const res = await this.db.batch([
-      this.db.prepare(`UPDATE sub_queue SET landed_sha = ?2,
+      ...(this.creditFinal ? [this.db.prepare(`UPDATE sub_queue SET landed_sha = ?2,
         landed_at = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN COALESCE(landed_at, ?4) ELSE ?4 END,
         credit = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN credit ELSE 'owed' END,
         credit_due = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN credit_due ELSE NULL END, updated_at = ?3
-        WHERE seq IN (${landed}) AND state = 'accepted' AND ${ACCEPT_NOT_KILLED}`).bind(ids, sha, at, landedAt),
+        WHERE seq IN (${landed}) AND state = 'accepted' AND ${ACCEPT_NOT_KILLED}`).bind(ids, sha, at, landedAt)] : []),
       this.db.prepare(`UPDATE sub_accept SET mirror_sha = ?2, mirror_state = 'done', mirror_at = ?3, updated_at = ?3
         WHERE seq IN (${landed}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted')`).bind(ids, sha, at, landedAt),
     ]);
-    const updated = changes(res[1]);
+    const updated = changes(res.at(-1)!);
     if (updated) this.countsMem = null;
     return updated;
   }
-  /** Definitive skips clear provisional credit, retaining legacy credit. HOLD stays pending; final receipts never change. */
+  /** FINAL skips clear provisional credit; base mode preserves all credit and audit. Settled credit is never revoked. */
   async mirrorRequeue(acceptances: MirrorAcceptance[], reason: string, now: Date): Promise<number> {
     await this.init();
     const ids = JSON.stringify(acceptances), at = now.toISOString();
     const queueReason = reason.startsWith("already_proved:") ? `already proved: ${reason.slice("already_proved:".length).trim()}` : `mirror: ${reason}`;
     const pending = `sub_queue.seq IN (${MIRROR_ACCEPTANCES}) AND state = 'accepted'
-      AND (COALESCE(credit, '') NOT IN ('ok', 'refused') OR landed_at IS NOT NULL) AND ${ACCEPT_NOT_KILLED}`;
+      ${this.creditFinal ? "AND (COALESCE(credit, '') NOT IN ('ok', 'refused') OR landed_at IS NOT NULL)" : ""} AND ${ACCEPT_NOT_KILLED}`;
     const res = await this.db.batch([
       // A requeued acceptance is no longer a hypothetical shadow credit either.
-      this.db.prepare(`DELETE FROM sub_accept_double WHERE seq IN
-        (SELECT seq FROM sub_queue WHERE ${pending} AND NOT COALESCE(${ACCEPT_RECORDED_CREDIT("sub_queue")}, 0))`).bind(ids),
+      ...(this.creditFinal ? [this.db.prepare(`DELETE FROM sub_accept_double WHERE seq IN
+        (SELECT seq FROM sub_queue WHERE ${pending} AND NOT COALESCE(${ACCEPT_RECORDED_CREDIT("sub_queue")}, 0))`).bind(ids)] : []),
       // The GitHub lanes recheck it; the accept lane must not immediately retry the same unchanged basis.
       this.db.prepare(`INSERT OR REPLACE INTO sub_lane_skip2 (seq, mode, at, claim)
         SELECT seq, 'live', ?2, COALESCE(claim, 'mirror') FROM sub_queue WHERE ${pending}`).bind(ids, at),
       this.db.prepare(`DELETE FROM sub_path_reserve WHERE kind = 'accept' AND path IN
         (SELECT r.path FROM sub_receipts r JOIN sub_queue ON sub_queue.seq = r.seq WHERE ${pending})
         AND seq IN (${MIRROR_ACCEPTANCES})`).bind(ids),
-      this.db.prepare(`UPDATE sub_queue SET state = 'queued', claim = NULL, claim_until = NULL,
+      this.db.prepare(`UPDATE sub_queue SET state = 'queued', claim = NULL, claim_until = NULL, ${this.creditFinal ? `
         landed_sha = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN landed_sha ELSE NULL END,
         landed_at = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN landed_at ELSE NULL END,
         credit = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN credit ELSE NULL END,
-        credit_due = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN credit_due ELSE NULL END,
+        credit_due = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN credit_due ELSE NULL END,` : ""}
         attempts = MAX(attempts - 1, 0), retry_at = NULL, reason = ?2, updated_at = ?3
         WHERE ${pending}`).bind(ids, queueReason, at),
-      this.db.prepare(`UPDATE sub_accept SET mirror_state = NULL, mirror_sha = NULL, mirror_at = NULL,
+      this.db.prepare(`UPDATE sub_accept SET mirror_state = NULL, mirror_sha = NULL, mirror_at = NULL, ${this.creditFinal ? `
         would_credit = CASE WHEN EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND ${ACCEPT_RECORDED_CREDIT("q")}) THEN would_credit ELSE 0 END,
-        would_credit_sans_ledger = CASE WHEN EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND ${ACCEPT_RECORDED_CREDIT("q")}) THEN would_credit_sans_ledger ELSE 0 END,
+        would_credit_sans_ledger = CASE WHEN EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND ${ACCEPT_RECORDED_CREDIT("q")}) THEN would_credit_sans_ledger ELSE 0 END,` : ""}
         refuse_reason = ?2, updated_at = ?3
         WHERE seq IN (${MIRROR_ACCEPTANCES}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'queued')`).bind(ids, `mirror:${reason}`, at),
     ]);
-    const updated = changes(res[3]);
+    const updated = changes(res.at(-2)!);
     if (updated) this.countsMem = null;
     return updated;
   }
@@ -2761,8 +2766,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   async credit(results: CreditState[], now: Date) {
     await this.init();
     // The optional accept table is read only for accepted rows; ordinary/off-mode landings need no accept schema.
-    const accepted = new Set((await this.db.prepare("SELECT seq FROM sub_queue WHERE state = 'accepted' AND seq IN (SELECT value FROM json_each(?))")
-      .bind(JSON.stringify(results.map((r) => r.seq))).all<{ seq: number }>()).results.map((r) => Number(r.seq)));
+    const accepted = new Set(this.creditFinal ? (await this.db.prepare("SELECT seq FROM sub_queue WHERE state = 'accepted' AND seq IN (SELECT value FROM json_each(?))")
+      .bind(JSON.stringify(results.map((r) => r.seq))).all<{ seq: number }>()).results.map((r) => Number(r.seq)) : []);
     let n = 0;
     for (const r of results) {
       // held: its due time; owed or withheld: tried again in two hours (so entries that keep failing yield to others);
@@ -2770,23 +2775,23 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       const due = r.credit === "held" ? (r.due ?? null) : r.credit === "ok" || r.credit === "refused" ? null : (r.due ?? new Date(now.getTime() + 2 * 3600_000).toISOString());
       n += changes(await this.db.prepare(
         `UPDATE sub_queue SET credit = ?, credit_due = ?, updated_at = ? WHERE seq = ?
-          AND ${accepted.has(r.seq) ? `state = 'accepted' AND ${ACCEPT_FINAL("sub_queue.seq")}` : "state = 'landed'"}
+          AND ${!this.creditFinal ? "state IN ('landed', 'accepted')" : accepted.has(r.seq) ? `state = 'accepted' AND ${ACCEPT_FINAL("sub_queue.seq")}` : "state = 'landed'"}
           AND (credit IS NULL OR ${accepted.has(r.seq) ? "credit NOT IN ('ok', 'refused')" : "credit != 'ok'"})`,
       ).bind(r.credit, due, now.toISOString(), r.seq).run());
     }
     if (n) this.countsMem = null;
     return n;
   }
-  /** With OMA_ACCEPT_CREDIT on, include accepted receipts only after the mirror latched finality. Off is unchanged. */
+  /** CREDIT includes accepted receipts at env_commit; FINAL additionally requires the mirror latch and its commit. */
   async owed(now: Date, limit: number, withAccepted = false): Promise<CreditReceipt[]> {
     await this.init();
     // (without the files' contents: the sweep needs the receipt and the landing commit only)
     const r = await this.db.prepare(withAccepted
       ? `SELECT r.*, s.agent, s.model, '' AS content, q.state,
-         CASE WHEN q.state = 'accepted' THEN (SELECT a.mirror_sha FROM sub_accept a WHERE a.seq = q.seq) ELSE q.landed_sha END AS landed_sha FROM sub_queue q
+         CASE WHEN q.state = 'accepted' THEN (SELECT a.${this.creditFinal ? "mirror_sha" : "env_commit"} FROM sub_accept a WHERE a.seq = q.seq) ELSE q.landed_sha END AS landed_sha FROM sub_queue q
        JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission
        WHERE q.state IN ('landed', 'accepted') AND q.credit IN ('owed', 'withheld', 'held') AND (q.credit_due IS NULL OR q.credit_due <= ?)
-         AND (q.state = 'landed' OR ${ACCEPT_FINAL("q.seq")})
+         ${this.creditFinal ? `AND (q.state = 'landed' OR ${ACCEPT_FINAL("q.seq")})` : ""}
        ORDER BY COALESCE(q.credit_due, ''), q.seq LIMIT ?`
       : `SELECT r.*, s.agent, s.model, '' AS content, q.state, q.landed_sha FROM sub_queue q
        JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission
@@ -3032,10 +3037,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     for (const x of r.results) {
       const st = x.state === "claimed" ? "queued" : x.state;
       out[st] = (out[st] ?? 0) + Number(x.n);
-      if (x.credit && x.state !== "accepted") out[`credit_${x.credit}`] = (out[`credit_${x.credit}`] ?? 0) + Number(x.n);
+      if (x.credit && (!this.creditFinal || x.state !== "accepted")) out[`credit_${x.credit}`] = (out[`credit_${x.credit}`] ?? 0) + Number(x.n);
     }
     // Older pending rows may still carry a credit label. Only the durable mirror latch counts it.
-    if (r.results.some((x) => x.state === "accepted" && x.credit)) {
+    if (this.creditFinal && r.results.some((x) => x.state === "accepted" && x.credit)) {
       try {
         const final = await this.db.prepare(`SELECT q.credit, COUNT(*) AS n FROM sub_queue q
           WHERE q.state = 'accepted' AND q.credit IS NOT NULL AND ${ACCEPT_FINAL("q.seq")} GROUP BY q.credit`)

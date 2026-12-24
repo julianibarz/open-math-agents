@@ -49,7 +49,7 @@ const sha = (n) => String(n % 10).repeat(64), blob = (n) => String(n % 10).repea
 async function setup(rows, { live = true } = {}) {
   resetAcceptSchema(); resetPrLedgerSchema(); resetAcceptUnmirrored();
   const db = new DatabaseSync(":memory:");
-  const store = new D1SubmitStore(d1(db));
+  const store = new D1SubmitStore(d1(db), { creditFinal: true });
   await store.init();
   db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at, observed_at, obs_commit, gen, load_gen) VALUES (1, ?, ?, ?, ?, 3, 2)")
     .run(ENV, ISO(-60_000), ISO(-60_000), ENV);
@@ -67,7 +67,7 @@ async function setup(rows, { live = true } = {}) {
   db.exec("UPDATE pr_ledger_c9_head SET c12_gen = done_gen");
   const k = await makeKey();
   const keys = await parseReceiptKeys({ [k.id]: k.pub });
-  const deps = { maxAgeMs: 30 * 60_000, verify: (rc, e, now) => verifyReceipt(rc, keys, e, now),
+  const deps = { creditFinal: true, maxAgeMs: 30 * 60_000, verify: (rc, e, now) => verifyReceipt(rc, keys, e, now),
     ...(live ? { live: (q, c, n) => store.acceptCreditStmts(q, c, n) } : {}) };
   return { db, dbx: d1(db), store, k, deps };
 }

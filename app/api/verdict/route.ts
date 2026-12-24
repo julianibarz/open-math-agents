@@ -97,8 +97,9 @@ async function post(req: Request) {
   let claimed: ClaimedSource = null;
   // When the file reached main (lib/points.ts pointsAtMerge): points are scored at that time, as the ledger scores them.
   let mergedAt: number | null = null;
-  // a mirrored acceptance (OMA_ACCEPT_CREDIT): use the site's signed body at its final mirror commit
+  // Accepted receipts use their signed body; FINAL chooses the mirror commit instead of env_commit.
   let acceptedAt = false;
+  let creditFinal = false;
   if (b.receipt !== undefined) {
     // A file received through the site (lib/submitcore.ts) and landed by the batch job (tools/site_batch.sh): only from
     // batch-pr.yml, only once the site records it landed at that commit; credited under its receipt's link to the
@@ -113,20 +114,21 @@ async function post(req: Request) {
     // Acceptance already awarded this receipt. Both single and bulk landing replays are acknowledgements only.
     if (rec.credit === "ok") return json({ ok: true, already_credited: true });
     if (rec.state === "accepted") {
-      // (OMA_ACCEPT_CREDIT only: its receipt verified and creditable, mergeSha its mirror commit, as owed() gave it; else as
+      // (OMA_ACCEPT_CREDIT only: its receipt verified and creditable, mergeSha from owed() for this credit mode; else as
       // any receipt not landed)
       // (OMA_ACCEPT_CREDIT on, the kill switch off: lib/acceptenv.ts, loaded only here; not loadable: off)
       const ae = await import("@/lib/acceptenv").catch(() => null), sh = ae?.acceptShadowEnv();
       const live = !!sh && sh.credit && !sh.kill && (await acceptKillRecord(sh.db)) === null;
-      const gate = acceptedCreditGate(rec.state, live, live ? await store.acceptedReceipt(seq) : null, b.mergeSha);
+      creditFinal = sh?.creditFinal === true;
+      const gate = acceptedCreditGate(rec.state, live, live ? await store.acceptedReceipt(seq) : null, b.mergeSha, creditFinal);
       if (!gate.ok) return json({ error: gate.error, hint: "report the landing to /api/queue first" }, 409);
       acceptedAt = true;
     } else if (rec.state !== "landed" || rec.landedSha !== b.mergeSha) return json({ error: "not_landed", hint: "report the landing to /api/queue first" }, 409);
-    pr = receiptAsPr(acceptedAt ? { ...rec, landedSha: b.mergeSha } : rec, SITE, !acceptedAt && b.status === "modified" ? "modified" : "added");
+    pr = receiptAsPr(acceptedAt ? { ...rec, landedSha: b.mergeSha } : rec, SITE, !(acceptedAt && creditFinal) && b.status === "modified" ? "modified" : "added");
     // (a body kept in the files' bucket that could not be read now: GitHub's copy only, never an empty payload)
     claimed = rec.bodyUnavailable ? null : { source: rec.content, blob: rec.gitBlob };
     // the landing commit's time (tools/site_batch.sh), else when the site recorded the landing
-    // Accepted receipts persist the mirror commit's authenticated time in landed_at, independent of report delay.
+    // Accepted receipts persist the acceptance time (base) or mirror landing time (FINAL), independent of report delay.
     mergedAt = acceptedAt ? mergeTime(rec.landedAt) : mergeTime(b.mergedAt) ?? mergeTime(rec.landedAt);
   } else {
     const n = Number(b.pr);
