@@ -531,7 +531,7 @@ OMA_MIRROR_R2_READ_KEY_ID=READKEY run
 
 # Repeated failures are durable, loud at N, and reset only after a full fresh publication.
 : > "$T/calls"
-FAIL_FETCH=1 OMA_MIRROR_WARN_AFTER=2 snapshot && fail 'failed refresh accepted'
+OMA_MIRROR_SHORT_FETCH_RETRY=0 FAIL_FETCH=1 OMA_MIRROR_WARN_AFTER=2 snapshot && fail 'failed refresh accepted'
 [[ $(cat "$T/state/failures") == 2 ]] && grep -q 'ALERT:.*2 consecutive' "$T/producer.log" || fail 'failure threshold/count'
 python3 - "$T/store/manifest.json" <<'PYTEST' || fail 'manifest failure count'
 import json,sys
