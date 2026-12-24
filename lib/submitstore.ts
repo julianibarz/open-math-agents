@@ -2672,7 +2672,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         attempts = MAX(attempts - 1, 0), retry_at = NULL, reason = ?2, updated_at = ?3
         WHERE ${pending}`).bind(ids, queueReason, at),
       this.db.prepare(`UPDATE sub_accept SET mirror_state = NULL, mirror_sha = NULL, mirror_at = NULL,
-        would_credit = 0, would_credit_sans_ledger = 0, refuse_reason = ?2, updated_at = ?3
+        refuse_reason = ?2, updated_at = ?3
         WHERE seq IN (${MIRROR_ACCEPTANCES}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'queued')`).bind(ids, `mirror:${reason}`, at),
     ]);

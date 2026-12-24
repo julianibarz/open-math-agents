@@ -24,10 +24,15 @@ class MirrorHistory(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.input = Path(self.tmp.name, "page.json")
 
-    def run_helper(self, page, live=LIVE, raw=False):
+    def run_helper(self, page, live=LIVE, raw=False, previous=None):
         self.input.write_text(page if raw else json.dumps(page), encoding="utf-8")
+        extra = []
+        if previous is not None:
+            old = Path(self.tmp.name, "previous.json")
+            old.write_text(json.dumps(previous))
+            extra = [str(old)]
         return subprocess.run([sys.executable, "-I", str(ROOT / "tools/mirror_history.py"), live,
-                               str(self.input)], capture_output=True, text=True)
+                               str(self.input), *extra], capture_output=True, text=True)
 
     def parsed(self, page, live=LIVE):
         result = self.run_helper(page, live)
@@ -49,6 +54,31 @@ class MirrorHistory(unittest.TestCase):
         result = self.parsed([commit(LIVE, [PARENT]), commit(BRANCH)])
         self.assertFalse(result["complete"])
         self.assertEqual([c["sha"] for c in result["commits"]], [LIVE])
+
+    def test_new_tip_splices_old_chain_and_preserves_cursor_and_complete(self):
+        for complete in (False, True):
+            old = self.parsed([commit(PARENT, [ROOT_SHA])] + ([commit(ROOT_SHA)] if complete else []), PARENT)
+            # The API need only return the new commit: its explicit parent joins
+            # the cached old tip. No old page is fetched again, even at a boundary.
+            result = self.run_helper([commit(LIVE, [PARENT])], previous=old)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            joined = json.loads(result.stdout)
+            self.assertEqual(joined["commits"][1:], old["commits"])
+            self.assertEqual(joined["complete"], complete)
+            self.assertEqual(joined["commits"][-1], old["commits"][-1])
+
+    def test_old_tip_on_side_branch_is_not_spliced(self):
+        old = self.parsed([commit(BRANCH, [ROOT_SHA])], BRANCH)
+        page = [commit(LIVE, [PARENT, BRANCH]), commit(PARENT), commit(BRANCH, [ROOT_SHA])]
+        result = self.run_helper(page, previous=old)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c["sha"] for c in json.loads(result.stdout)["commits"]], [LIVE, PARENT])
+
+    def test_cached_cycle_is_rejected(self):
+        old = self.parsed([commit(PARENT, [LIVE]), commit(LIVE, [ROOT_SHA])], PARENT)
+        result = self.run_helper([commit(LIVE, [PARENT])], previous=old)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
 
     def cadence(self, parsed, *, now=1797984000, yielding=600, waits=0):
         history = Path(self.tmp.name, "mirror.history", LIVE + ".json")
