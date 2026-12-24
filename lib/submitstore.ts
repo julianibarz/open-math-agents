@@ -431,7 +431,7 @@ export const isWaste = (reason: string | null | undefined) => {
 const KEEP_COLUMNS: [string, string][] = [["kept", "INTEGER NOT NULL DEFAULT 0"], ["lone_since", "TEXT"], ["lone_at", "TEXT"], ["first_at", "TEXT"]];
 /** sub_blobs' later columns (init: ALTER TABLE ... ADD COLUMN, a constant default, so SQLite rewrites no row). */
 const BLOB_COLUMNS: [string, string][] = [["store", "TEXT NOT NULL DEFAULT 'd1'"]];
-/** main_sync_hist's later columns (migration 0022; init adds those missing, e.g. on staging). */
+/** main_sync_hist's later columns (migration 0023; init adds those missing, e.g. on staging). */
 const HIST_COLUMNS: [string, string][] = [["catalogue", "TEXT"]];
 /**
  * Bodies kept in the bucket (sub_blobs.store = 'hf'): fetched at most BLOB_FETCH_CONCURRENCY at a time when a claim, a

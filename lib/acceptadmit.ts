@@ -51,7 +51,7 @@
  *                                   content/physics/problems: their tree ids, main_sync_hist catalogue) differ between
  *                                   env_commit and the index commit: a contract changed or removed since the check
  *   catalogue_unknown     DEFERRED  (every path) either commit's catalogue tree ids were not recorded (rows from before
- *                                   migration 0022)
+ *                                   migration 0023)
  *   rules_unknown         DEFERRED  (proofs/) either commit's rule blobs were not recorded
  *   flagged_in_review               (proofs/, a new proof) its statement id is flagged in review on the index commit
  *   flags_unknown         DEFERRED  (proofs/, a new proof) the index commit's review flags were not recorded
