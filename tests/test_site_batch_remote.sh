@@ -2755,6 +2755,27 @@ SITE_ACCEPT_SHADOW=1 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 run || fail "1
 grep -q "statements/n96.lean (receipt 961): checked, waiting to land" "$fx/err" || fail "103d: not handed to the mirror: $(grep -E 'accept' "$fx/err" | tail -3)"
 
 fi
+# 103i. A dependent routed to local Lean (slow, last attempt, or runner-fault cap) keeps its receipt when its
+# prerequisite is admitted to the mirror during a wave. It must never compile against a TIP missing that file.
+if want 103i; then
+for local_reason in slow attempts runner; do
+  setup
+  printf '%s\n' "961 statements/n96.lean alice n96" "962/s961 proofs/n96.lean alice p-n96" | claim
+  case $local_reason in
+    slow) slow 962 1 ;;
+    attempts) jq 'map(if .seq == 962 then .attempts = 5 else . end)' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json" ;;
+    runner) runf 962 3 ;;
+  esac
+  echo 961 > "$MOCK_SITE/accept_credit"
+  SITE_NO_LOCAL_LEAN=0 SITE_SECOND_TRY=1 SITE_ACCEPT_SHADOW=1 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 run || fail "103i ($local_reason): $(tail -5 "$fx/err")"
+  [[ -z $(reported 961) && $(reported 962) == 'defer its statements/n96.lean is checked, waiting to land through the mirror' ]] ||
+    fail "103i ($local_reason): 961 [$(reported 961)] / 962 [$(reported 962)]"
+  [[ $(local_checks) == 0 && -z $(flags 962) && $(nl 962) == 1 ]] ||
+    fail "103i ($local_reason): local checks $(local_checks), flags [$(flags 962)], needsLocal [$(nl 962)]"
+  jq -e --argjson now "$(date +%s)" 'select(.seq == 962) | (.retryAt | fromdateiso8601) > $now' "$MOCK_SITE/reports.log" > /dev/null || fail "103i ($local_reason): no retry"
+done
+
+fi
 # 103e. The lane's functions alone (each reproduced against the 08045ec code first; the r2 review's against a29ee11):
 # - (P1-5) plan(): a proof whose statement in the claim was checked, waiting to land waits for it
 #   (plan_block), never "its prerequisite ... was not merged" (a permanent rejection of a valid proof)
