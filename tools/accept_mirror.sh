@@ -423,17 +423,20 @@ read_rows() {
           bseq=$(jq -r '.seq' <<< "$blocked")
           bacc=$(jq -c '.acceptance' <<< "$blocked")
           bkey="$bseq:$(jq -cS '.acceptance' <<< "$blocked")"
-          if [[ -z ${BODY_REPORTED[$bkey]:-} ]]; then
+          # (why the site could not serve it: only a definitive miss, no such key or other bytes, is reported toward
+          # parking; an outage, or a site that names no reason, is never reported: the round ends and the row waits)
+          breason=$(jq -r '.reason // "unknown" | strings' <<< "$blocked" 2>/dev/null) || breason=unknown
+          [[ $breason == missing || $breason == hash_mismatch || $breason == unavailable ]] || breason=unknown
+          if [[ $breason != missing && $breason != hash_mismatch ]]; then
+            log "receipt $bseq: body not served ($breason): not counted toward parking, ending this round"
+          elif [[ -z ${BODY_REPORTED[$bkey]:-} ]]; then
             BODY_REPORTED[$bkey]=1
-            rc=0; bans=$(queue_api "$(jq -nc --argjson s "$bseq" --argjson a "$bacc" --argjson p "$PARK_TRIES" \
-              '{action: "mirror_body_unreadable", seqs: [$s], acceptances: [$a], park_after: $p}')" 1) || rc=$?
+            rc=0; bans=$(queue_api "$(jq -nc --argjson s "$bseq" --argjson a "$bacc" --argjson p "$PARK_TRIES" --arg r "$breason" \
+              '{action: "mirror_body_unreadable", seqs: [$s], acceptances: [$a], park_after: $p, reason: $r}')" 1) || rc=$?
             if (( rc == 4 )); then log "the site refuses the mirror (kill switch: $(killed)): stopped, nothing pushed"; return 4; fi
             if (( rc == 0 )); then
               btries=$(jq -r '.tries | numbers | floor' <<< "$bans" 2>/dev/null) || btries=0
               bparked=$(jq -r 'if .parked == true then 1 else 0 end' <<< "$bans" 2>/dev/null) || bparked=0
-              # (the site counts a try only on a definitive miss: no such key, or other bytes; an outage counts none)
-              breason=$(jq -r '.reason // "unknown" | strings' <<< "$bans" 2>/dev/null) || breason=unknown
-              [[ $breason =~ ^[a-z_]{1,20}$ ]] || breason=unknown
               if (( bparked )); then
                 PARKED_COUNT=$(( PARKED_COUNT + 1 ))
                 log "receipt $bseq: body unreadable ($breason, try $btries of $PARK_TRIES): parked; continuing past it"

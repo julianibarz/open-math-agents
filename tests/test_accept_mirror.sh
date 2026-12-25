@@ -1115,7 +1115,7 @@ EOF_CLOCK
 
 park_flow_tests() {
   local -x OMA_SITE=https://mirror.mock.test
-  local before m
+  local before m why want
   # Bad body at head of queue with good rows behind it: reported once per pass over 3 passes,
   # then parked on pass 3 so good rows mirror in that pass while the bad row stays unlanded/unrequeued.
   setup
@@ -1125,13 +1125,24 @@ park_flow_tests() {
   publish
   printf '1\n' > "$MOCK_SITE/mirror_unreadable"
   before=$(omain)
+  # An outage (reason unavailable) or a site that names no reason: never reported toward parking, nothing pushed.
+  for why in unavailable none; do
+    printf '%s\n' "$why" > "$MOCK_SITE/unreadable_reason"
+    ACCEPT_MIRROR_ROUNDS=5 run
+    [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && ! -s $MOCK_SITE/mirror_body_unreadable.log ]] ||
+      fail "park head ($why): reported or pushed ($RC): $(tail -5 "$fx/err")"
+    [[ $why == none ]] && want=unknown || want=$why
+    grep -q "receipt 1: body not served ($want): not counted toward parking, ending this round" "$fx/err" || fail "park head ($why): not logged"
+  done
+  rm -f "$MOCK_SITE/unreadable_reason"
   ACCEPT_MIRROR_ROUNDS=5 run
+  jq -es 'all(.reason == "missing")' "$MOCK_SITE/mirror_body_unreadable.reasons" >/dev/null || fail "park head pass 1: reason not sent"
   [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && ! -s $MOCK_SITE/mirror_requeued.log ]] ||
     fail "park head pass 1: pushed/requeued ($RC): $(tail -5 "$fx/err")"
   [[ $(wc -l < "$MOCK_SITE/mirror_body_unreadable.log") == 1 ]] &&
     jq -e '.seq == 1 and .tries == 1 and .parked == false and .park_after == 3' "$MOCK_SITE/mirror_body_unreadable.log" >/dev/null ||
     fail "park head pass 1: not reported exactly once: $(cat "$MOCK_SITE/mirror_body_unreadable.log" 2>/dev/null)"
-  grep -q 'receipt 1: body unreadable (unknown, try 1 of 3): still pending' "$fx/err" || fail "park head pass 1: not logged"
+  grep -q 'receipt 1: body unreadable (missing, try 1 of 3): still pending' "$fx/err" || fail "park head pass 1: not logged"
   grep -q 'held_over_24h=0 oldest_held_h=0 parked=0' "$fx/err" || fail "park head pass 1: summary missing parked=0"
   ! grep -q 'Accept mirror parked' "$fx/out" || fail "park head pass 1: parked warning with nothing parked"
   [[ $(cat "$fx/bc/mirror.cursor") == 0 ]] || fail "park head pass 1: cursor moved"
@@ -1140,7 +1151,7 @@ park_flow_tests() {
   [[ $RC == 0 && $(omain) == "$before" && ! -s $MOCK_SITE/mirrored.log && $(wc -l < "$MOCK_SITE/mirror_body_unreadable.log") == 2 ]] &&
     tail -1 "$MOCK_SITE/mirror_body_unreadable.log" | jq -e '.seq == 1 and .tries == 2 and .parked == false' >/dev/null ||
     fail "park head pass 2: wrong state or retry count ($RC): $(tail -5 "$fx/err")"
-  grep -q 'receipt 1: body unreadable (unknown, try 2 of 3): still pending' "$fx/err" || fail "park head pass 2: not logged"
+  grep -q 'receipt 1: body unreadable (missing, try 2 of 3): still pending' "$fx/err" || fail "park head pass 2: not logged"
 
   ACCEPT_MIRROR_ROUNDS=5 run
   m=$(omain)
@@ -1149,7 +1160,7 @@ park_flow_tests() {
      $(wc -l < "$MOCK_SITE/mirror_body_unreadable.log") == 3 ]] &&
     tail -1 "$MOCK_SITE/mirror_body_unreadable.log" | jq -e '.seq == 1 and .tries == 3 and .parked == true' >/dev/null ||
     fail "park head pass 3: bad row not parked or good rows not mirrored ($RC): $(tail -5 "$fx/err")"
-  grep -q 'receipt 1: body unreadable (unknown, try 3 of 3): parked; continuing past it' "$fx/err" || fail "park head pass 3: park not logged"
+  grep -q 'receipt 1: body unreadable (missing, try 3 of 3): parked; continuing past it' "$fx/err" || fail "park head pass 3: park not logged"
   grep -q 'held_over_24h=0 oldest_held_h=0 parked=1' "$fx/err" || fail "park head pass 3: summary missing parked=1: $(tail -5 "$fx/err")"
   grep -q '^::warning title=Accept mirror parked::1 row(s) parked' "$fx/out" || fail "park head pass 3: no parked warning"
 

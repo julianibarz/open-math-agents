@@ -312,6 +312,9 @@ class H(BaseHTTPRequestHandler):
                 if isinstance(r, dict) and (r["seq"] in unreadable or r.get("unreadable") is True):
                     more = True
                     blocked = {"seq": r["seq"], "acceptance": r.get("acceptance")}
+                    # (the reason a real site names; "none" leaves it out, as an older site does)
+                    why = r.get("unreadable_reason", read("unreadable_reason", "").strip() or "missing")
+                    if why != "none": blocked["reason"] = why
                     break
                 out.append(r)
             resp = {"ok": True, "files": out, "parked": len(parked_set)}
@@ -344,6 +347,8 @@ class H(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     park_after = 3
             if os.path.exists(os.path.join(D, "mirror_body_unreadable_fail")): return self.send(503, {"error": "unavailable"})
+            if b.get("reason") not in (None, "missing", "hash_mismatch", "unavailable"): return self.send(400, {"error": "bad_request"})
+            log("mirror_body_unreadable.reasons", {"seq": seqs[0], "reason": b.get("reason")})
             identity = {k: identities[0][k] for k in ("seq", "claim", "hzKeyId", "hzSeq", "acceptedAt")}
             seq = int(seqs[0])
             current = json.loads(read("mirror_pending.json", "[]"))
