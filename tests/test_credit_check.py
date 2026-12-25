@@ -1036,6 +1036,110 @@ if len(chunk_calls) != 2 or len(chunked_rows) != 205 or [r["seq"] for r in chunk
     fail(f"read_d1_paths multi-chunk: calls={len(chunk_calls)}, rows={len(chunked_rows)}")
 print("ok: D1_PATHS_SQL and D1_SQL historical lookups pin sub_receipts_path + PK lookups (no full rescans per chunk)")
 
+# --- pre-window acceptance credit whose landing falls inside the window stays kind='accept' (no false clean) --------
+for label, has_credited_at, mirror_state, set_credited_at in (
+        ("credited_at", True, None, True),
+        ("mirror_done_no_col", False, "done", False),
+        ("mirror_done_with_col", True, "done", False),
+):
+    db_pl = os.path.join(tmp, f"pre-accept-in-land-{label}.sqlite")
+    aw_pl = os.path.join(tmp, f"pre-accept-in-land-{label}.csv")
+    pl_path = "proofs/preland.lean"
+    d1(db_pl, [(1, pl_path, 1, OLD_30D, OLD_30D, "landed", "ok")])
+    con = sqlite3.connect(db_pl)
+    if has_credited_at:
+        con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+    if set_credited_at:
+        con.execute("UPDATE sub_accept SET credited_at = ? WHERE seq = 1", (OLD_30D,))
+    if mirror_state is not None:
+        con.execute("UPDATE sub_accept SET mirror_state = ? WHERE seq = 1", (mirror_state,))
+    con.execute("UPDATE sub_queue SET landed_at = ? WHERE seq = 1", (IN,))
+    con.commit(); con.close()
+    # Missing award -> both receipt and path must report bad (not ok), with kind='accept' and no double counting.
+    awards_csv(aw_pl, [])
+    rc, rows, err = check(db_pl, aw_pl, "live")
+    if (rc != 1 or len(rows) != 2 or seqs(rows) != [1]
+            or bad(rows) != [("path", pl_path, None), ("receipt", pl_path, 1)]
+            or any(r["kind"] != "accept" or r["status"] != "bad" for r in rows)):
+        fail(f"pre-window accept landing in window, missing award ({label}): rc {rc}, {rows}; {err}")
+    # Present award from before the window -> clean, checked once as kind='accept'.
+    awards_csv(aw_pl, [("log:1", "solution", "preland", rcpt(1, pl_path), OLD_30D)])
+    rc, rows, err = check(db_pl, aw_pl, "live")
+    if (rc != 0 or len(rows) != 2 or seqs(rows) != [1] or bad(rows)
+            or any(r["kind"] != "accept" or r["status"] != "ok" for r in rows)):
+        fail(f"pre-window accept landing in window, award present ({label}): rc {rc}, {rows}; {err}")
+    # Alongside another landing on the same path -> still checked once (no double counting).
+    db_pl2 = os.path.join(tmp, f"pre-accept-in-land-pair-{label}.sqlite")
+    d1(db_pl2, [(1, pl_path, 1, OLD_30D, OLD_30D, "landed", "ok")], [(2, pl_path, IN, "landed", "ok")])
+    con = sqlite3.connect(db_pl2)
+    if has_credited_at:
+        con.execute("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT")
+    if set_credited_at:
+        con.execute("UPDATE sub_accept SET credited_at = ? WHERE seq = 1", (OLD_30D,))
+    if mirror_state is not None:
+        con.execute("UPDATE sub_accept SET mirror_state = ? WHERE seq = 1", (mirror_state,))
+    con.execute("UPDATE sub_queue SET landed_at = ? WHERE seq = 1", (IN,))
+    con.commit(); con.close()
+    awards_csv(aw_pl, [])
+    rc, rows, err = check(db_pl2, aw_pl, "live")
+    by_key = {(r["scope"], r["seq"]): (r["kind"], r["status"]) for r in rows}
+    if (rc != 1 or len(rows) != 3 or seqs(rows) != [1, 2]
+            or by_key.get(("receipt", 1)) != ("accept", "bad")
+            or by_key.get(("receipt", 2)) != ("landing", "ok")
+            or by_key.get(("path", None)) != ("landing", "bad")):
+        fail(f"pre-window accept landing in window + second landing ({label}): rc {rc}, {rows}; {err}")
+print("ok: pre-window acceptance credit landing inside the window stays kind='accept' (missing award caught, no double counting)")
+
+# --- --d1-json with award-only window path: never false clean (incomplete / exit 3); sqlite/live catches missing -----
+db_ao = os.path.join(tmp, "award-only-json.sqlite")
+aw_ao = os.path.join(tmp, "award-only-json.csv")
+dj_ao = os.path.join(tmp, "award-only-json.json")
+p_only, q_ok = "proofs/ponly.lean", "proofs/qok.lean"
+d1(db_ao, [
+    (1, p_only, 1, OLD_30D, OLD_30D, "landed", "ok"),
+    (2, q_ok, 1, IN, IN, "accepted", "ok"),
+])
+con = sqlite3.connect(db_ao)
+con.execute("UPDATE sub_accept SET mirror_state = 'done' WHERE seq = 1")
+con.commit()
+con.row_factory = sqlite3.Row
+ao_export = [dict(r) for r in con.execute(D1_SQL_OF(SINCE))]
+con.close()
+if [r["seq"] for r in ao_export] != [2]:
+    fail(f"award-only json fixture must export Q only, got: {ao_export}")
+with open(dj_ao, "w") as f:
+    json.dump([{"success": True, "results": ao_export}], f)
+awards_csv(aw_ao, [
+    ("log:1", "solution", "ponly", f"{REPO}/pull/123", IN),
+    ("log:2", "solution", "qok", rcpt(2, q_ok), IN),
+])
+# With --d1-json, D1 history for award-only path P cannot be queried -> NOT proven (exit 3), P marked incomplete.
+rc, rows, err = check_since(db_ao, aw_ao, SINCE, ["--d1-json", dj_ao])
+st_ao = {(r["scope"], r["path"], r["seq"]): r["status"] for r in rows}
+if (rc != 3 or st_ao.get(("path", p_only, None)) != "incomplete"
+        or st_ao.get(("path", q_ok, None)) != "ok" or st_ao.get(("receipt", q_ok, 2)) != "ok"
+        or "NOT proven" not in err or "--d1-json" not in err):
+    fail(f"--d1-json with award-only path must not report clean: rc {rc}, {rows}; {err}")
+# Same DB with --d1-sqlite performs the bounded path history lookup and flags P's missing acceptance award.
+rc, rows, err = check(db_ao, aw_ao, "live")
+if rc != 1 or seqs(rows) != [1, 2] or bad(rows) != [("path", p_only, None), ("receipt", p_only, 1)]:
+    fail(f"live/sqlite lookup for award-only path with missing acceptance award: rc {rc}, {rows}; {err}")
+# With --d1-json, a proven double award on P still exits 1 as bad (never downgraded to incomplete).
+awards_csv(aw_ao, [
+    ("log:1", "solution", "ponly", f"{REPO}/pull/123", IN),
+    ("log:3", "solution", "ponly", f"{REPO}/pull/124", IN),
+    ("log:2", "solution", "qok", rcpt(2, q_ok), IN),
+])
+rc, rows, err = check_since(db_ao, aw_ao, SINCE, ["--d1-json", dj_ao])
+if rc != 1 or bad(rows) != [("path", p_only, None)]:
+    fail(f"--d1-json double award on award-only path must stay bad: rc {rc}, {rows}; {err}")
+# With --d1-json when no award-only path exists (all window awards belong to Q), the run still passes clean.
+awards_csv(aw_ao, [("log:2", "solution", "qok", rcpt(2, q_ok), IN)])
+rc, rows, err = check_since(db_ao, aw_ao, SINCE, ["--d1-json", dj_ao])
+if rc != 0 or bad(rows) or any(r["status"] != "ok" for r in rows):
+    fail(f"--d1-json with no award-only paths must stay clean: rc {rc}, {rows}; {err}")
+print("ok: --d1-json reports award-only paths as incomplete / NOT proven (exit 3), never false clean")
+
 if FAILS:
     print(f"{len(FAILS)} failure(s)", file=sys.stderr)
     sys.exit(1)

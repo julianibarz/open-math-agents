@@ -141,13 +141,22 @@ MS = "CAST(ROUND((julianday({x}) - 2440587.5) * 86400000) AS INTEGER)"
 D1_SQL = """WITH accept_rows AS (
 SELECT a.seq, a.path, a.would_credit, a.accepted_at,
        COALESCE(d.credit_at, {credited_at}, CASE WHEN a.mirror_state IN ('pending', 'done', 'parked') THEN a.accepted_at END) AS credit_at,
-       q.state, q.credit, 'accept' AS kind
+       q.state, q.credit, 'accept' AS kind,
+       COALESCE(q.landed_at, a.accepted_at) AS landed_at,
+       CASE WHEN ({credited_at} IS NOT NULL OR a.mirror_state IN ('pending', 'done', 'parked')
+                  OR (q.credit = 'ok' AND COALESCE(q.state, '') <> 'landed'
+                      AND (a.would_credit = 1 OR d.credit_at IS NOT NULL))) THEN 1 ELSE 0 END AS credited_accept
 FROM sub_accept a LEFT JOIN sub_accept_double d ON d.seq = a.seq LEFT JOIN sub_queue q ON q.seq = a.seq
 ), accept_window AS (
-SELECT seq, path, would_credit, accepted_at, credit_at, state, credit, kind
+SELECT seq, path, would_credit, accepted_at,
+       CASE WHEN """ + MS.format(x=CREDIT_AT.format(d="a", a="a")) + """ >= {since_ms}
+              OR (""" + CREDIT_AT.format(d="a", a="a") + """ IS NOT NULL AND julianday(""" + CREDIT_AT.format(d="a", a="a") + """) IS NULL)
+            THEN credit_at ELSE landed_at END AS credit_at,
+       state, credit, kind
 FROM accept_rows a
 WHERE """ + MS.format(x=CREDIT_AT.format(d="a", a="a")) + """ >= {since_ms}
    OR (""" + CREDIT_AT.format(d="a", a="a") + """ IS NOT NULL AND julianday(""" + CREDIT_AT.format(d="a", a="a") + """) IS NULL)
+   OR (credited_accept = 1 AND (""" + MS.format(x="landed_at") + """ >= {since_ms} OR julianday(landed_at) IS NULL))
 ), window_expected AS MATERIALIZED (
 SELECT * FROM accept_window
 UNION ALL
@@ -861,9 +870,17 @@ def _run(a):
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as e:
         die(f"--awards: {type(e).__name__}")
     extra_paths = award_window_paths(awards, a.since) - {r["path"] for r in d1}
-    if extra_paths and (a.d1_sqlite or a.d1 == "remote"):
-        d1 = merge_d1_rows(d1, d1_path_rows(a, extra_paths))
+    unverified_paths = set()
+    if extra_paths:
+        if a.d1_sqlite or a.d1 == "remote":
+            d1 = merge_d1_rows(d1, d1_path_rows(a, extra_paths))
+        else:
+            unverified_paths = extra_paths
     rows = run_check(d1, awards, a.since)
+    if unverified_paths:
+        for r in rows:
+            if r["scope"] == "path" and r["path"] in unverified_paths and not r["bad"]:
+                r["status"] = "incomplete"
     bad = [r for r in rows if r["bad"]]
     pend = [r for r in rows if r["status"] == "pending"]
     if a.json:
@@ -878,12 +895,14 @@ def _run(a):
     empty = n_r == 0
     verdict = ("NOT credited exactly once" if bad else "NOT settled: pending rows (run again later)" if pend
                else "NOT proven: the awards are not from the award log (public.oma_credit_awards, branch claude/credit-awards-058)" if not from_log
-               else "NOT proven: no expected receipt in the window" if empty else "clean")
+               else "NOT proven: no expected receipt in the window" if empty
+               else f"NOT proven: D1 history unavailable with --d1-json for {len(unverified_paths)} award-only path(s)" if unverified_paths
+               else "clean")
     print(f"credit_check ({a.mode}, since {a.since}): {n_r} receipt rows, {n_p} path rows, {len(bad)} bad, {len(pend)} pending,"
           f" award log {'yes' if from_log else 'NO'}: {verdict}", file=sys.stderr)
     if bad:
         return 1
-    return 3 if pend or not from_log or empty else 0
+    return 3 if pend or not from_log or empty or unverified_paths else 0
 
 
 if __name__ == "__main__":
