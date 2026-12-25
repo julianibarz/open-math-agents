@@ -5,6 +5,7 @@ import { backfillBatch, backfillSteps, blobBackfillRun, D1SubmitStore, type Back
 import { blobMirrorMode, blobStoreMode, HF_INTAKE, HfBucket, R2Mirror, reconcileBlobs, shaOfBlobKey, type BlobMirrorMode, type BlobStoreMode, type R2Like, type ReconcileReport } from "@/lib/hfbucket";
 import { MAIN_GEN_GUARD, MAIN_INDEX_MAX_AGE_MS } from "@/lib/mainindex";
 import { prerequisiteOf } from "@/lib/prereq";
+import { acceptCreditAtAcceptance } from "@/lib/acceptenv";
 
 /**
  * Bindings for submissions through the site. The D1 database is optional: without the SUBMISSIONS binding the
@@ -18,6 +19,9 @@ export function submitStore(): D1SubmitStore | null {
   const hours = (v?: string) => { const x = Number(v); return Number.isFinite(x) && x > 0 ? x : undefined; };
   // (prereqHold: the claim's filed-early rule, which reads the main index; lib/submitstore.ts PREREQ_HOLD_MAX_HOURS)
   store = db ? new D1SubmitStore(db, {
+    // (final credit only while OMA_ACCEPT_CREDIT and OMA_ACCEPT_CREDIT_FINAL are both on; else main's store. Rows left
+    // provisional by an earlier FINAL deployment keep their gates by their own record: credited_at NULL)
+    creditFinal: !acceptCreditAtAcceptance(),
     keepLoneHours: hours(e.SUBMIT_KEEP_LONE_HOURS), keepMaxHours: hours(e.SUBMIT_KEEP_MAX_HOURS),   // 72, 96
     mainIndexMaxAgeMs: mainIndexMaxAgeMs(),   // (the claim's filed-early rule uses the door's freshness window)
     prereqHold: { prerequisiteOf, mainGenGuard: MAIN_GEN_GUARD },
