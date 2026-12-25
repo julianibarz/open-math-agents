@@ -581,7 +581,8 @@ if [[ $mode == --base ]]; then
   if [[ $(git -C "$repo" config --get remote.origin.promisor || true) == true ]]; then fetch_flags=(--refetch --no-filter); fi
 fi
 fetch_cap=600; [[ $mode != --base ]] || fetch_cap=3600
-[[ $mode != --base || $OMA_MIRROR_BASE_FETCH_RETRY != 1 ]] || fetch_cap=${OMA_MIRROR_BASE_FETCH_BUDGET:-7200}
+[[ $mode != --base || $OMA_MIRROR_BASE_FETCH_RETRY != 1 ]] || fetch_cap=${OMA_MIRROR_BASE_FETCH_BUDGET:-5400}
+[[ $fetch_cap =~ ^[1-9][0-9]{1,5}$ ]] || { echo 'OMA_MIRROR_BASE_FETCH_BUDGET must be 10-999999 seconds' >&2; exit 1; }
 # BEGIN base_fetch_main (tests/test_mirror_fetch_retry.sh sources this block)
 # The --base GitHub fetch: each attempt has its own wall cap and is killed when it stops making
 # progress (stderr --progress output and objects/pack bytes both still); 429 and other transient

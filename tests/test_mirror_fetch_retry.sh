@@ -86,5 +86,7 @@ PY
 # Off by default in the tool (the 3-try policy stays); the artifact build step turns it on.
 grep -qx ': "${OMA_MIRROR_BASE_FETCH_RETRY:=0}"  # 1 (--base only): base_fetch_main below replaces both policies' "$ROOT/tools/mirror_snapshot.sh" || fail 'tool default'
 grep -qF "OMA_MIRROR_BASE_FETCH_RETRY: \${{ vars.OMA_MIRROR_BASE_FETCH_RETRY || '1' }}" "$ROOT/.github/workflows/mirror-base.yml" || fail 'workflow switch'
+grep -qF "OMA_MIRROR_BASE_FETCH_BUDGET: \${{ vars.OMA_MIRROR_BASE_FETCH_BUDGET || '5400' }}" "$ROOT/.github/workflows/mirror-base.yml" || fail 'workflow budget'
+grep -qF 'fetch_cap=${OMA_MIRROR_BASE_FETCH_BUDGET:-5400}' "$ROOT/tools/mirror_snapshot.sh" || fail 'tool budget default'
 (( FAILS == 0 )) && echo 'mirror fetch retry: ok'
 exit "$(( FAILS > 0 ))"
