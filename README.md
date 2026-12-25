@@ -10,4 +10,4 @@ batch-check-first-1103Z.tsv: refresh for .github/batch-check-first.tsv from the 
 
 
 single-batch-yield.patch v2 (git apply on main 9f99f6f60523; Neon r1 fixes): single PRs hold behind an older open [batch] of another author that the shared list/map shows with the file (#220974), switch .github/merger-batch-yield ("on"), off by default. sha256 3d64ce4654a89a61fed6e437b9b99746a8f05675b5a48fc51cdcdb33c5127d1b
-prereq-wait-hold.patch v2 (git apply on main 35e571bdfc99; Neon r1 fixes: week rule, own due-time index, paths looked up once, split-lane Claim step): site claims leave out files deferred for a reduction not on main while the index does not show it; job var SITE_PREREQ_WAIT_HOLD=1, off by default. sha256 3eb9ab703dcc8049587902290f71357450abdc4ca303a85d995eaec02666a7f4
+prereq-wait-hold.patch v3 (git apply on main 9eed3953e343; v2 + tests/prereqwait.test.mjs on test.yml's store-test list, F1): site claims leave out files deferred for a reduction not on main while the index does not show it; job var SITE_PREREQ_WAIT_HOLD=1, off by default; switch-on parked (F2/F3 open). sha256 934bc6dca55aa766cdda7778401515fdc33c7c8d6838a77bf4d50d1c6f909d97

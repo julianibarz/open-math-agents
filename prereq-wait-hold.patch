@@ -19,6 +19,19 @@ index 87c5e56..c8afe28 100644
            # the decision store, for the credit this job sends itself (a claim with no work for the checking server, or
            # one whose receipts all landed earlier, is credited here): a landing that carries the sole publisher's
            # Published-by line is the publisher's only by the store's word (tools/batch_lib.sh publisher_landing), and
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index 1b2df2c..c63b0d5 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -477,7 +477,7 @@ jobs:
+           cache: npm
+       - run: npm ci
+       - name: Submissions through the site (signed manifests, door checks, receipt chain, D1 store, the queue)
+-        run: node --experimental-strip-types --no-warnings --test tests/submit.test.mjs tests/withdraw.test.mjs tests/prereqhold.test.mjs tests/hzreceipt.test.mjs tests/acceptshadow.test.mjs tests/mirror-points.test.mjs tests/acceptroute.test.mjs tests/acceptaudit.test.mjs tests/acceptledger9.test.mjs tests/acceptledger10.test.mjs tests/acceptledger12.test.mjs tests/acceptadmit.test.mjs tests/acceptenv.test.mjs tests/acceptlane.test.mjs tests/pathreserve.test.mjs tests/leaseref.test.mjs tests/hfblob.test.mjs tests/hfbackfill.test.mjs tests/r2mirror.test.mjs
++        run: node --experimental-strip-types --no-warnings --test tests/submit.test.mjs tests/withdraw.test.mjs tests/prereqhold.test.mjs tests/prereqwait.test.mjs tests/hzreceipt.test.mjs tests/acceptshadow.test.mjs tests/mirror-points.test.mjs tests/acceptroute.test.mjs tests/acceptaudit.test.mjs tests/acceptledger9.test.mjs tests/acceptledger10.test.mjs tests/acceptledger12.test.mjs tests/acceptadmit.test.mjs tests/acceptenv.test.mjs tests/acceptlane.test.mjs tests/pathreserve.test.mjs tests/leaseref.test.mjs tests/hfblob.test.mjs tests/hfbackfill.test.mjs tests/r2mirror.test.mjs
+       - name: The site's index of main (lib/mainindex.ts, tools/main_sync.py, the main_sync queue action, --main-observe)
+         run: node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs tests/acceptadmit.test.mjs && bash tests/test_main_sync.sh && bash tests/test_main_sync_facts.sh && bash tests/test_main_observe.sh
+       - name: Status and queue pages (rules, collector, alerts)
 diff --git a/app/api/queue/route.ts b/app/api/queue/route.ts
 index eb0540b..b743843 100644
 --- a/app/api/queue/route.ts
@@ -191,7 +204,7 @@ index f6d6eb6..454a3ad 100644
    /**
     * The open batches that queued receipts wait behind, from the deferral reasons tools/site_batch.sh reports ("an earlier
     * open batch from another author (#N) has this file: it goes first", "an open batch from another author opened before
-diff --git a/b/tests/prereqwait.test.mjs b/tests/prereqwait.test.mjs
+diff --git a/tests/prereqwait.test.mjs b/tests/prereqwait.test.mjs
 new file mode 100644
 index 0000000..22b099d
 --- /dev/null
