@@ -429,6 +429,9 @@ read_rows() {
           [[ $breason == missing || $breason == hash_mismatch || $breason == unavailable ]] || breason=unknown
           if [[ $breason != missing && $breason != hash_mismatch ]]; then
             log "receipt $bseq: body not served ($breason): not counted toward parking, ending this round"
+            if ! jq -e 'has("reason")' <<< "$blocked" > /dev/null 2>&1; then
+              echo "::warning title=Accept mirror site too old::receipt $bseq is blocked and the site names no reason: site older than the mirror tool; deploy the Worker (docs/accept-mirror.md, go-live preconditions)"
+            fi
           elif [[ -z ${BODY_REPORTED[$bkey]:-} ]]; then
             BODY_REPORTED[$bkey]=1
             rc=0; bans=$(queue_api "$(jq -nc --argjson s "$bseq" --argjson a "$bacc" --argjson p "$PARK_TRIES" --arg r "$breason" \

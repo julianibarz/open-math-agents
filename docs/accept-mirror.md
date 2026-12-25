@@ -241,6 +241,11 @@ Before enabling credit or the mirror:
 - Deploy `laneAdmit` and the r7 `main_sync_hist` resets.
 - Verify there are **0 pre-laneAdmit `mirror_pending` rows**; deploying admission does not revalidate old accepts.
 - Never roll the Worker back to a pre-laneAdmit site while credit/lane keys are enabled.
+- Deploy the Worker built from the same merge as this `tools/accept_mirror.sh` (or later) before setting
+  `SITE_ACCEPT_MIRROR=1`, and check that a blocked row in `mirror_pending` carries `blocked.reason`. The tool reports
+  a blocked row toward parking only when the site names a definitive miss (`missing` or `hash_mismatch`); against an
+  older site, which names no reason, a missing body at the head would hold the queue there. The tool prints a
+  `::warning title=Accept mirror site too old::` line when it sees a blocked row with no reason.
 - Keep `main` protected. For any force-push, rewrite or rollback:
   1. Use `OMA_ACCEPT_KILL=1` **only** as an emergency immediate stop: while `OMA_ACCEPT_KILL=1` (or the D1
      `accept_kill` row) is set, `accept` answers 503, `owed` excludes accepted rows, and all four mirror actions

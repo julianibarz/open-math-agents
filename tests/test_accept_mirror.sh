@@ -1133,6 +1133,11 @@ park_flow_tests() {
       fail "park head ($why): reported or pushed ($RC): $(tail -5 "$fx/err")"
     [[ $why == none ]] && want=unknown || want=$why
     grep -q "receipt 1: body not served ($want): not counted toward parking, ending this round" "$fx/err" || fail "park head ($why): not logged"
+    if [[ $why == none ]]; then
+      grep -q '^::warning title=Accept mirror site too old::receipt 1 is blocked' "$fx/out" || fail "park head (none): no old-site warning"
+    else
+      ! grep -q 'Accept mirror site too old' "$fx/out" || fail "park head ($why): old-site warning with a reason"
+    fi
   done
   rm -f "$MOCK_SITE/unreadable_reason"
   ACCEPT_MIRROR_ROUNDS=5 run
