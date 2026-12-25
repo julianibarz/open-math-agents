@@ -283,13 +283,20 @@ Use a dedicated Unix service user and Python 3.10+; only the standard library is
 as files readable only by the service user (`0400`). Never put their contents in arguments, shell commands,
 environment files or logs. `LEANFAST_SECRET` remains refused.
 
-Example `/etc/lts/accept-lane.env` contains only switches, URLs and paths:
+Example `/etc/lts/accept-lane.env` contains only switches, URLs and paths. The values are for the hz1 feeder key
+(at most 4 open jobs, 10 files/min): one claim at a time of at most 4 files, never more than 4 held. `ACCEPT_LANE_NEW_PATHS=1`
+makes every claim ask the site to leave out submissions with a file whose path is already on main; those can never be
+credited at acceptance (`path_on_main`), so checking them would only spend hz1 time. A site that does not echo
+`newPaths` ignores it; the lane logs that and goes on.
+
 
 ```ini
 ACCEPT_LANE_ENABLED=1
 OMA_ACCEPT_LANE_KEYS=1
-OMA_ACCEPT_LANE_INFLIGHT=4
-OMA_ACCEPT_LANE_MAX_HELD=800
+OMA_ACCEPT_LANE_INFLIGHT=1
+OMA_ACCEPT_LANE_MAX_HELD=4
+ACCEPT_LANE_MAX_FILES=4
+ACCEPT_LANE_NEW_PATHS=1
 OMA_ACCEPT_LANE_IDLE_ONLY=1
 OMA_ACCEPT_LANE_ORDER=last
 ACCEPT_LANE_SITE=https://lefttosolve.com
