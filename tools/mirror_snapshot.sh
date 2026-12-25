@@ -584,14 +584,15 @@ fetch_cap=600; [[ $mode != --base ]] || fetch_cap=3600
 [[ $mode != --base || $OMA_MIRROR_BASE_FETCH_RETRY != 1 ]] || fetch_cap=${OMA_MIRROR_BASE_FETCH_BUDGET:-5400}
 [[ $fetch_cap =~ ^[1-9][0-9]{1,5}$ ]] || { echo 'OMA_MIRROR_BASE_FETCH_BUDGET must be 10-999999 seconds' >&2; exit 1; }
 # BEGIN base_fetch_main (tests/test_mirror_fetch_retry.sh sources this block)
-# The --base GitHub fetch: each attempt has its own wall cap and is killed when it stops making
-# progress (stderr --progress output and objects/pack bytes both still); 429 and other transient
+# The --base GitHub fetch: each attempt may use the whole remaining budget (OMA_MIRROR_BASE_FETCH_ATTEMPT
+# caps it; 0, the default, means no cap) and is killed when it stops making progress (stderr --progress
+# output and objects/pack bytes both still for 180 s, until this attempt has written a pack index); 429 and other transient
 # failures back off 60, 120, 240, 480 s (+jitter) until the overall budget (fetch_cap) runs out.
-# One line per attempt: attempt= elapsed= bytes= reason=. Sets ok and attempt like fetch_main.
+# One line per attempt: attempt= elapsed= limit= bytes= reason=. Sets ok and attempt like fetch_main.
 base_fetch_main() {
-  local cap=${OMA_MIRROR_BASE_FETCH_ATTEMPT:-1800} stall=${OMA_MIRROR_BASE_FETCH_STALL:-180}
+  local cap=${OMA_MIRROR_BASE_FETCH_ATTEMPT:-0} stall=${OMA_MIRROR_BASE_FETCH_STALL:-180}
   local poll=${OMA_MIRROR_BASE_FETCH_POLL:-5} delay=${OMA_MIRROR_BASE_FETCH_BACKOFF:-60}
-  local t0=$SECONDS objdir errf pid rc reason bytes size0 size errsz last_seen last_change
+  local t0=$SECONDS objdir errf pid rc reason bytes size0 size peak errsz last_seen last_change
   local budget elapsed t_attempt pause killed pfd waited=0
   objdir=$(git -C "$repo" rev-parse --path-format=absolute --git-path objects)
   errf=$(mktemp "${work:-${TMPDIR:-/tmp}}/fetch-err.XXXXXX")
@@ -604,19 +605,19 @@ base_fetch_main() {
   while :; do
     elapsed=$(( SECONDS - t0 )); (( elapsed >= waited )) || elapsed=$waited
     budget=$(( fetch_cap - elapsed )); (( budget > 5 )) || break
-    (( budget <= cap )) || budget=$cap
+    (( cap == 0 || budget <= cap )) || budget=$cap
     attempt=$(( attempt + 1 )); t_attempt=$SECONDS; killed=
     if [[ $OMA_MIRROR_STORE == dir ]]; then
       python3 -I "$here/mirror_artifact.py" space "$repo" bundle
     fi
-    size0=$(pack_bytes); : > "$errf"; touch "$errf.mark"
+    size0=$(pack_bytes); peak=$size0; : > "$errf"; touch "$errf.mark"
     timeout -k 2 "$budget" git -C "$repo" -c protocol.version=2 -c gc.auto=0 -c maintenance.auto=false \
       fetch --progress --no-tags "${fetch_flags[@]}" origin "+refs/heads/main:$ref" 2> "$errf" &
     pid=$!; last_seen=-1:-1; last_change=$SECONDS
     while kill -0 "$pid" 2>/dev/null; do
       read -r -t "$poll" -u "$pfd" _ || :
       kill -0 "$pid" 2>/dev/null || break
-      size=$(pack_bytes); errsz=$(stat -c %s "$errf" 2>/dev/null || echo 0)
+      size=$(pack_bytes); errsz=$(stat -c %s "$errf" 2>/dev/null || echo 0); (( size <= peak )) || peak=$size
       if [[ $size:$errsz != "$last_seen" ]]; then last_seen=$size:$errsz; last_change=$SECONDS
       elif (( SECONDS - last_change >= stall )) && ! new_idx; then
         # Before the pack lands, silence means a stalled transfer.
@@ -624,19 +625,20 @@ base_fetch_main() {
       fi
     done
     rc=0; wait "$pid" || rc=$?
+    size=$(pack_bytes); (( size <= peak )) || peak=$size  # before a failed attempt's tmp packs are removed
     if (( rc != 0 )) || [[ -n $killed ]]; then
       # timeout(1) leads its own process group; no git helper may outlive the attempt or keep writing.
       kill -KILL -- -"$pid" 2>/dev/null || :
       rm -f -- "$objdir"/pack/tmp_pack_* "$objdir"/pack/tmp_idx_*
     fi
-    bytes=$(( $(pack_bytes) - size0 )); (( bytes >= 0 )) || bytes=0
+    bytes=$(( peak - size0 )); (( bytes >= 0 )) || bytes=0
     if (( rc == 0 )); then reason=ok
     elif [[ -n $killed ]]; then reason=$killed
     elif (( rc == 124 || rc == 137 )); then reason=wall
     elif grep -qiE 'repository not found|authentication failed|could not read username' "$errf"; then reason=fatal
     elif grep -qiE 'HTTP[/ 0-9.]*429|returned error: 429|too many requests' "$errf"; then reason=429
     else reason=rc$rc; fi
-    echo "oma-mirror: base fetch attempt=$attempt elapsed=$(( SECONDS - t_attempt ))s bytes=$bytes reason=$reason" >&2
+    echo "oma-mirror: base fetch attempt=$attempt elapsed=$(( SECONDS - t_attempt ))s limit=${budget}s bytes=$bytes reason=$reason" >&2
     if [[ $reason == ok ]]; then ok=1; break; fi
     tr '\r' '\n' < "$errf" | grep -v -E '^(remote: )?(Counting|Compressing|Receiving|Resolving|Enumerating|Total)|^[[:space:]]*$' | tail -3 >&2 || :
     [[ $reason != fatal ]] || break

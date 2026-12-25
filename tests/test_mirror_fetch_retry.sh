@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/mirror_snapshot.sh base_fetch_main with a stub git: 429, a hung fetch (no-progress kill),
-# a fetch that keeps printing (per-attempt wall cap), a fatal error, and an exhausted budget.
+# a fetch that keeps printing (an explicit per-attempt cap), a fatal error, and an exhausted budget.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d) || exit 1
@@ -23,6 +23,7 @@ case $step in
   429) echo 'error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429' >&2; exit 128 ;;
   fatal) echo 'remote: Repository not found.' >&2; exit 128 ;;
   hang) printf 'remote: Enumerating objects: 1\r' >&2; echo $$ > "$FX/hang.pid"
+    head -c 2048 /dev/urandom > "$FX/repo/.git/objects/pack/tmp_pack_hang"   # a partial pack, then silence
     (exec -a "$FX/hang-marker-child" "$REAL_SLEEP" 1000) 2>/dev/null & echo $! > "$FX/child.pid"; exec -a "$FX/hang-marker" "$REAL_SLEEP" 1000 ;;
   wall) while :; do printf 'Receiving objects:  1%%\r' >&2; "$REAL_SLEEP" 0.3; done ;;
   ok) head -c 4096 /dev/urandom > "$FX/repo/.git/objects/pack/pack-$n.pack"; : > "$FX/repo/.git/objects/pack/pack-$n.idx"; exit 0 ;;
@@ -50,11 +51,13 @@ run() {  # run PLAN [env...]; prints "ok attempt" then the log
 sleeps() { awk '/^sleep /{print $2}' "$T/calls" | tr '\n' ' '; }
 
 # 1. 429, then a fetch that hangs silently (killed after the stall window), then success.
-FN=$fn PLAN='429 hang ok' run OMA_MIRROR_BASE_FETCH_STALL=2 OMA_MIRROR_BASE_FETCH_POLL=0.2 OMA_MIRROR_BASE_FETCH_ATTEMPT=60
+# No OMA_MIRROR_BASE_FETCH_ATTEMPT: each attempt may use the whole remaining budget; the stall kill is the guard.
+FN=$fn PLAN='429 hang ok' run OMA_MIRROR_BASE_FETCH_STALL=2 OMA_MIRROR_BASE_FETCH_POLL=0.2
 grep -qx 'result ok=1 attempt=3' "$T/out" || fail "429/hang/ok result: $(cat "$T/out" "$T/log")"
-grep -qE 'attempt=1 elapsed=[0-9]+s bytes=0 reason=429$' "$T/log" || fail "429 line: $(cat "$T/log")"
-grep -qE 'attempt=2 elapsed=[2-9]s bytes=0 reason=stall$' "$T/log" || fail "stall line: $(cat "$T/log")"
-grep -qE 'attempt=3 elapsed=[0-9]+s bytes=[1-9][0-9]* reason=ok$' "$T/log" || fail "ok line: $(cat "$T/log")"
+grep -qE 'attempt=1 elapsed=[0-9]+s limit=7(200|199|198)s bytes=0 reason=429$' "$T/log" || fail "429 line: $(cat "$T/log")"
+grep -qE 'attempt=2 elapsed=[2-9]s limit=7[0-9]{3}s bytes=2048 reason=stall$' "$T/log" || fail "stall line (real bytes of the killed attempt): $(cat "$T/log")"
+[[ ! -e $T/repo/.git/objects/pack/tmp_pack_hang ]] || fail 'the killed attempt left its tmp pack'
+grep -qE 'attempt=3 elapsed=[0-9]+s limit=[0-9]+s bytes=[1-9][0-9]* reason=ok$' "$T/log" || fail "ok line: $(cat "$T/log")"
 read -r a b <<< "$(sleeps)"
 (( a >= 60 && a <= 75 && b >= 120 && b <= 150 )) || fail "backoff 60/120 with jitter: $(sleeps)"
 hp=$(cat "$T/hang.pid" 2>/dev/null)
@@ -62,10 +65,10 @@ hp=$(cat "$T/hang.pid" 2>/dev/null)
 cp=$(cat "$T/child.pid" 2>/dev/null); "$REAL_SLEEP" 0.5
 [[ -n $cp ]] && ! kill -0 "$cp" 2>/dev/null || fail 'a helper process of the hung fetch survived'
 
-# 2. A fetch that keeps printing progress is not a stall; the per-attempt wall cap ends it.
+# 2. A fetch that keeps printing progress is not a stall; an explicit OMA_MIRROR_BASE_FETCH_ATTEMPT ends it.
 FN=$fn PLAN='wall ok' run OMA_MIRROR_BASE_FETCH_STALL=2 OMA_MIRROR_BASE_FETCH_POLL=0.2 OMA_MIRROR_BASE_FETCH_ATTEMPT=4
 grep -qx 'result ok=1 attempt=2' "$T/out" || fail "wall result: $(cat "$T/out" "$T/log")"
-grep -qE 'attempt=1 elapsed=[4-7]s bytes=0 reason=wall$' "$T/log" || fail "wall line: $(cat "$T/log")"
+grep -qE 'attempt=1 elapsed=[4-7]s limit=4s bytes=0 reason=wall$' "$T/log" || fail "wall line: $(cat "$T/log")"
 
 # 3. A fatal error stops at once: no retry, no pause.
 FN=$fn PLAN='fatal ok' run OMA_MIRROR_BASE_FETCH_POLL=0.2
