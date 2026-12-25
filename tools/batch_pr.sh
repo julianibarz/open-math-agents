@@ -40,7 +40,7 @@ if ! { [[ -r $ROOT/tools/lane_rest.sh ]] && source "$ROOT/tools/lane_rest.sh"; }
   lane_checkout() { git -C "$WS" checkout -q -f --detach "$1"; }
 fi
 # The final reservation of every path a push lands (Julian's P1, 19 Dec 13:36Z: the filing order's accepted-hold check
-# below is read once, hours before the push; a receipt credited at acceptance after it must stop the push): taken right
+# below is read once, hours before the push; a receipt checked and waiting to land after it must stop the push): taken right
 # before every push, while .github/path-reserve is on on the main pushed onto (tools/path_reserve.sh). Not reserved:
 # not pushed, held (left open, tried again later, when the filing order rejects the file the receipt holds).
 if ! { [[ -r $ROOT/tools/path_reserve.sh ]] && source "$ROOT/tools/path_reserve.sh"; }; then
@@ -49,7 +49,7 @@ if ! { [[ -r $ROOT/tools/path_reserve.sh ]] && source "$ROOT/tools/path_reserve.
   path_reserve() { : > "$2"; echo "path reserve: tools/path_reserve.sh is missing: held" >&2; return 2; }
 fi
 # reserve_before_push <repository> <main pushed onto> <holder> <file of paths, one a line>: 0 reserved (or the switch
-# off), 1 a path held by a receipt credited at acceptance (logged; RESERVE_LOST: those paths), 2 no answer (held)
+# off), 1 a path held by a receipt checked and waiting to land (logged; RESERVE_LOST: those paths), 2 no answer (held)
 reserve_before_push() {
   local repo=$1 main=$2 holder=$3 list=$4 lostf paths=() rc=0 p by
   RESERVE_LOST=""
@@ -67,7 +67,7 @@ reserve_before_push() {
   (( rc == 2 )) && { echo "$(date -u +%H:%M:%S) $holder: the paths could not be reserved (no answer from the site): not pushed" >&2; return 2; }
   if [[ -n $RESERVE_LOST ]]; then
     while IFS=$'\t' read -r p by; do
-      [[ -n $p ]] && echo "$(date -u +%H:%M:%S) $holder: $p is reserved by the site's $by (credited at acceptance): not pushed, held" >&2
+      [[ -n $p ]] && echo "$(date -u +%H:%M:%S) $holder: $p is reserved by the site's $by (checked, waiting to land): not pushed, held" >&2
     done <<< "$RESERVE_LOST"
     return 1
   fi
@@ -463,7 +463,7 @@ case "${1:-}" in
                  # as second parent, as alone) on top of the one before; then each is credited and reported as alone
     shift; (( $# )) || exit 0
     members=(); merged=0; attempts=0; gap_waits=0; yield_waits=0; land_yield_t0=0; nothing=0; plan_base=""; tip=""; plans=0; lost=0; lanes=0
-    held=" "   # (members whose path the site reserved for a receipt credited at acceptance: not in this push, left open)
+    held=" "   # (members whose path the site reserved for a receipt checked and waiting to land: not in this push, left open)
     tried=()   # (each push tried: its tip; its members and records kept in $BC.tried.<k>: a push whose answer was lost is
                # found on main later, and what it pushed is what is credited, whatever was planned since)
     chainf="$BC.group.paths"
@@ -531,7 +531,7 @@ case "${1:-}" in
         attempts=$(( attempts - 1 )); continue
       fi
       # (the final reservation of every path of the chain, right before the push: a member with a path the site reserved
-      # for a receipt credited at acceptance leaves the group, left open; no answer: not pushed, again after a pause)
+      # for a receipt checked and waiting to land leaves the group, left open; no answer: not pushed, again after a pause)
       rr=0; reserve_before_push "$WS" "$live" "batch-group:${members[0]%%:*}+${#members[@]}" "$chainf" || rr=$?
       if (( rr == 2 )); then sleep $(( 5 + 5 * (attempts % 4) )); continue; fi
       if (( rr == 1 )); then
@@ -791,9 +791,9 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
       [[ $code == 200 || $code == 404 ]] || die "cannot read the site's queue (filing order): tried again later" 4
     fi
     # (a site that is not live has no queue that lands anything: its receipts hold nothing back, whatever it lists.) The
-    # fifth column: "accepted" for a receipt credited at the checking server's acceptance (final, not on main yet)
+    # fifth column: "accepted_pending" for a provisional checked receipt waiting to land, "accepted" for one already credited at acceptance
     jq -r 'if .live == false then empty else ((.earliest // {}) | to_entries[] | [.key, (.value.seq | tostring), .value.handle, .value.receivedAt,
-      (if .value.accepted == true then "accepted" else "" end)] | @tsv) end' "$BC/receipts.json" >> "$BC/receipts.tsv" ||
+      (if .value.accepted == true then (if .value.creditPending == true then "accepted_pending" else "accepted" end) else "" end)] | @tsv) end' "$BC/receipts.json" >> "$BC/receipts.tsv" ||
       die "the site's queue is unreadable (filing order): tried again later" 4
   }
   : > "$BC/receipts.tsv"
@@ -814,13 +814,16 @@ if (( ! TOO_MANY && ! CREDIT_ONLY )); then
       VERDICT[$i]=rejected; REASON[$i]="an earlier open pull request from another author (#$e_pr) is waiting with this problem: it goes first. Send this file again if that one is not merged"
       continue
     fi
-    # (r3 review P1-c: a receipt credited at the checking server's acceptance is a final barrier on its path, whatever
-    # its author or time: the PR author's own one too, so the path is never credited twice, once per receipt and once
-    # per pull request)
-    r_seq=$(awk -F'\t' -v p="$p" '$1 == p && $5 == "accepted" { print $2; exit }' "$BC/receipts.tsv") || r_seq=""
+    # A pending acceptance holds this path until the mirror lands it or releases it (provisional: defer; credited at acceptance: reject).
+    r_seq=""; r_acc=""
+    read -r r_seq r_acc < <(awk -F'\t' -v p="$p" '$1 == p && ($5 == "accepted_pending" || $5 == "accepted") { print $2, $5; exit }' "$BC/receipts.tsv") || true
     if [[ $r_seq =~ ^[0-9]+$ ]]; then
-      VERDICT[$i]=rejected; REASON[$i]="already accepted and credited by the site (receipt $r_seq): this file is final there and reaches main shortly"
-      unset r_seq; continue
+      if [[ $r_acc == accepted_pending ]]; then
+        VERDICT[$i]=defer; REASON[$i]="site receipt $r_seq is checked, waiting to land; resend this file if that receipt does not land"
+      else
+        VERDICT[$i]=rejected; REASON[$i]="an accepted site submission (receipt $r_seq) has this file: it is waiting to be mirrored to main"
+      fi
+      unset r_seq r_acc; continue
     fi
     read -r r_seq r_at < <(awk -F'\t' -v p="$p" -v me="$me" '$1 == p && tolower($3) != me { print $2, $4; exit }' "$BC/receipts.tsv") || true
     if [[ ${r_seq:-} =~ ^[0-9]+$ ]] && r_t=$(date -u -d "$r_at" +%s 2>/dev/null) && (( r_t < opened )); then
@@ -1278,11 +1281,11 @@ if (( accepted_any && ! DRY_RUN && ! CREDIT_ONLY && ! SAVED )); then
     [[ -n ${GH_TOKEN:-} ]] && auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)")
     merger_push_s=150
     if (( ${yield_waits:-0} < 90 )) && land_yield_capped && ! merger_push_ok "$LIVE"; then land_yield_stamp; yield_waits=$(( ${yield_waits:-0} + 1 )); log "the merger's turn: its opening passed while the landing was prepared: not pushed"; try=$(( try - 1 )); continue; fi
-    # (the final reservation of the landed paths, right before the push: a path the site reserved for a receipt credited
-    # at acceptance holds the batch (left open; the filing order turns that file away at the next run); no answer: again)
+    # (the final reservation of the landed paths, right before the push: a path the site reserved for a receipt awaiting
+    # the mirror holds the batch (left open; the filing order turns that file away at the next run); no answer: again)
     for i in "${LANDED[@]}"; do printf '%s\n' "${PATHS[$i]}"; done > "$BC/land.paths"
     rr=0; reserve_before_push "$WS" "$LIVE" "batch:$PR" "$BC/land.paths" || rr=$?
-    if (( rr == 1 )); then RESERVE_HELD=1; log "#$PR: a landed path is reserved by the site for a receipt credited at acceptance: not pushed, left open"; break; fi
+    if (( rr == 1 )); then RESERVE_HELD=1; log "#$PR: a path is reserved by the site for a receipt checked and waiting to land: not pushed, left open"; break; fi
     if (( rr == 2 )); then sleep $(( 5 + 5 * (try % 4) )); continue; fi
     if out=$(timeout -k 5 "$merger_push_s" "${G[@]}" "${auth[@]}" push -q origin "$C:refs/heads/main" 2>&1); then MERGED=$C; break; fi
     if [[ $(timeout 15 "${G[@]}" ls-remote --refs --heads origin refs/heads/main 2>/dev/null | cut -f1) == "$C" ]]; then MERGED=$C; break; fi
@@ -1515,7 +1518,7 @@ pending=0; held_any=0
     elif (( HEAD_MOVED )); then
       printf '**Batch #%s**: the pull request changed while it was checked; nothing was merged. A maintainer can run the batch again.\n\n' "$PR"
     elif (( PUSH_FAILED && RESERVE_HELD )); then
-      printf '**Batch #%s**: %d files passed, but the site credited one of them at acceptance (a submission received by the site, checked meanwhile) before this batch could land; nothing was merged now. The batch is tried again, without that file.\n\n' "$PR" "$n_ok"
+      printf '**Batch #%s**: %d files passed, but a site receipt for one of them is checked, waiting to land; nothing was merged now. The batch is tried again once that receipt lands or is released.\n\n' "$PR" "$n_ok"
     elif (( PUSH_FAILED )); then
       printf '**Batch #%s**: %d files passed, but GitHub refused the push to main or could not be read; nothing was merged. A maintainer can run the batch again.\n\n' "$PR" "$n_ok"
     elif (( TOO_SLOW )); then

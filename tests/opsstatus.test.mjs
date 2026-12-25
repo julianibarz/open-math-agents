@@ -173,6 +173,7 @@ test("the collector: one sample per five minutes, merges counted once, one alert
     assert.equal(proposalReads, 1, "validate and count the same snapshot");
     assert.deepEqual(s.checks, { at: T("16:45:00"), running: 9, queued: 47, open: 2 });
     assert.equal(s.site.lastLandedAt, T("16:41:50"));
+    assert.equal(s.site.landed, 3, "without mirror rows/schema, the ordinary landed total is unchanged");
     assert.equal(await run(T("16:51:00")), null, "same five minutes");
     assert.equal(posts.length, 0, "the webhook refused");
     hookOk = true;
@@ -218,4 +219,64 @@ test("the collector: one sample per five minutes, merges counted once, one alert
     assert.deepEqual([bad.merger, bad.site], [null, null], "GitHub and D1 refusing: unknown, and no alert");
     assert.equal(posts.length, 4);
   } finally { [globalThis.fetch, Date.now] = real; console.error = err; }
+});
+
+test("mirror landings count once in totals and hours, and prevent or clear a false lane-stopped alert (final credit on; off: main's count)", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE sub_queue (seq INTEGER PRIMARY KEY, state TEXT, landed_at TEXT);
+    CREATE TABLE sub_accept (seq INTEGER PRIMARY KEY, mirror_state TEXT, mirror_sha TEXT);
+    INSERT INTO sub_queue VALUES
+      (1, 'landed', '2026-12-23T14:10:00Z'),
+      (2, 'accepted', '2026-12-20T14:10:00Z'),
+      (3, 'accepted', '2026-12-23T16:49:00Z'),
+      (4, 'accepted', '2026-12-23T16:51:00Z'),
+      (5, 'accepted', '2026-12-23T16:52:00Z'),
+      (6, 'accepted', '2026-12-23T16:53:00Z'),
+      (7, 'accepted', '2026-12-23T16:54:00Z'),
+      (8, 'rejected', '2026-12-23T16:55:00Z'),
+      (9, 'queued', '2026-12-23T16:56:00Z');
+    INSERT INTO sub_accept VALUES
+      (1, 'done', 'legacy'), (2, 'done', 'old'), (3, 'pending', NULL),
+      (4, 'done', NULL), (5, 'pending', 'unconfirmed'), (6, NULL, 'unconfirmed'),
+      (8, 'done', 'stale'), (9, 'done', 'stale');`);
+  for (let seq = 10; seq < 59; seq++) db.prepare("INSERT INTO sub_queue (seq, state) VALUES (?, 'queued')").run(seq);
+  const real = [globalThis.fetch, Date.now, globalThis.__env, globalThis.__counts, globalThis.__ledger];
+  const posts = [];
+  globalThis.fetch = async (_u, o) => {
+    if (o?.method === "POST") { posts.push(JSON.parse(o.body)); return new Response(null, { status: 204 }); }
+    return new Response("", { status: 404 });
+  };
+  globalThis.__counts = Object.fromEntries(db.prepare("SELECT state, COUNT(*) AS n FROM sub_queue GROUP BY state").all().map((r) => [r.state, r.n]));
+  globalThis.__ledger = null;
+  globalThis.__env = { SUBMISSIONS: d1(db), OPS_SAMPLES: "1", OMA_ACCEPT_CREDIT: "1", OMA_ACCEPT_CREDIT_FINAL: "1", OPS_ALERT_WEBHOOK: "https://hook.test/secret" };
+  const run = (t) => { Date.now = () => T(t); return runOpsSample(T(t)); };
+  try {
+    const pending = await run("16:45:00");
+    assert.equal(pending.site.landed, 2, "legacy plus an old final acceptance, including outside the chart window");
+    assert.equal(pending.site.lastLandedAt, T("14:10:00"));
+    assert.match(posts[0].content, /Website submission lanes looks stopped/);
+
+    db.exec("UPDATE sub_accept SET mirror_state = 'done', mirror_sha = 'landed' WHERE seq = 3");
+    const landed = await run("16:50:00");
+    assert.equal(landed.site.landed, 3, "only accepted + done + non-null sha counts; legacy is not counted twice");
+    assert.equal(landed.site.lastLandedAt, T("16:49:00"), "pending, missing, and incomplete latches are excluded");
+    assert.equal(get(landed, "site").level, "ok");
+    assert.equal(posts.length, 2);
+    assert.match(posts[1].content, /Website landing is working again/);
+    assert.deepEqual(db.prepare("SELECT bucket, n FROM ops_counts WHERE k = 'site' ORDER BY bucket").all().map((r) => [r.bucket, r.n]),
+      [["h:2026-12-23T14", 1], ["h:2026-12-23T16", 1]]);
+
+    const again = await run("16:55:00");
+    assert.deepEqual(again.site, landed.site);
+    assert.equal(posts.length, 2, "a repeat sample does not raise a false stopped alert");
+    assert.equal((await opsView()).hours.at(-1).site, 1, "repeated samples do not double count the mirror");
+    for (const [at, flags] of [["17:00:00", { OMA_ACCEPT_CREDIT: "0" }], ["17:05:00", { OMA_ACCEPT_CREDIT_FINAL: "0" }]]) {
+      Object.assign(globalThis.__env, { OMA_ACCEPT_CREDIT: "1", OMA_ACCEPT_CREDIT_FINAL: "1" }, flags);
+      const off = await run(at);
+      assert.deepEqual([off.site.landed, off.site.lastLandedAt], [1, T("14:10:00")], "final credit off: main's count, landed rows only");
+    }
+  } finally {
+    [globalThis.fetch, Date.now, globalThis.__env, globalThis.__counts, globalThis.__ledger] = real;
+    db.close();
+  }
 });

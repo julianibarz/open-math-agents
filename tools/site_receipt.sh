@@ -161,8 +161,8 @@ site_live_state() {
 
 # site_receipt_parse <body file> <path> <created_at of the pull request> [<author>]: prints "none", "later <seq>
 # <receivedAt>" (a receipt the pull request goes before: received at or after it was opened; a tie goes to the pull
-# request), "earlier <seq> <receivedAt>" (the pull request yields) or "accepted <seq> <receivedAt>" (a receipt credited
-# at the checking server's acceptance, "accepted": true: final on the site, its bytes on their way to main, so a final
+# request), "earlier <seq> <receivedAt>" (the pull request yields) or "accepted <seq> <receivedAt>" (a receipt checked
+# and accepted for mirroring, "accepted": true: waiting to land, with no credit yet, but a reservation
 # barrier on its path whatever its author or time, the pull request author's own one too: the pull request is held,
 # never merged beside it; Julian's P1, 19 Dec 13:36Z, as tools/batch_pr.sh's filing order since r3 P1-c). With
 # <author>: a receipt of that handle is the pull request's own, its "other" counts instead (but never past an accepted
@@ -198,7 +198,7 @@ try:
         print("none"); sys.exit(0)
     if not isinstance(r, dict):
         raise ValueError("receipt")
-    # a receipt credited at acceptance (the earliest, or the other one) holds the path whoever sent it and whenever
+    # a receipt checked and waiting to land (the earliest, or the other one) holds the path whoever sent it and whenever
     for cand in (r, r.get("other")):
         if isinstance(cand, dict) and cand.get("accepted") is True:
             seq = cand.get("seq")
