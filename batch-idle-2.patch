@@ -1,12 +1,12 @@
-From 3d908c13193cce7aae2cc0b91568dfeeafda6b91 Mon Sep 17 00:00:00 2001
+From 86ce39f96a1a1febcafda6b4e22a9608853ce57e Mon Sep 17 00:00:00 2001
 From: claude <noreply@anthropic.com>
-Date: Fri, 25 Dec 2026 06:09:36 +0000
+Date: Fri, 25 Dec 2026 08:52:16 +0000
 Subject: [PATCH] batch lanes: a batch read negotiates from main and skips a
  head already here (off by default)
 
 BATCH_READ_LOCAL=1 (repository variable, 0: off): lane_take fetches with
 --negotiation-tip=refs/batch/main and HEAD (main_tips), not offering the ~14,000
-refs/batch/open/<n> refs as haves, and asks for main alone when the head's commit
+refs/batch/open/<n> refs as haves, and asks for main alone when the map's refs/batch/open/<n> is that head and its commit
 and tree are already here; refs/batch/head is set only once main is read.
 24 Dec loop runs: 497 batch reads, p50 25 s, 220 then over REST.
 
@@ -14,9 +14,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_011eLtqdUjtLLUuJ5jFNEC78
 ---
  .github/workflows/batch-pr.yml |  1 +
- tests/test_lane_rest.sh        | 12 ++++++++++++
- tools/lane_rest.sh             | 29 ++++++++++++++++++++++++-----
- 3 files changed, 37 insertions(+), 5 deletions(-)
+ tests/test_lane_rest.sh        | 15 +++++++++++++++
+ tools/lane_rest.sh             | 32 +++++++++++++++++++++++++++-----
+ 3 files changed, 43 insertions(+), 5 deletions(-)
 
 diff --git a/.github/workflows/batch-pr.yml b/.github/workflows/batch-pr.yml
 index e757202..5026cab 100644
@@ -31,10 +31,10 @@ index e757202..5026cab 100644
            # the site's main observed by shard 0's loop every BATCH_MAIN_OBSERVE_SECONDS (tools/batch_pr.sh; variable,
            # seconds, 0: never; unset or empty: the script's default, 300)
 diff --git a/tests/test_lane_rest.sh b/tests/test_lane_rest.sh
-index 18f338c..0ede28c 100644
+index 18f338c..6f1a98d 100644
 --- a/tests/test_lane_rest.sh
 +++ b/tests/test_lane_rest.sh
-@@ -140,6 +140,18 @@ got && [[ $(ref refs/batch/main) == "$now" ]] || fail "4: main went back"
+@@ -140,6 +140,21 @@ got && [[ $(ref refs/batch/main) == "$now" ]] || fail "4: main went back"
  new() { git -C "$T/seed" checkout -qb eight "$now~1"; say statements/eight.lean "statement 8"; commit "[batch] eight"; publish refs/pull/8/head; h8=$(git -C "$T/seed" rev-parse HEAD); git -C "$T/seed" checkout -q main; }
  setup; new; refuse; take 8 "$h8"; [[ $rc != 0 && -z $(ref refs/batch/head) && -z $(ref "$h8^{commit}") ]] || fail "4: a newer main: taken (rc $rc)"
  setup; new; git -C "$WS" fetch -q origin refs/pull/8/head; refuse; take 8 "$h8"; [[ $rc != 0 && -z $(ref refs/batch/head) ]] || fail "4: a newer main, the head here: taken (rc $rc)"
@@ -50,14 +50,17 @@ index 18f338c..0ede28c 100644
 +setup; new; git -C "$WS" fetch -q origin refs/pull/8/head; refuse; BATCH_READ_LOCAL=1 take 8 "$h8"; [[ $rc != 0 && -z $(ref refs/batch/head) ]] || fail "4b: a newer main, the head here: taken (rc $rc)"
 +! grep -q 'its head was here' "$T/err" || fail "4b: said read when nothing was"
 +setup; git -C "$WS" fetch -q origin "+refs/pull/7/head:refs/batch/open/7"; O update-ref -d refs/pull/7/head; take; [[ $rc != 0 ]] || fail "4b: off: taken without the pull request's ref"
++# its commit here but not as the map's ref of this pull request (another ref, an older read): both read as before
++setup; git -C "$WS" fetch -q origin "+refs/pull/7/head:refs/batch/other"; BATCH_READ_LOCAL=1 take; got && ! grep -q 'its head was here' "$T/err" || fail "4b: head here under another ref: taken from main alone"
++setup; git -C "$WS" fetch -q origin "+refs/pull/7/head:refs/batch/open/7"; git -C "$WS" update-ref refs/batch/open/7 "$base"; BATCH_READ_LOCAL=1 take; got && ! grep -q 'its head was here' "$T/err" || fail "4b: the map's ref at an older head: taken from main alone"
  
  # 5. Long ways: commits over several pages, more files than one comparison lists, a list with no patches.
  setup; refuse; export STUB_COMMITS=1; take; got || fail "5: pages: $(cat "$T/err")"
 diff --git a/tools/lane_rest.sh b/tools/lane_rest.sh
-index ffd6917..7572fea 100644
+index ffd6917..563774d 100644
 --- a/tools/lane_rest.sh
 +++ b/tools/lane_rest.sh
-@@ -67,18 +67,37 @@ lane_api() {  # $1 seconds in all, then the arguments of tools/api_commits.py af
+@@ -67,18 +67,40 @@ lane_api() {  # $1 seconds in all, then the arguments of tools/api_commits.py af
  # its parent the last main that Git gave, and refs/batch/main stays that one. Everything else that reads main here (the open
  # batches' map, a landing, the credit, the site's claims) so finds what Git gave, whole (tools/api_commits.py says why).
  lane_take() {
@@ -74,14 +77,17 @@ index ffd6917..7572fea 100644
 +  # BATCH_READ_LOCAL=1 (repository variable; off by default): the Git read (1) negotiates from main and HEAD alone
 +  # (tools/batch_lib.sh main_tips), not from every ref here: the open-batch map keeps one per open batch
 +  # (refs/batch/open/<n>, ~14,000), each offered to GitHub as a "have", in several requests, as the landings' fetch of main
-+  # did before 22 Dec; and (2) asks for main alone when the head's commit and folders are already here (the map fetched
-+  # them): refs/batch/head is set to it. 24 Dec loop runs: 497 batch reads, p50 25 s, 220 of them refused and then read
++  # did before 22 Dec; and (2) asks for main alone when the map's ref of the pull request is that head and its commit and folders
++  # are already here: refs/batch/head is set to it. 24 Dec loop runs: 497 batch reads, p50 25 s, 220 of them refused and then read
 +  # over REST. Off: the read as before.
 +  if [[ ${BATCH_READ_LOCAL:-0} == 1 ]] && declare -F main_tips > /dev/null; then
 +    main_tips; tips=("${MAIN_TIPS[@]}")
 +    # (here: its tree, and its history down to main as here, with no object asked for: a head left by a read cut short
 +    # is read again)
-+    if GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$head^{tree}" 2>/dev/null &&
++    # (and the open-batch map's own read of the pull request's ref gave that same head: refs/batch/open/<n>; a commit
++    # merely present here, from an older revision or another ref, is not taken for the pull request's)
++    if [[ $(GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-parse -q --verify "refs/batch/open/$pr^{commit}" 2>/dev/null) == "$head" ]] &&
++       GIT_NO_LAZY_FETCH=1 git -C "$WS" cat-file -e "$head^{tree}" 2>/dev/null &&
 +       GIT_NO_LAZY_FETCH=1 git -C "$WS" rev-list --quiet "$head" --not refs/batch/main -- 2>/dev/null; then
 +      specs=("+refs/heads/main:refs/batch/main") here=1   # (refs/batch/head set to it once main is read, _lane_took)
 +    fi
