@@ -1,0 +1,281 @@
+diff --git a/.github/workflows/batch-pr.yml b/.github/workflows/batch-pr.yml
+index 87c5e56..08828ef 100644
+--- a/.github/workflows/batch-pr.yml
++++ b/.github/workflows/batch-pr.yml
+@@ -1185,6 +1185,8 @@ jobs:
+           # seconds, 60 to 3600; 0: off, each step on its own budget as before): past it the heads not read are unread,
+           # holding only the files they may hold (19 Dec: 45+ minutes before a claim's first file reached the checking server)
+           SITE_HEADS_READ_SECONDS: ${{ vars.SITE_HEADS_READ_SECONDS || '300' }}
++          # files deferred for a reduction not on main stay out of claims until the site's index shows it (tools/site_batch.sh)
++          SITE_PREREQ_WAIT_HOLD: ${{ vars.SITE_PREREQ_WAIT_HOLD || '0' }}
+           # the already_on_main purge (tools/site_batch.sh --main-sync, shard 0's sweep): rounds per run and its time bound
+           # (variables; defaults 60 and 1200 to clear the identical-blob backlog; 5 and 180 were the old defaults)
+           SITE_PURGE_ROUNDS: ${{ vars.SITE_PURGE_ROUNDS || '60' }}
+diff --git a/app/api/queue/route.ts b/app/api/queue/route.ts
+index eb0540b..b743843 100644
+--- a/app/api/queue/route.ts
++++ b/app/api/queue/route.ts
+@@ -233,6 +233,9 @@ async function post(req: Request) {
+       // path on main in the site's index (lib/submitstore.ts claim), so files that cannot be credited at acceptance are
+       // never claimed only to be given back; echoed, so the caller knows the site applied it. Absent: as before
+       const newPaths = b.newPaths === true || b.newPaths === 1;
++      // prereqWait (true or 1; tools/site_batch.sh SITE_PREREQ_WAIT_HOLD): files deferred for a reduction not on main are
++      // held while the index still does not show it (lib/submitstore.ts holdPrereqWait); absent: as before
++      const prereqWait = b.prereqWait === true || b.prereqWait === 1;
+       // openPrs: every open pull request, [batch] ones included, not rejected, from the merger's list (fresh: getPrList;
+       // its `open`, published by /api/pending; none on a list from before it: nothing held), so files deferred behind
+       // one still open are not claimed only to be deferred again (lib/submitstore.ts ORDER_HOLD_SECONDS). Less the
+@@ -245,7 +248,7 @@ async function post(req: Request) {
+       // (unserved: files of submissions whose bodies the files' bucket could not serve, given back to the queue: lib/submitstore.ts serveClaim)
+       const acceptedHolds = await acceptHolds();
+       const files = await store.claim(n, MAX_BYTES, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(),
+-        { main, noLocal, needsLocalOnly, openPrs, ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; } }).catch((e: unknown) => {
++        { main, noLocal, needsLocalOnly, openPrs, ...(prereqWait ? { prereqWait: true } : {}), ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; } }).catch((e: unknown) => {
+         // Keep payloads, tokens, file names and raw D1 errors out of this diagnostic.
+         const message = String(e);
+         const reason = /time.?out|timed out/i.test(message) ? "timeout" : /overload|busy/i.test(message) ? "busy"
+diff --git a/lib/submitstore.ts b/lib/submitstore.ts
+index f6d6eb6..87e5fc0 100644
+--- a/lib/submitstore.ts
++++ b/lib/submitstore.ts
+@@ -740,6 +740,25 @@ export const claimTimeBad = (col: string) =>
+ /** tools/site_batch.sh defer_dependents: a file deferred only because its statement or reduction waits. */
+ export const DEPENDENT_WAIT_RE = /^its ((?:statements|reductions)\/[A-Za-z0-9_.'-]+\.lean) waits$/;
+ export const ORDER_HOLD_SECONDS = 3600, ORDER_HOLD_SCAN = 5000, ORDER_HOLD_WEEK_MARGIN = 2 * 3600, HOLD_CHUNK = 500;
++/**
++ * Prerequisite waits (holdPrereqWait; the job's claim flag prereqWait, tools/site_batch.sh SITE_PREREQ_WAIT_HOLD, off by
++ * default): a file the job deferred because its reduction is not on main ("its prerequisite reductions/<x>.lean is not on
++ * main yet: tried again once it is", SITE_PREREQ_RETRY_SECONDS) comes back every half hour and is deferred again, with
++ * its whole submission claimed for it. While the site's index of main is published and fresh (PREREQ_WAIT_INDEX_MAX_MS)
++ * and does not show that reduction, such a file due again has its retry time moved PREREQ_WAIT_SECONDS on instead of
++ * being claimed: released by itself at the first claim after the index shows the reduction (it is simply not moved
++ * again). Only a submission all of whose outstanding files are such waits (or not claimable anyway) is held, so its other
++ * files never wait for it. The job's own check decides as before once it is claimed; the keep clocks are untouched.
++ */
++export const PREREQ_WAIT_PREFIX = "its prerequisite reductions/", PREREQ_WAIT_SECONDS = 1800, PREREQ_WAIT_SCAN = 2000,
++  PREREQ_WAIT_INDEX_MAX_MS = 2 * 3600 * 1000;
++/** SQL: the prerequisite path named by a prerequisite-wait reason of row `q` (its text up to " is not on main"). */
++const prereqWaitPath = (q: string) => `substr(${q}.reason, ${"its prerequisite ".length + 1}, instr(${q}.reason, ' is not on main') - ${"its prerequisite ".length + 1})`;
++/** SQL: row `q` is a prerequisite wait whose reduction the published index does not show on main (never NULL: a NOT of it
++ *  must hold for a row with no reason). */
++const prereqWaiting = (q: string) => `(${q}.state = 'queued' AND ${q}.reason IS NOT NULL AND ${q}.reason >= '${PREREQ_WAIT_PREFIX}' AND ${q}.reason < '${PREREQ_WAIT_PREFIX.slice(0, -1)}0'
++    AND instr(${q}.reason, ' is not on main') > 0
++    AND NOT EXISTS (SELECT 1 FROM main_files pw WHERE pw.path = ${prereqWaitPath(q)} AND ${onMain("pw")}))`;
+ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+   private ready: Promise<void> | null = null;
+   private ledgerReady: Promise<void> | null = null;
+@@ -1429,7 +1448,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+   }
+ 
+   // --- the queue (phase 2) -------------------------------------------------------------------------------------------
+-  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; acceptedHolds?: boolean; laneSkip?: "live" | "shadow"; strictN?: boolean; newPaths?: boolean; openPrs?: ReadonlySet<number>; onReplay?: () => void; onUnserved?: (files: number) => void; large?: { file: number; bytes: number } } = {}): Promise<QueueFile[]> {
++  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; acceptedHolds?: boolean; laneSkip?: "live" | "shadow"; strictN?: boolean; newPaths?: boolean; openPrs?: ReadonlySet<number>; prereqWait?: boolean; onReplay?: () => void; onUnserved?: (files: number) => void; large?: { file: number; bytes: number } } = {}): Promise<QueueFile[]> {
+     await this.init();
+     const nowIso = now.toISOString(), until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
+     // (with every claim that has held each file, this one included: tools/site_batch.sh "landed earlier")
+@@ -1471,6 +1490,15 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+       });
+       if (st) console.log(`claim ${claim}: filing-order hold: ${st.held} held, ${opts.openPrs.size} open pull requests (due ${st.due}, behind an open one ${st.open}, freed by a sibling ${st.freed})`);
+     } else console.log(`claim ${claim}: filing-order hold off: no open pull requests on the list`);
++    // (prerequisite waits whose reduction the index still does not show: kept waiting, not claimed to be deferred again;
++    // the job's opt-in, prereqWait; fail open: a failed hold leaves the claim as it was)
++    if (opts.prereqWait) {
++      const pw = await this.holdPrereqWait(now).catch((e: unknown) => {
++        try { console.error(`claim ${claim}: prerequisite-wait hold failed (claim goes on without it): ${String(e instanceof Error ? e.message : e).slice(0, 300)}`); } catch { /* */ }
++        return null;
++      });
++      if (pw) console.log(`claim ${claim}: prerequisite-wait hold: ${pw.held} held (due ${pw.due})${pw.skipped ? `, skipped: ${pw.skipped}` : ""}`);
++    }
+     // Claimable: queued (and not deferred), or claimed under a lease that ran out; received before the cut-off; and no
+     // earlier receipt of the same path from another submission still outstanding (receipt order holds across jobs).
+     // A submission is claimed whole or not at all: none of its files deferred, held by a live claim, or behind an earlier
+@@ -1887,7 +1915,42 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+     let held = 0;
+     for (const out of await this.db.batch(stmts)) held += changes(out);
+     return { held, ...stats };
++  }  /**
++   * Prerequisite waits due again whose reduction the index still does not show (PREREQ_WAIT_SECONDS, above): their retry
++   * time moved on, so a claim does not take them only to defer them again. Read through sub_queue_waiting_reason (a range
++   * of reasons); nothing at all unless the index is published and synced within PREREQ_WAIT_INDEX_MAX_MS. Written only
++   * while still queued, due and with the same reason (a concurrent claim or report wins). Returns held and due counts.
++   */
++  async holdPrereqWait(now: Date): Promise<{ held: number; due: number; skipped?: string }> {
++    await this.init();
++    const nowIso = now.toISOString(), until = new Date(now.getTime() + PREREQ_WAIT_SECONDS * 1000).toISOString();
++    const ix = await this.db.prepare("SELECT commit_sha, synced_at FROM main_sync WHERE k = 1").first<{ commit_sha: string; synced_at: string }>();
++    const synced = ix ? Date.parse(String(ix.synced_at)) : NaN;
++    if (!ix || !ix.commit_sha || !(now.getTime() - synced <= PREREQ_WAIT_INDEX_MAX_MS)) return { held: 0, due: 0, skipped: "index" };
++    const due = await this.db.prepare(
++      `SELECT q.seq AS seq, q.reason AS reason FROM sub_queue q INDEXED BY sub_queue_waiting_reason
++       WHERE q.state IN ('queued', 'claimed') AND q.reason >= ?2 AND q.reason < ?3 AND q.state = 'queued' AND q.retry_at <= ?1
++         AND ${prereqWaiting("q")}
++         AND NOT EXISTS (SELECT 1 FROM sub_queue qs INDEXED BY sub_queue_submission WHERE qs.submission = q.submission AND qs.seq != q.seq
++           AND ((qs.state = 'queued' AND (qs.retry_at IS NULL OR qs.retry_at <= ?1)) OR (qs.state = 'claimed' AND qs.claim_until < ?1))
++           AND NOT ${prereqWaiting("qs")})
++       LIMIT ?4`,
++    ).bind(nowIso, PREREQ_WAIT_PREFIX, PREREQ_WAIT_PREFIX.slice(0, -1) + "0", PREREQ_WAIT_SCAN).all<{ seq: number; reason: string }>();
++    if (!due.results.length) return { held: 0, due: 0 };
++    const rows = due.results.map((x) => [Number(x.seq), String(x.reason)]);
++    const stmts = [];
++    for (let i = 0; i < rows.length; i += HOLD_CHUNK) {
++      stmts.push(this.db.prepare(
++        `WITH j(seq, reason) AS MATERIALIZED (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?2))
++         UPDATE sub_queue SET retry_at = ?1 FROM j
++         WHERE sub_queue.seq = j.seq AND sub_queue.reason = j.reason AND sub_queue.state = 'queued' AND sub_queue.retry_at <= ?3`,
++      ).bind(until, JSON.stringify(rows.slice(i, i + HOLD_CHUNK)), nowIso));
++    }
++    let held = 0;
++    for (const out of await this.db.batch(stmts)) held += changes(out);
++    return { held, due: rows.length };
+   }
++
+   /**
+    * The open batches that queued receipts wait behind, from the deferral reasons tools/site_batch.sh reports ("an earlier
+    * open batch from another author (#N) has this file: it goes first", "an open batch from another author opened before
+diff --git a/tests/prereqwait.test.mjs b/tests/prereqwait.test.mjs
+new file mode 100644
+index 0000000..3531523
+--- /dev/null
++++ b/tests/prereqwait.test.mjs
+@@ -0,0 +1,122 @@
++// Prerequisite waits (lib/submitstore.ts holdPrereqWait; claim opts.prereqWait, the job's SITE_PREREQ_WAIT_HOLD): a file
++// deferred because its reduction is not on main is not claimed again while the site's index still does not show that
++// reduction; released once it does; never holds a submission's other claimable files; nothing while the index is stale.
++// Run: node --experimental-strip-types --no-warnings --test tests/prereqwait.test.mjs
++import test from "node:test";
++import assert from "node:assert/strict";
++import { D1SubmitStore, PREREQ_WAIT_SECONDS } from "../lib/submitstore.ts";
++
++let sqlite = null;
++try { sqlite = await import("node:sqlite"); } catch { /* older Node: skipped */ }
++const skip = !sqlite && "node:sqlite unavailable";
++function d1(db) {
++  const meta = (r) => ({ ...r, meta: { changes: Number(r.changes ?? 0), size_after: 1 } });
++  const mk = (sql, args) => ({
++    sql, bind: (...a) => mk(sql, a),
++    first: async () => db.prepare(sql).get(...args) ?? null,
++    all: async () => ({ results: db.prepare(sql).all(...args) }),
++    run: async () => meta(db.prepare(sql).run(...args)),
++    _run: () => (/^\s*(SELECT|WITH\b(?![\s\S]*\bUPDATE\b))/i.test(sql) ? { results: db.prepare(sql).all(...args), meta: { size_after: 1 } } : meta(db.prepare(sql).run(...args))),
++  });
++  return {
++    prepare: (sql) => mk(sql, []),
++    async batch(stmts) {
++      db.exec("BEGIN");
++      try { const out = stmts.map((s) => s._run()); db.exec("COMMIT"); return out; } catch (e) { db.exec("ROLLBACK"); throw e; }
++    },
++  };
++}
++const T = new Date("2026-12-25T20:00:00.000Z"), iso = (ms = 0) => new Date(T.getTime() + ms).toISOString();
++const WAIT = (p) => `its prerequisite ${p} is not on main yet: tried again once it is`;
++async function fresh() {
++  const db = new sqlite.DatabaseSync(":memory:"), s = new D1SubmitStore(d1(db));
++  await s.init();
++  return { db, s };
++}
++let seq = 0;
++function file(db, sub, path, { state = "queued", reason = null, retry = null } = {}) {
++  const n = ++seq;
++  db.prepare(`INSERT OR IGNORE INTO sub_submissions (id, handle, received_at, agent, model, manifest, signature, key_type, files, accepted, state, rejected)
++    VALUES (?, 'h', ?, 'a', 'm', '', '', 'ed25519', 1, 1, 'live', '')`).run(sub, iso(-86400000));
++  db.prepare(`INSERT INTO sub_receipts (seq, received_at, handle, path, git_blob, sha256, submission, sig_digest, prev_hash, entry_hash)
++    VALUES (?, ?, 'h', ?, ?, ?, ?, '', '', '')`).run(n, iso(-86400000), path, "b".repeat(40), String(n).padStart(64, "0"), sub);
++  db.prepare(`INSERT INTO sub_queue (seq, submission, state, reason, retry_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`)
++    .run(n, sub, state, reason, retry, iso(-3600000));
++  return n;
++}
++function index(db, files, syncedMsAgo = 60000) {
++  db.prepare(`INSERT INTO main_sync (k, commit_sha, synced_at, observed_at, gen) VALUES (1, ?1, ?2, ?2, 1)
++    ON CONFLICT (k) DO UPDATE SET commit_sha = ?1, synced_at = ?2, observed_at = ?2, pending = NULL, gen = gen + 1`).run("c".repeat(40), iso(-syncedMsAgo));
++  for (const p of files) db.prepare(`INSERT OR REPLACE INTO main_files (path, blob, norm_len, added_at, load_gen)
++    VALUES (?, ?, NULL, ?, (SELECT load_gen FROM main_sync WHERE k = 1))`).run(p, "b".repeat(40), iso(-7200000));
++}
++const retry = (db, n) => db.prepare("SELECT retry_at FROM sub_queue WHERE seq = ?").get(n).retry_at;
++const R = "reductions/x.R1.lean";
++
++test("a due prerequisite wait whose reduction is not on main is moved on; released once the index shows it", { skip }, async () => {
++  const { db, s } = await fresh();
++  const a = file(db, "s1", "proofs/x.R1.H1.lean", { reason: WAIT(R), retry: iso(-60000) });
++  index(db, []);
++  assert.deepEqual(await s.holdPrereqWait(T), { held: 1, due: 1 });
++  assert.equal(retry(db, a), iso(PREREQ_WAIT_SECONDS * 1000));
++  // not due again yet: untouched
++  assert.deepEqual(await s.holdPrereqWait(new Date(T.getTime() + 60000)), { held: 0, due: 0 });
++  // the reduction reaches the index: due again, not moved (claimable)
++  index(db, [R]);
++  const later = new Date(T.getTime() + (PREREQ_WAIT_SECONDS + 60) * 1000);
++  assert.deepEqual(await s.holdPrereqWait(later), { held: 0, due: 0 });
++  assert.equal(retry(db, a), iso(PREREQ_WAIT_SECONDS * 1000));
++});
++
++test("nothing is held while the index is missing, unpublished or stale", { skip }, async () => {
++  const { db, s } = await fresh();
++  const a = file(db, "s1", "proofs/x.R1.H1.lean", { reason: WAIT(R), retry: iso(-60000) });
++  assert.equal((await s.holdPrereqWait(T)).skipped, "index");
++  index(db, [], 3 * 3600 * 1000);
++  assert.equal((await s.holdPrereqWait(T)).skipped, "index");
++  db.prepare("UPDATE main_sync SET commit_sha = '', synced_at = ? WHERE k = 1").run(iso(-60000));
++  assert.equal((await s.holdPrereqWait(T)).skipped, "index");
++  assert.equal(retry(db, a), iso(-60000));
++});
++
++test("a submission with another claimable file is never held; one whose other files wait too is held whole", { skip }, async () => {
++  const { db, s } = await fresh();
++  const a = file(db, "s1", "proofs/x.R1.H1.lean", { reason: WAIT(R), retry: iso(-60000) });
++  file(db, "s1", "proofs/y.lean");   // queued, claimable, no wait
++  const b1 = file(db, "s2", "proofs/x.R1.H2.lean", { reason: WAIT(R), retry: iso(-60000) });
++  const b2 = file(db, "s2", "proofs/z.R2.H1.lean", { reason: WAIT("reductions/z.R2.lean"), retry: iso(-120000) });
++  const c1 = file(db, "s3", "proofs/x.R1.H3.lean", { reason: WAIT(R), retry: iso(-60000) });
++  file(db, "s3", "proofs/w.lean", { state: "claimed" });   // held by a live claim (claim_until null < now is false): not claimable
++  db.prepare("UPDATE sub_queue SET claim = 'c1', claim_until = ? WHERE seq = ?").run(iso(600000), seq);
++  index(db, []);
++  const out = await s.holdPrereqWait(T);
++  assert.equal(retry(db, a), iso(-60000), "s1 has a claimable sibling: not held");
++  assert.equal(retry(db, b1), iso(PREREQ_WAIT_SECONDS * 1000));
++  assert.equal(retry(db, b2), iso(PREREQ_WAIT_SECONDS * 1000));
++  assert.equal(retry(db, c1), iso(PREREQ_WAIT_SECONDS * 1000), "a sibling under a live claim is not claimable: held");
++  assert.deepEqual(out, { held: 3, due: 3 });
++});
++
++test("other reasons, other states and statement waits are left alone", { skip }, async () => {
++  const { db, s } = await fresh();
++  const a = file(db, "s1", "proofs/a.lean", { reason: "an earlier open batch from another author (#12) has this file", retry: iso(-60000) });
++  const b = file(db, "s2", "proofs/b.R1.H1.lean", { state: "claimed", reason: WAIT("reductions/b.R1.lean"), retry: iso(-60000) });
++  const c = file(db, "s3", "proofs/c.lean", { reason: "its statements/c.lean waits", retry: iso(-60000) });
++  index(db, []);
++  assert.deepEqual(await s.holdPrereqWait(T), { held: 0, due: 0 });
++  for (const n of [a, b, c]) assert.equal(retry(db, n), iso(-60000));
++});
++
++test("claim: with prereqWait a held wait is not handed out; without it, as before", { skip }, async () => {
++  for (const on of [false, true]) {
++    const { db, s } = await fresh();
++    seq = 0;
++    const a = file(db, "s1", "proofs/x.R1.H1.lean", { reason: WAIT(R), retry: iso(-60000) });
++    const b = file(db, "s2", "proofs/y.lean");
++    for (const n of [a, b]) db.prepare("INSERT OR IGNORE INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, 1, 'x')").run(String(n).padStart(64, "0"), "b".repeat(40));
++    index(db, []);
++    const got = await s.claim(10, 1 << 20, "c20261225200000a" + on, 600, T, iso(), on ? { prereqWait: true } : {});
++    const seqs = got.map((f) => Number(f.seq)).sort();
++    assert.deepEqual(seqs, on ? [b] : [a, b], `prereqWait ${on}`);
++  }
++});
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index 6e03310..d4ceb83 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -2087,9 +2087,12 @@ rm -f "$BC/claim.retried"
+ # no receipt behind them at this claim, lib/submitstore.ts holdBlocked; this run's map, below, still decides each one)
+ DEAD=$(dead_batches); jq -e 'type == "array"' <<< "$DEAD" > /dev/null 2>&1 || DEAD='[]'
+ [[ $DEAD == '[]' ]] || log "the claim names $(jq 'length' <<< "$DEAD") open batches that cannot land (no head, or unrelated to main): they hold no receipt at the site"
+-ans=$(QA_MARK="$BC/claim.retried" queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" --argjson nl "$NOLOCAL" --argjson lo "$LOCAL_ONLY" --argjson dead "$DEAD" \
++# (prereqWait, SITE_PREREQ_WAIT_HOLD=1: the site keeps files deferred for a reduction not on main out of this claim while
++# its index still does not show that reduction, lib/submitstore.ts holdPrereqWait; unset or anything else: as before)
++PW=0; [[ ${SITE_PREREQ_WAIT_HOLD:-0} == 1 ]] && PW=1
++ans=$(QA_MARK="$BC/claim.retried" queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" --argjson nl "$NOLOCAL" --argjson lo "$LOCAL_ONLY" --argjson dead "$DEAD" --argjson pw "$PW" \
+   '{action: "claim", claim: $c, n: $n} + (if ($m | test("^[0-9a-f]{40}$")) then {main: $m} else {} end) + (if $nl == 1 then {noLocal: true} else {} end)
+-   + (if $lo == 1 then {needsLocalOnly: true} else {} end) + (if ($dead | length) > 0 then {dead: $dead} else {} end)')") || die "cannot claim from the site's queue"
++   + (if $lo == 1 then {needsLocalOnly: true} else {} end) + (if ($dead | length) > 0 then {dead: $dead} else {} end) + (if $pw == 1 then {prereqWait: true} else {} end)')") || die "cannot claim from the site's queue"
+ SPLIT_AT=$(date +%s)
+ LEASE_S=${SITE_LEASE_SECONDS:-}; [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] || LEASE_S=$(jq -r '.leaseSeconds // empty | numbers | floor' <<< "$ans" 2> /dev/null)
+ [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] && (( 10#$LEASE_S >= 60 )) && LEASE_S=$(( 10#$LEASE_S )) || LEASE_S=3600
