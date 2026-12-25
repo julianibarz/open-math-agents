@@ -1,0 +1,97 @@
+From b22169ae831a675720de63e1a74e3dad469b8fe0 Mon Sep 17 00:00:00 2001
+From: claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 05:01:19 +0000
+Subject: [PATCH] batch lanes: Git stall limit and skip dead batches (both off
+ by default)
+
+BATCH_GIT_LOW_SPEED_LIMIT/TIME (repository variables, empty: off) set git's
+GIT_HTTP_LOW_SPEED_* for the batch-pr job: a stalled Git transfer ends instead of
+holding a shard (24 Dec: two fetches stalled 70 and 105 min).
+
+BATCH_SKIP_DEAD=1 (repository variable, 0: off) passes over the batches the
+pass's map found dead (.nohead), before they take their author's turn
+(24 Dec: 1,171 tries, ~5 s each).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_011eLtqdUjtLLUuJ5jFNEC78
+---
+ .github/workflows/batch-pr.yml |  8 ++++++++
+ tests/test_batch_pr.sh         |  7 +++++++
+ tools/batch_pr.sh              | 10 ++++++++++
+ 3 files changed, 25 insertions(+)
+
+diff --git a/.github/workflows/batch-pr.yml b/.github/workflows/batch-pr.yml
+index c7aadeb..fe4aa13 100644
+--- a/.github/workflows/batch-pr.yml
++++ b/.github/workflows/batch-pr.yml
+@@ -92,6 +92,13 @@ jobs:
+       # Existing oma-mirror bucket: set OMA_MIRROR_URL=https://mirror.lefttosolve.com.
+       OMA_MIRROR_URL: ${{ vars.OMA_MIRROR_URL || '' }}
+       CHECK_MEM: "6G"
++      # Git's own stall limit (repository variables; empty, the default: off, as before): a Git transfer that moves fewer
++      # than BATCH_GIT_LOW_SPEED_LIMIT bytes a second for BATCH_GIT_LOW_SPEED_TIME seconds ends with "Operation too slow",
++      # and the caller handles it as any failed read. 24 Dec loop runs: two fetches stalled 70 and 105 minutes each before
++      # GitHub's 429 ended them, with no check running on that shard. Suggested: 1000 and 120. Every Git read of this job
++      # (site lanes in this job too) has it; both must be set, either one alone or 0 is off (git's GIT_HTTP_LOW_SPEED_*)
++      GIT_HTTP_LOW_SPEED_LIMIT: ${{ vars.BATCH_GIT_LOW_SPEED_LIMIT || '' }}
++      GIT_HTTP_LOW_SPEED_TIME: ${{ vars.BATCH_GIT_LOW_SPEED_TIME || '' }}
+       # 1 (repository variable; off by default): compiled prerequisites are reused between this runner's checks
+       # (docs/prereq-reuse.md)
+       OMA_PREREQ_REUSE: ${{ vars.OMA_PREREQ_REUSE || '0' }}
+@@ -1207,6 +1214,7 @@ jobs:
+           BATCH_GROUP_MAX: ${{ vars.BATCH_GROUP_MAX || '8' }}
+           BATCH_GROUP_WAIT: ${{ vars.BATCH_GROUP_WAIT || '300' }}
+           BATCH_BLOCKERS_PER_PASS: ${{ vars.BATCH_BLOCKERS_PER_PASS || '4' }}
++          BATCH_SKIP_DEAD: ${{ vars.BATCH_SKIP_DEAD || '0' }}   # (1: the batches the pass's map found dead are passed over, tools/batch_pr.sh)
+           BATCH_BLOCKERS_SHARE: ${{ vars.BATCH_BLOCKERS_SHARE || '50' }}   # (percent of a pass blockers may start in)
+           # the site's main observed by shard 0's loop every BATCH_MAIN_OBSERVE_SECONDS (tools/batch_pr.sh; variable,
+           # seconds, 0: never; unset or empty: the script's default, 300)
+diff --git a/tests/test_batch_pr.sh b/tests/test_batch_pr.sh
+index 8c1f694..8c7ffb2 100644
+--- a/tests/test_batch_pr.sh
++++ b/tests/test_batch_pr.sh
+@@ -626,6 +626,13 @@ grep -q 'blockers: 1 listed by the site cannot land (no head, or unrelated to ma
+ grep -q 'blockers first: 1 open batches hold site receipts (1 listed by the site; at most 4 a pass)' "$fx/err" || fail "dead blocker: $(grep -m2 'blockers first' "$fx/err")"
+ l8=$(grep -n '#8 checked' "$fx/err" | head -1 | cut -d: -f1); l9=$(grep -n 'cannot read pull request #9' "$fx/err" | head -1 | cut -d: -f1)
+ [[ -n $l8 && -n $l9 ]] && (( l8 < l9 )) || fail "dead blocker: taken before the one that can land: #8 ${l8:-none}, #9 ${l9:-none}"
++# BATCH_SKIP_DEAD=1: the batch the pass's map found dead (#9, no head on GitHub) is passed over, not tried, and it does
++# not hold up the others (#8 and #7 still checked); off (the default, above): it is tried as before
++WS="$fx/ws" BC="$fx/bc" BATCH_LOOP_SECONDS=20 BATCH_PASS_MIN_LEFT=2 BATCH_IDLE_SLEEP=1 BATCH_PUSH_GAP=0 BATCH_PASS_SECONDS=600 BATCH_BLOCKERS_FILE="$fx/blockers.dead.json" BATCH_SKIP_DEAD=1 \
++  bash "$fx/repo/tools/batch_pr.sh" --loop > "$fx/out" 2> "$fx/err" || fail "skip dead loop: $(tail -5 "$fx/err")"
++grep -q 'dead batches (no head on GitHub, or no history with main) passed over this pass (BATCH_SKIP_DEAD=1)' "$fx/err" || fail "skip dead: not logged: $(grep -m3 dead "$fx/err")"
++! grep -q 'cannot read pull request #9\|#9: cannot fetch' "$fx/err" || fail "skip dead: #9 tried: $(grep -m2 '#9' "$fx/err")"
++grep -q 'blockers: 1 listed by the site cannot land' "$fx/err" || fail "skip dead: blockers line changed"
+ rm -f "$fx/blockers.dead.json"
+ # a blocker that runs past the whole pass does not end it before one batch in the order as before is taken (#9, Bob)
+ setup; git -C "$fx/seed" checkout -q -B batch8d main
+diff --git a/tools/batch_pr.sh b/tools/batch_pr.sh
+index bfe4a54..b48e866 100644
+--- a/tools/batch_pr.sh
++++ b/tools/batch_pr.sh
+@@ -384,6 +384,11 @@ case "${1:-}" in
+       if (( sweep_only )); then cp -f "$BC.queue" "$BC.order"; BLOCKERS=0   # (it takes no batch: no blockers asked for)
+       else blockers_order "$BC.queue" "$BC.order"; fi
+       did=0; declare -A this_pass=(); li=0; blk_taken=0; ord_taken=0
++      unset skip_dead; declare -A skip_dead=()
++      if [[ ${BATCH_SKIP_DEAD:-0} == 1 && $BATCH_OPEN_PATHS != unavailable && -s $BC.open-paths.nohead ]]; then
++        while read -r dn _; do [[ $dn =~ ^[1-9][0-9]*$ ]] && skip_dead[$dn]=1; done < "$BC.open-paths.nohead"
++        (( ${#skip_dead[@]} == 0 )) || echo "$(date -u +%H:%M:%S) ${#skip_dead[@]} dead batches (no head on GitHub, or no history with main) passed over this pass (BATCH_SKIP_DEAD=1)" >&2
++      fi
+       # Leave the blocker prefix and the filing-order map intact. Rank only
+       # the normal work of this shard after a complete, fresh map. The dead batches (the map's .nohead: no head, cannot
+       # land, never blockers) are set aside and keep their places (tools/batch_lib.sh order_live, order_put_back): the
+@@ -418,6 +423,11 @@ case "${1:-}" in
+         if [[ -n $unread ]] && open_unread_before "$unread" "$BC.open-paths" "$n" "${author:-}" "${_opened:-}"; then
+           held_n=$(( held_n + 1 )); held_by=${held_by:-$OPEN_UNREAD_BY}; continue
+         fi
++        # a batch this pass's map found dead (its .nohead: no head on GitHub, or one sharing no history with main) cannot
++        # be read or land: BATCH_SKIP_DEAD=1 (repository variable; off by default) passes over it here, before it takes
++        # its author's turn of the pass. 24 Dec loop runs: 1,171 such tries ("cannot fetch main and the pull request's
++        # head"), ~5 s each. Its head pushed again is unread in the next map, not dead, and is taken as before
++        [[ -z ${skip_dead[$n]:-} ]] || continue
+         # one batch per author per pass: many batches from one author cannot hold up everyone else's (blockers too)
+         [[ -z ${author:-} || -z ${this_pass[${author,,}]:-} ]] || continue
+         [[ -z ${author:-} ]] || this_pass[${author,,}]=1
+-- 
+2.43.0
+
