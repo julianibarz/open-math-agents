@@ -454,6 +454,7 @@ const inList = (cols: [string, string][]) => cols.map(([c]) => `'${c}'`).join(",
 const INIT_DONE = `SELECT (SELECT COUNT(DISTINCT name) FROM sqlite_master WHERE type IN ('table', 'index') AND name IN (SELECT value FROM json_each(?1))) = ?2
   AND (SELECT COUNT(*) FROM pragma_table_info('sub_keeps') WHERE name IN (${inList(KEEP_COLUMNS)})) = ${KEEP_COLUMNS.length}
   AND (SELECT COUNT(*) FROM pragma_table_info('sub_blobs') WHERE name IN (${inList(BLOB_COLUMNS)})) = ${BLOB_COLUMNS.length}
+  AND (SELECT COUNT(*) FROM pragma_table_info('main_sync_hist') WHERE name IN (${inList(HIST_COLUMNS)})) = ${HIST_COLUMNS.length}
   ${BACKFILLS.map(([t]) => `AND EXISTS (SELECT 1 FROM ${t})`).join(" ")} AS done`;
 /**
  * Bodies kept in the bucket (sub_blobs.store = 'hf'): fetched at most BLOB_FETCH_CONCURRENCY at a time when a claim, a
