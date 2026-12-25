@@ -60,10 +60,14 @@ grep -qE 'attempt=2 elapsed=[2-9]s limit=7[0-9]{3}s bytes=2048 reason=stall$' "$
 grep -qE 'attempt=3 elapsed=[0-9]+s limit=[0-9]+s bytes=[1-9][0-9]* reason=ok$' "$T/log" || fail "ok line: $(cat "$T/log")"
 read -r a b <<< "$(sleeps)"
 (( a >= 60 && a <= 75 && b >= 120 && b <= 150 )) || fail "backoff 60/120 with jitter: $(sleeps)"
+# alive PID: running and not a zombie (a killed process whose parent has not reaped it yet still passes
+# kill -0); waits up to 3 s for the kill to land. Works with procps and BSD ps.
+alive() { local i st; for i in $(seq 30); do kill -0 "$1" 2>/dev/null || return 1
+  st=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' '); [[ -n $st && $st != Z* ]] || return 1; sleep 0.1; done; return 0; }
 hp=$(cat "$T/hang.pid" 2>/dev/null)
-[[ -n $hp ]] && ! kill -0 "$hp" 2>/dev/null || fail 'hung fetch survived the stall kill'
+[[ -n $hp ]] && ! alive "$hp" || fail 'hung fetch survived the stall kill'
 cp=$(cat "$T/child.pid" 2>/dev/null); "$REAL_SLEEP" 0.5
-[[ -n $cp ]] && ! kill -0 "$cp" 2>/dev/null || fail 'a helper process of the hung fetch survived'
+[[ -n $cp ]] && ! alive "$cp" || fail 'a helper process of the hung fetch survived'
 
 # 2. A fetch that keeps printing progress is not a stall; an explicit OMA_MIRROR_BASE_FETCH_ATTEMPT ends it.
 FN=$fn PLAN='wall ok' run OMA_MIRROR_BASE_FETCH_STALL=2 OMA_MIRROR_BASE_FETCH_POLL=0.2 OMA_MIRROR_BASE_FETCH_ATTEMPT=4
