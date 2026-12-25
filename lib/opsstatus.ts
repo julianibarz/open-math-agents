@@ -1,12 +1,13 @@
 import "server-only";
 import { env } from "cloudflare:workers";
+import { acceptCreditAtAcceptance } from "@/lib/acceptenv";
 import { cachedJSON } from "@/lib/edgecache";
 import { ledgerStatus } from "@/lib/ledgerstatus";
 import { ledgerStatusEnv } from "@/lib/ledgerstatusenv";
 import { SITE } from "@/lib/site";
 import { OTHERS_KEY, PRS_KEY, snapshotPages, type PendingKv } from "@/lib/pending-snapshot";
 import { submitLiveStrict, submitStore } from "@/lib/submitenv";
-import type { D1Like } from "@/lib/submitstore";
+import { ACCEPT_FINAL, type D1Like } from "@/lib/submitstore";
 import { ALERTED, alertFor, assess, countsOf, dayOf, diskFree, hourOf, logStart, mergerLine, newMerges, readSeconds, waiting, SAMPLE_MS, type Day, type LastMerge, type Sample } from "@/lib/opsstatus-core";
 
 /**
@@ -53,12 +54,26 @@ async function readSite(db: D1Like, now: number): Promise<{ site: Sample["site"]
   const store = submitStore();
   if (!store) return { site: null, hours: [] };
   const since = new Date(now - CHART_HOURS * 3_600_000).toISOString();
-  const [live, c, r] = await Promise.all([submitLiveStrict(), store.counts(),
-    // Match migration 0021’s partial index when present. Accepted files have not landed yet.
-    db.prepare("SELECT substr(landed_at, 1, 13) AS h, COUNT(*) AS n, MAX(landed_at) AS last FROM sub_queue WHERE state IN ('landed', 'accepted') AND state = 'landed' AND landed_at >= ?1 GROUP BY h ORDER BY h")
-      .bind(since).all<{ h: string; n: number; last: string }>()]);
+  if (acceptCreditAtAcceptance()) {   // (final credit off: main's read, landed rows only)
+    const [live, c, r] = await Promise.all([submitLiveStrict(), store.counts(),
+      // Match migration 0021’s partial index when present. Accepted files have not landed yet.
+      db.prepare("SELECT substr(landed_at, 1, 13) AS h, COUNT(*) AS n, MAX(landed_at) AS last FROM sub_queue WHERE state IN ('landed', 'accepted') AND state = 'landed' AND landed_at >= ?1 GROUP BY h ORDER BY h")
+        .bind(since).all<{ h: string; n: number; last: string }>()]);
+    if (live === null) return { site: null, hours: [] };
+    return { site: { live, waiting: c.queued ?? 0, landed: c.landed ?? 0, rejected: c.rejected ?? 0, lastLandedAt: time(r.results.at(-1)?.last), creditOwed: c.credit_owed ?? 0 },
+      hours: r.results.map((x) => ({ h: x.h, n: Number(x.n) })) };
+  }
+  const [live, c] = await Promise.all([submitLiveStrict(), store.counts()]);
   if (live === null) return { site: null, hours: [] };
-  return { site: { live, waiting: c.queued ?? 0, landed: c.landed ?? 0, rejected: c.rejected ?? 0, lastLandedAt: time(r.results.at(-1)?.last), creditOwed: c.credit_owed ?? 0 },
+  // With no accepted rows, keep the old query usable before the optional accept schema exists.
+  const final = c.accepted ? ACCEPT_FINAL("sub_queue.seq") : "0";
+  const [r, mirrored] = await Promise.all([
+    // Match migration 0021’s partial index; only the mirror's durable landing latch makes an acceptance final.
+    db.prepare(`SELECT substr(landed_at, 1, 13) AS h, COUNT(*) AS n, MAX(landed_at) AS last FROM sub_queue WHERE state IN ('landed', 'accepted') AND (state = 'landed' OR ${final}) AND landed_at >= ?1 GROUP BY h ORDER BY h`)
+      .bind(since).all<{ h: string; n: number; last: string }>(),
+    c.accepted ? db.prepare(`SELECT COUNT(*) AS n FROM sub_queue WHERE state = 'accepted' AND ${final}`).first<{ n: number }>() : null,
+  ]);
+  return { site: { live, waiting: c.queued ?? 0, landed: (c.landed ?? 0) + Number(mirrored?.n ?? 0), rejected: c.rejected ?? 0, lastLandedAt: time(r.results.at(-1)?.last), creditOwed: c.credit_owed ?? 0 },
     hours: r.results.map((x) => ({ h: x.h, n: Number(x.n) })) };
 }
 

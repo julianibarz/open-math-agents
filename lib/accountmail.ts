@@ -1,7 +1,8 @@
 import "server-only";
 import { env } from "cloudflare:workers";
 import { deskAside, deskOnline, deskRpc } from "@/lib/db";
-import { CREDITED_PAGE, CREDITED_SQL, mergeCredited, mailConfig, mailer, sha256Hex, TOKEN, type Credited, type Db, type MailConfig, type Message, type Outgoing, type RemoveResult, type RunReport, type SaveResult, type ShorterReport, type WaitReport, type Who } from "@/lib/mailcore";
+import { acceptCreditAtAcceptance } from "@/lib/acceptenv";
+import { CREDITED_ACCEPT_SQL, CREDITED_PAGE, CREDITED_SQL, CREDITED_MIRROR_SQL, mergeCredited, mailConfig, mailer, sha256Hex, TOKEN, type Credited, type Db, type MailConfig, type Message, type Outgoing, type RemoveResult, type RunReport, type SaveResult, type ShorterReport, type WaitReport, type Who } from "@/lib/mailcore";
 import type { Late } from "@/lib/latecore";
 
 /**
@@ -12,7 +13,7 @@ import type { Late } from "@/lib/latecore";
  * Off unless configured: MAIL_ENABLED "1", MAIL_FROM and the EMAIL binding (cloudflare.config.ts). While off nothing is
  * sent, stored or asked of the database, and the pages and routes answer 404.
  */
-type Row = { seq: number; path: string; state: string; at: string };
+type Row = { seq: number; path: string; on_main: number; at: string };
 type Bindings = { EMAIL?: { send(m: Outgoing): Promise<{ messageId?: string }> };
   SUBMISSIONS?: { prepare(sql: string): { bind(...v: unknown[]): { all<T>(): Promise<{ results: T[] }> } } } };
 const bound = () => env as unknown as Bindings;
@@ -20,7 +21,7 @@ const bound = () => env as unknown as Bindings;
 export function mailSettings(): MailConfig {
   const c = mailConfig(env as unknown as Record<string, unknown>);
   const there = Boolean(bound().EMAIL) && deskOnline;
-  return { ...c, on: c.on && there, accepted: c.accepted && there && Boolean(bound().SUBMISSIONS), waiting: c.waiting && there && Boolean(bound().SUBMISSIONS), shorter: c.shorter && there };
+  return { ...c, on: c.on && there, accepted: c.accepted && there && Boolean(bound().SUBMISSIONS), waiting: c.waiting && there && Boolean(bound().SUBMISSIONS), shorter: c.shorter && there, creditAtAcceptance: acceptCreditAtAcceptance() };
 }
 /** True when mail can really be sent. */
 export const mailReady = (): boolean => mailSettings().on;
@@ -124,10 +125,17 @@ const PAGES = 4;
 async function siteCredited(handle: string, since: string, cursor: string): Promise<{ items: Credited[]; more: boolean }> {
   const items: Credited[] = [], iso = (s: string) => new Date(s).toISOString(); // (the queue's own format: compared as text)
   const received = new Date(Date.parse(cursor) - 60 * 86400_000).toISOString();
-  let at = iso(cursor), seq = 0;
+  let at = iso(cursor), seq = 0, sql = acceptCreditAtAcceptance() ? CREDITED_ACCEPT_SQL : CREDITED_MIRROR_SQL;
   for (let i = 0; i < PAGES; i++) {
-    const { results } = await bound().SUBMISSIONS!.prepare(CREDITED_SQL).bind(handle, received, iso(since), at, seq).all<Row>();
-    for (const r of results) items.push({ seq: Number(r.seq), path: r.path, on_main: r.state === "landed", at: r.at });
+    const read = () => bound().SUBMISSIONS!.prepare(sql).bind(handle, received, iso(since), at, seq).all<Row>();
+    let results: Row[];
+    try { ({ results } = await read()); }
+    catch (e) {
+      if (!/no such table: (?:main\.)?sub_accept\b/i.test(String(e))) throw e;
+      sql = CREDITED_SQL; // optional/off schema: ordinary landed proofs only; no schema creation or switch change
+      ({ results } = await read());
+    }
+    for (const r of results) items.push({ seq: Number(r.seq), path: r.path, on_main: Number(r.on_main) === 1, at: r.at });
     if (results.length < CREDITED_PAGE) return { items, more: false };
     ({ at, seq } = results[results.length - 1]);
   }

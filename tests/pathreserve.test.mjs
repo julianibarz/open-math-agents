@@ -49,7 +49,7 @@ const sha = (n) => String(n % 10).repeat(64), blob = (n) => String(n % 10).repea
 async function setup(rows, { live = true } = {}) {
   resetAcceptSchema(); resetPrLedgerSchema(); resetAcceptUnmirrored();
   const db = new DatabaseSync(":memory:");
-  const store = new D1SubmitStore(d1(db));
+  const store = new D1SubmitStore(d1(db), { creditFinal: true });
   await store.init();
   db.prepare("INSERT INTO main_sync (k, commit_sha, synced_at, observed_at, obs_commit, gen, load_gen) VALUES (1, ?, ?, ?, ?, 3, 2)")
     .run(ENV, ISO(-60_000), ISO(-60_000), ENV);
@@ -67,7 +67,7 @@ async function setup(rows, { live = true } = {}) {
   db.exec("UPDATE pr_ledger_c9_head SET c12_gen = done_gen");
   const k = await makeKey();
   const keys = await parseReceiptKeys({ [k.id]: k.pub });
-  const deps = { maxAgeMs: 30 * 60_000, verify: (rc, e, now) => verifyReceipt(rc, keys, e, now),
+  const deps = { creditFinal: true, maxAgeMs: 30 * 60_000, verify: (rc, e, now) => verifyReceipt(rc, keys, e, now),
     ...(live ? { live: (q, c, n) => store.acceptCreditStmts(q, c, n) } : {}) };
   return { db, dbx: d1(db), store, k, deps };
 }
@@ -107,11 +107,11 @@ test("the body: holder, 1-200 distinct paths (paths or items with a seq), ttl 30
   }
 });
 
-test("Julian's race, order 1 (reproduced): the PR passed its hold check, THEN the receipt is credited at acceptance: the PR's reservation right before its push is refused, so it does not publish", async () => {
+test("Julian's race, order 1 (reproduced): the PR passed its hold check, THEN the receipt is accepted for the mirror: the PR's reservation right before its push is refused, so it does not publish", async () => {
   const t = await setup([[60, P, "claimed", CLAIM]]);
   // (the PR's filing-order check ran earlier and saw no accepted receipt: nothing on the site said otherwise)
   const r = await accept(t, 60, P, at(60_000));
-  assert.deepEqual([r.credited, r.refuse], [true, []]);
+  assert.deepEqual([r.accepted, r.credited, r.refuse], [true, false, []]);
   assert.deepEqual({ ...row(t) }, { kind: "accept", holder: "receipt:60", seq: 60 });
   // the PR's publisher, right before its push
   const pr = await reserve(t, "batch:7", [{ path: P }], at(120_000));
@@ -145,7 +145,7 @@ test("a crash between reserve and push: the lease blocks acceptance until it end
   // main observed after the lease ended, without the path: the push never landed; the lease is dead
   t.db.prepare("UPDATE main_sync SET observed_at = ?, synced_at = ? WHERE k = 1").run(ISO(9 * 60_000), ISO(9 * 60_000));
   r = await accept(t, 60, P, at(11 * 60_000));
-  assert.deepEqual([r.credited, r.refuse], [true, []], "released by time: credited");
+  assert.deepEqual([r.accepted, r.credited, r.refuse], [true, false, []], "released by time: accepted, waiting to land");
   assert.equal(row(t).kind, "accept", "the dead lease is replaced by the accept's reservation");
 
   // honoured: the push DID land under the lease: the index observed after it has the path; path_on_main refuses
@@ -168,7 +168,7 @@ test("a reservation is renewed before every push attempt and never shortened by 
 
 test("the site's own landing of a receipt (seq) is never held by that receipt's own acceptance; another receipt's landing is", async () => {
   const t = await setup([[60, P, "claimed", CLAIM], [61, P, "claimed", CLAIM]]);
-  assert.equal((await accept(t, 60, P, at(60_000))).credited, true);
+  assert.equal((await accept(t, 60, P, at(60_000))).accepted, true);
   assert.deepEqual((await reserve(t, "site:c1", [{ path: P, seq: 60 }], at(120_000))).results[P], { ok: true });
   assert.equal(row(t).kind, "accept", "its own landing keeps the accept's reservation");
   assert.deepEqual((await reserve(t, "site:c1", [{ path: P, seq: 61 }], at(120_000))).results[P], { ok: false, by: "receipt 60" });
@@ -180,14 +180,14 @@ test("the site's own landing of a receipt (seq) is never held by that receipt's 
 
 test("once the accepted receipt's mirror is done, its reservation no longer holds publishers (the bytes are on main: the git rules decide)", async () => {
   const t = await setup([[60, P, "claimed", CLAIM]]);
-  assert.equal((await accept(t, 60, P, at(60_000))).credited, true);
+  assert.equal((await accept(t, 60, P, at(60_000))).accepted, true);
   t.db.prepare("UPDATE sub_accept SET mirror_state = 'done', mirror_sha = ? WHERE seq = 60").run("a".repeat(40));
   assert.deepEqual((await reserve(t, "batch:7", [{ path: P }], at(120_000))).results[P], { ok: true });
 });
 
 test("a receipt credited before sub_path_reserve existed (state 'accepted', mirror pending, no reservation row) holds its path too", async () => {
   const t = await setup([[60, P, "claimed", CLAIM]]);
-  assert.equal((await accept(t, 60, P, at(60_000))).credited, true);
+  assert.equal((await accept(t, 60, P, at(60_000))).accepted, true);
   t.db.prepare("DELETE FROM sub_path_reserve").run();
   assert.deepEqual((await reserve(t, "batch:7", [{ path: P }, { path: "proofs/z.lean" }], at(120_000))).results,
     { [P]: { ok: false, by: "receipt 60" }, "proofs/z.lean": { ok: true } });

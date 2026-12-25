@@ -901,6 +901,8 @@ export type QueueFile = {
  */
 export type QueueResult = {
   seq: number; outcome: "landed" | "rejected" | "fault" | "defer"; sha?: string; reason?: string; retryAt?: string; keep?: "count" | "time" | "lone" | "mark";
+  /** (landed only) the landing commit's committer time (ISO, tools/site_batch.sh), kept apart from the report's time */
+  committedAt?: string;
   /** (defer only) its check ran over its time limit: counted in sub_slow (its second try comes next) */
   slow?: true;
   /** (defer only) its check ended with no verdict at all (a runner failure): counted in sub_slow.f, no attempt spent */
@@ -917,7 +919,10 @@ export type QueueResult = {
 export type CreditState = { seq: number; credit: "ok" | "held" | "withheld" | "owed" | "refused"; due?: string };
 /** A receipt as the ledger credits it; landedAt: its first acceptance or landing (ISO, the original score time). */
 export type CreditReceipt = QueueFile & { state: string; landedSha: string | null; landedAt?: string | null;
+  acceptBasis?: "mirror" | "env";
   credit?: CreditState["credit"] | null;
+  /** FINAL mirror duplicate finalized without a score time; never an ordinary shorter-proof landing. */
+  pathCredited?: boolean;
   /** its body is in the files' bucket (lib/hfbucket.ts) and could not be read now: content is empty, not the file */
   bodyUnavailable?: true };
 export interface QueueStore {
@@ -942,8 +947,8 @@ export interface QueueStore {
   /** A maintainer's release of a quarantined receipt (its submission's quarantined receipts): the receipts released. */
   releaseQuarantine(seq: number, now: Date): Promise<number[]>;
   /** For each path, the earliest receipt not yet landed or rejected, from a handle other than `by`. */
-  earliestOutstanding(paths: string[], by: string, withAccepted?: boolean): Promise<Map<string, { seq: number; handle: string; receivedAt: string; accepted?: true }>>;
-  /** The desk's holds (B(2), lib/deskholds.ts): the shared set of final ones (credited at acceptance, or accepted by the
+  earliestOutstanding(paths: string[], by: string, withAccepted?: boolean): Promise<Map<string, { seq: number; handle: string; receivedAt: string; accepted?: true; creditPending?: true }>>;
+  /** The desk's holds (B(2), lib/deskholds.ts): the shared set of final ones (accepted for mirroring, or accepted by the
    * checking server and still open), the window's start, and per path and handle the earliest receipt of the window. */
   deskFinalHolds(withAccepted: boolean, limit?: number): Promise<{ holds: Map<string, DeskHold>; truncated: boolean }>;
   receiptSeqAtOrAfter(since: string): Promise<number>;
@@ -951,7 +956,7 @@ export interface QueueStore {
   /** For each path, the earliest receipt not yet landed or rejected and ("other") the earliest from another handle. */
   /** The open batches (pull request numbers) that queued receipts wait behind, most receipts first. */
   blockingBatches(limit: number): Promise<{ pr: number; files: number; authors: number }[]>;
-  earliestOutstandingAll(paths: string[], withAccepted?: boolean): Promise<Map<string, { seq: number; handle: string; receivedAt: string; accepted?: true; other?: { seq: number; handle: string; receivedAt: string; accepted?: true } }>>;
+  earliestOutstandingAll(paths: string[], withAccepted?: boolean): Promise<Map<string, { seq: number; handle: string; receivedAt: string; accepted?: true; creditPending?: true; other?: { seq: number; handle: string; receivedAt: string; accepted?: true; creditPending?: true } }>>;
   /** Credit states of landed files. */
   credit(results: CreditState[], now: Date): Promise<number>;
   /** Landed files whose credit is still owed: never sent or not recorded, withheld (flags change), or held and now due
@@ -992,8 +997,8 @@ export type PurgeConfirmResult = { rejected: { seq: number; reason: OnMainReason
  */
 export async function earliestView(store: Pick<QueueStore, "earliestOutstanding" | "earliestOutstandingAll"> | null, live: boolean, paths: string[], by: string, withAccepted = false) {
   if (!store || !live) return { enabled: Boolean(store), live: false, earliest: {} };
-  // (withAccepted, OMA_ACCEPT_CREDIT: a receipt credited at acceptance and not on main yet answers for its path as the
-  // earliest, whoever its author, marked accepted: true; a pull request on that path is solved on main already)
+  // (withAccepted, OMA_ACCEPT_CREDIT: a receipt accepted for mirroring and not on main yet answers for its path as the
+  // earliest, whoever its author, marked accepted: true; a pull request on that path must wait for the mirror)
   // without an author: per path the earliest and the earliest from another handle (one answer for every author)
   if (!by) return { enabled: true, live: true, earliest: Object.fromEntries(await (withAccepted ? store.earliestOutstandingAll(paths, true) : store.earliestOutstandingAll(paths))) };
   return { enabled: true, live: true, earliest: Object.fromEntries(await (withAccepted ? store.earliestOutstanding(paths, by, true) : store.earliestOutstanding(paths, by))) };
@@ -1005,8 +1010,9 @@ export async function earliestView(store: Pick<QueueStore, "earliestOutstanding"
  * 200 paths would make a long key.
  */
 export const EARLIEST_TTL = 20;
-/** A receipt that keeps a problem from an asker (QueueStore.deskHolds; lib/taken-core.ts siteHolds decides). */
-export type DeskHold = { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true };
+/** A receipt that keeps a problem from an asker (QueueStore.deskHolds; lib/taken-core.ts siteHolds decides).
+ * creditPending marks persisted provisional credit, including after FINAL is disabled. */
+export type DeskHold = { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true; creditPending?: true };
 /** POST /api/queue {action: "blockers"}: cached this many seconds (one read of the deferred receipts for every batch job). */
 export const BLOCKERS_TTL = 300;
 /** At most this many blocking batches in the view (tools/batch_pr.sh reads them all). */
@@ -1026,7 +1032,10 @@ export function parseResults(x: unknown): QueueResult[] {
   for (const r of x.slice(0, 500)) {
     const o = r as Record<string, unknown>;
     if (!o || !Number.isSafeInteger(o.seq) || (o.seq as number) <= 0) continue;
-    if (o.outcome === "landed" && typeof o.sha === "string" && SHA_RE.test(o.sha)) out.push({ seq: o.seq as number, outcome: "landed", sha: o.sha });
+    if (o.outcome === "landed" && typeof o.sha === "string" && SHA_RE.test(o.sha)) {
+      const at = typeof o.committedAt === "string" && /^\d{4}-\d\d-\d\dT/.test(o.committedAt) ? Date.parse(o.committedAt) : NaN;
+      out.push({ seq: o.seq as number, outcome: "landed", sha: o.sha, ...(Number.isFinite(at) ? { committedAt: new Date(at).toISOString() } : {}) });
+    }
     else if (o.outcome === "defer" && typeof o.retryAt === "string" && !Number.isNaN(Date.parse(o.retryAt))) {
       out.push({
         seq: o.seq as number, outcome: "defer", retryAt: new Date(o.retryAt).toISOString(), reason: String(o.reason ?? "").replace(/\s+/g, " ").slice(0, MAX_REASON),

@@ -481,7 +481,7 @@ export default function WorkView({ w, q = {} }: { w: Work; q?: WorkQuery }) {
               {mine.counts.withheld > 0 && <> · <span {...tx("{n} merged, credit withheld", { n: mine.counts.withheld })} /></>}
               {mine.counts.refused > 0 && <> · <span {...tx("{n} merged, credit refused", { n: mine.counts.refused })} /></>}
             </p>
-            {mine.waiting.length > 0 && <p className="sub">
+            {mine.waiting.some((f) => !f.mirrorPending) && <p className="sub">
               <span {...(hours && line ? tx("Times are estimates from the last 24 hours (about {n} files an hour, {m} merged; {files} waiting).", { n: Math.round(hours.reduce((a, b) => a + b.landed + b.rejected, 0) / hours.length), m: Math.round(hours.reduce((a, b) => a + b.landed, 0) / hours.length), files: line.total }) : tx("Times are estimates from the last 24 hours."))} />{" "}
               <span {...tx("Each person has a share, so a newer file can go first.")} />
               {siteTook.length >= 5 && <>{" "}<span {...tx("Your last {n} merged files took {dur} from sending to merge (half of them less).", { n: siteTook.length, dur: duration(median(siteTook)!) })} /></>}
@@ -490,9 +490,11 @@ export default function WorkView({ w, q = {} }: { w: Work; q?: WorkQuery }) {
               const l = fileLabel(f.path), say = saysFile(f, ctx);
               return <div className="history-row" key={f.seq}>
                 <span className="chk" {...fit(l.kind, DESK)} />
-                <div><a href={`/r/${f.seq}`}>{l.id}</a><Why time={say.time} bits={say.why} />{back && <TakeBack f={f} />}</div>
+                <div><a href={`/r/${f.seq}`}>{l.id}</a>{f.mirrorPending ? <span className="queue-note" {...tx("Checked, waiting to land")} />
+                  : <><Why time={say.time} bits={say.why} />{back && <TakeBack f={f} />}</>}</div>
                 <time dateTime={f.at} title={utc(f.at)}><span {...tx("Received")} /> <span {...dayT(f.at)} /></time>
-                <span className="profile-points">{line ? <><b {...tx("about #{n}", { n: sitePlace(line, f.seq) })} /><small {...tx("of {n} by date received", { n: line.total })} /></> : <small {...tx("Place unavailable")} />}</span>
+                <span className="profile-points">{f.mirrorPending ? <small {...tx("Waiting for the mirror")} />
+                  : line ? <><b {...tx("about #{n}", { n: sitePlace(line, f.seq) })} /><small {...tx("of {n} by date received", { n: line.total })} /></> : <small {...tx("Place unavailable")} />}</span>
               </div>;
             }} />
           </>}

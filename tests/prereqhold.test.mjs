@@ -704,3 +704,23 @@ test("the hold's probe is bounded: a waiting statement behind more than PREREQ_H
     assert.deepEqual(got, extra === 7 ? [] : [a["proofs/pb.lean"]], `extra ${extra}`);
   }
 });
+
+test("a pending accepted prerequisite with NULL landed_at survives discovery and GC and holds other submissions", { skip }, async () => {
+  for (const discovered of [false, true]) {
+    const {db, s} = await fresh();
+    const t0 = new Date();
+    const b = await send(s, "bob", {"statements/mirror.lean": "statement"}, t0);
+    const a = await send(s, "alice", {"proofs/mirror.lean": "proof"}, new Date(t0.getTime() + 1000));
+    const t1 = new Date(t0.getTime() + 60_000);
+    index(db, {}, iso(t1));
+    if (discovered) await s.claim(10, 8e6, "claimmirror01", 3600, t1, FAR);
+    db.prepare("UPDATE sub_queue SET state='accepted', landed_at=NULL, claim_until=NULL WHERE seq=?").run(b["statements/mirror.lean"]);
+    for (let n=0; n<3; n++) {
+      assert.deepEqual(await s.claim(10, 8e6, `claimmirror${n+2}`, 3600, t1, FAR), []);
+      assert.ok(db.prepare("SELECT 1 FROM sub_prereq_wait WHERE seq=?").get(b["statements/mirror.lean"]));
+      assert.equal(state(db, a["proofs/mirror.lean"]).state, "queued");
+    }
+    db.prepare("UPDATE sub_queue SET state='rejected' WHERE seq=?").run(b["statements/mirror.lean"]);
+    assert.deepEqual((await s.claim(10, 8e6, "claimmirror05", 3600, t1, FAR)).map(x=>x.seq), [a["proofs/mirror.lean"]]);
+  }
+});

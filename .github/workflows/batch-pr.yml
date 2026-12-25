@@ -1733,9 +1733,9 @@ jobs:
     secrets:
       OMA_WRITER_PG_URL: ${{ secrets.OMA_WRITER_PG_URL }}
   # The accept mirror (the input lane=mirror: a run of its own, group batch-pr-mirror, "batch-pr site lane mirror";
-  # tools/accept_mirror.sh, docs/accept-mirror.md): the files the site credited at the checking server's signed accept
+  # tools/accept_mirror.sh, docs/accept-mirror.md): the files the checking server checked, waiting to land
   # (sub_queue 'accepted', mirror_state 'pending') put on main in few big commits, up to ACCEPT_MIRROR_MAX (2000) files
-  # each, with the landings' push etiquette (the merger's turn, the push gap). Never credit. OFF unless the repository
+  # each, with the landings' push etiquette (the merger's turn, the push gap). Its report finalizes credit. OFF unless the repository
   # variable SITE_ACCEPT_MIRROR is 1 (then the loop's shard 0 starts it, and it starts its own next run). In this
   # workflow: the site takes the queue's OIDC token from batch-pr.yml on main only. A lane runs alone: lane=mirror with
   # pr, dry_run, credit_only or site_release runs the batch job, whose input check refuses it.
@@ -1746,7 +1746,7 @@ jobs:
     timeout-minutes: 130
     permissions:
       contents: write   # the mirror's push to main
-      id-token: write   # the site's queue: mirror_pending, mirrored (lib/ghoidc.ts)
+      id-token: write   # the site's queue: mirror_pending, mirrored, mirror_requeue (lib/ghoidc.ts)
       actions: write    # its next run
     env:
       SITE_ACCEPT_MIRROR: ${{ vars.SITE_ACCEPT_MIRROR || '0' }}
@@ -1811,6 +1811,10 @@ jobs:
             (( rc == 0 || rc == 3 || rc == 5 )) || break
             sleep 300
           done
+          # Best-effort drain at turnover; cancellation/crash recovery comes from main's Mirrored: commits.
+          if [[ -s $D/bc/mirror.report-pending.json || -s $D/bc/mirror.push-pending.json ]]; then
+            WS="$D/ws" BC="$D/bc" ACCEPT_MIRROR_REPORT_ONLY=1 bash tools/accept_mirror.sh || true
+          fi
           (( rc == 3 || rc == 5 )) && rc=0
           exit "$rc"
       - name: Start this lane again

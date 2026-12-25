@@ -16,7 +16,7 @@ import type { Short } from "@/lib/shortercore";
 // ---------------------------------------------------------------------------------------------------------------------
 // Settings. Off unless MAIL_ENABLED is "1", MAIL_FROM is an address and the EMAIL binding is there.
 
-export type MailConfig = { base: string; from: string; replyTo: string | null; dailyMax: number; on: boolean; accepted: boolean; waiting: boolean; shorter: boolean; shorterMax: number; links: boolean };
+export type MailConfig = { base: string; from: string; replyTo: string | null; dailyMax: number; on: boolean; accepted: boolean; waiting: boolean; shorter: boolean; shorterMax: number; links: boolean; creditAtAcceptance?: boolean };
 export const FROM_NAME = "Left to Solve";
 export const DAILY_MAX_DEFAULT = 500, SHORTER_MAX_DEFAULT = 25;
 
@@ -275,7 +275,7 @@ export function mailer(d: Deps) {
           });
           if (!t?.mail || !t.email) { out.waiting += t?.waiting ?? 0; continue; }
           const shown: AcceptedItem[] = (t.items ?? []).map((i): Omit<AcceptedItem, "id"> & { id: string | null } => ({ id: idOfPath(i.path), onMain: i.on_main, reduction: REDUCTION.test(i.path) })).filter((i): i is AcceptedItem => !!i.id);
-          const o = await deliver(t.mail, t.email, acceptedMessage({ base: d.cfg.base, handle: a.handle, total: t.total ?? shown.length, items: shown, token }));
+          const o = await deliver(t.mail, t.email, acceptedMessage({ base: d.cfg.base, handle: a.handle, total: t.total ?? shown.length, items: shown, token, creditFinal: d.cfg.creditAtAcceptance === false }));
           if (o === "sent") { out.sent++; out.proofs += t.total ?? 0; } else out.failed++;
           if (o === "not_sent") break; // the service refuses for now: these proofs wait, and so does everybody else
         } catch {
@@ -347,11 +347,18 @@ export const CREDITED_PAGE = 500;
  * The proofs of a handle whose credit is recorded (sub_queue credit 'ok': docs/account-mail.md "When"), by the submission
  * index of the handle: never a scan of the queue. received_at bounds it to what was sent in the 60 days before the cursor.
  */
-export const CREDITED_SQL = `SELECT q.seq AS seq, r.path AS path, q.state AS state, q.updated_at AS at
+const creditedSql = (final: string, onMain = "1") => `SELECT q.seq AS seq, r.path AS path, q.state AS state, ${onMain} AS on_main, q.updated_at AS at
   FROM sub_submissions s CROSS JOIN sub_queue q INDEXED BY sub_queue_submission ON q.submission = s.id CROSS JOIN sub_receipts r ON r.seq = q.seq
-  WHERE s.handle = ?1 COLLATE NOCASE AND s.received_at >= ?2 AND q.credit = 'ok' AND q.state IN ('landed', 'accepted')
+  WHERE s.handle = ?1 COLLATE NOCASE AND s.received_at >= ?2 AND q.credit = 'ok'
+    AND (q.state = 'landed' OR (q.state = 'accepted' AND ${final}))
     AND q.landed_at >= ?3 AND (q.updated_at > ?4 OR (q.updated_at = ?4 AND q.seq > ?5)) AND r.path >= 'proofs/' AND r.path < 'proofs0'
   ORDER BY q.updated_at, q.seq LIMIT ${CREDITED_PAGE}`;
+/** No accept table is needed for ordinary landings. Accepted rows need the durable mirror latch, even with credit off. */
+export const CREDITED_SQL = creditedSql("0");
+/** Base acceptance-credit mode (OMA_ACCEPT_CREDIT=1, OMA_ACCEPT_CREDIT_FINAL=0): accepted rows with credit = 'ok' notify immediately. */
+export const CREDITED_ACCEPT_SQL = creditedSql("1", "q.state = 'landed'");
+export const CREDITED_MIRROR_SQL = creditedSql(`EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq
+  AND a.mirror_state = 'done' AND a.mirror_sha IS NOT NULL)`);
 
 type Page = { items: Credited[]; more: boolean };
 /**
@@ -472,7 +479,7 @@ export function resetMessage(url: string): Message {
  * Sent once the credit is recorded (docs/account-mail.md, "When"). It says what is known at that moment and no number of
  * points: the profile counts them (they can be zero, and a step's can wait for the rest of its problem).
  */
-export function acceptedMessage(o: { base: string; handle: string; total: number; items: AcceptedItem[]; token: string }): Message {
+export function acceptedMessage(o: { base: string; handle: string; total: number; items: AcceptedItem[]; token: string; creditFinal?: boolean }): Message {
   const { total, items } = o, one = total === 1, n = total.toLocaleString("en-US");
   const reductions = items.filter((i) => i.reduction).length, what = !reductions ? "proof" : reductions === items.length && total === items.length ? "reduction" : "result";
   const title = one ? `Your ${what} is accepted` : `${n} of your ${what}s are accepted`;
@@ -480,9 +487,13 @@ export function acceptedMessage(o: { base: string; handle: string; total: number
   const pageOf = (i: AcceptedItem) => `${o.base}/p/${encodeURIComponent(i.reduction ? i.id.replace(/\.R\d{1,2}$/, "") : i.id)}`;
   const later = items.some((i) => !i.onMain), allLater = items.every((i) => !i.onMain);
   const it = one ? "It" : "They", is = one ? "is" : "are";
+  // With creditFinal on, any staged unlanded item must not be described as credited.
+  // In base acceptance-credit mode (default), credit is already recorded and the file will be copied to main.
   const where = !later ? `${it} passed the Lean check, ${is} in the public repository, and ${is} credited to @${o.handle}.`
+    : o.creditFinal ? `${one || allLater ? `${it} ${is}` : "Some are"} checked, waiting to land in the public repository.`
     : `${it} passed the Lean check and ${is} credited to @${o.handle}. ${one || allLater ? `${it} will be copied to` : "Some will be copied to"} the public repository later.`;
-  const points = "Your points show on your profile within a few minutes. They can be zero.";
+  const points = later && o.creditFinal ? "Your profile shows progress as each proof lands."
+    : "Your points show on your profile within a few minutes. They can be zero.";
   const rest = total - items.length, more = rest > 0 ? `and ${rest.toLocaleString("en-US")} more, on your profile` : "";
   const why = "You asked for this on your account page. At most one every 6 hours.";
   const subject = one && items[0] && items[0].id.length <= 80 ? `${title}: ${items[0].id}` : title;

@@ -2425,7 +2425,7 @@ jq -e --arg c "$cl" --arg m "$main0" --arg h "$(printf '%s' p-s2 | sha256sum | c
   and ([.files[].admitAt] | all(. == $m)) and ([.files[] | has("replacesBlob") and .replacesBlob == null] | all)' "$MOCK_SITE/accepts.log" > /dev/null || fail "103 on: the call: $(cat "$MOCK_SITE/accepts.log")"
 # (before the landing: the call comes before the first report)
 awk '/"action": "accept"/ { a = NR } /"action": "report"/ && !r { r = NR } END { exit !(a && r && a < r) }' "$MOCK_SITE/requests.log" || fail "103 on: not before the report"
-grep -q "accept shadow: 3 of 3 files would be credited now" "$fx/err" || fail "103 on: not logged"
+grep -q "accept shadow: 3 of 3 files would be admitted now" "$fx/err" || fail "103 on: not logged"
 for mode in accept_fail accept_off accept_slow; do
   setup; three
   if [[ $mode == accept_slow ]]; then echo 4 > "$MOCK_SITE/accept_slow"; else : > "$MOCK_SITE/$mode"; fi
@@ -2457,10 +2457,9 @@ grep -q "accept shadow: index of main $main1, 3 of 3 env_commits attested on it"
 [[ $(reported 991) == landed* && $(reported 992) == landed* && $(reported 993) == landed* ]] || fail "103 moved: $(cat "$MOCK_SITE/reports.log")"
 
 fi
-# 103b. LIVE credit at the checking server's accept (the site's OMA_ACCEPT_CREDIT; the lane's SITE_ACCEPT_SHADOW=1): a
-# file the site answers credited is neither landed nor reported here; the others land and are reported as before; its
-# credit then goes through the sweep (owed with state "accepted", landedSha its env_commit) to /api/verdict and back to
-# the credit action, as a landing's, with no landing commit. The site answering no credited file: as shadow.
+# 103b. LIVE acceptance (OMA_ACCEPT_CREDIT; the lane's SITE_ACCEPT_SHADOW=1): a file the site accepts for the
+# mirror is neither landed nor reported here; the others land normally. Credit is owed only once the mirror
+# lands it, with state "accepted" and landedSha the mirror commit. Shadow leaves the lane's landing unchanged.
 if want 103b; then
 setup
 printf '%s\n' "994 proofs/s2.lean alice p-s2" "995 proofs/s3.lean bob p-s3" | claim
@@ -2468,18 +2467,49 @@ echo 994 > "$MOCK_SITE/accept_credit"
 SITE_ACCEPT_SHADOW=1 SITE_REMOTE_ACCEPT=land run || fail "103b: $(tail -5 "$fx/err")"
 [[ -z $(reported 994) && $(reported 995) == landed* ]] || fail "103b: 994 [$(reported 994)] / 995 [$(reported 995)]"
 (( $(site_commits) == 1 )) && [[ $(git --git-dir="$fx/origin.git" diff --name-only "$main0" main) == proofs/s3.lean ]] || fail "103b: landed $(git --git-dir="$fx/origin.git" diff --name-only "$main0" main | tr '\n' ' ')"
-grep -q "proofs/s2.lean (receipt 994): credited at the checking server's accept" "$fx/err" || fail "103b: not logged"
+grep -q "proofs/s2.lean (receipt 994): checked, waiting to land" "$fx/err" || fail "103b: not logged"
 ! jq -e 'select(.receipt == 994)' "$MOCK_SITE/verdicts.log" > /dev/null 2>&1 || fail "103b: credited by the claim run (want: by the sweep)"
-# the sweep: owed with state accepted, landedSha = the env_commit (main's tip here: s2.lean not on it, so "added")
-env=$(git --git-dir="$fx/origin.git" rev-parse main)
+# The mirror lands the pending file, then a later unrelated edit reaches main before its report is retried.
+# Recovery reports the exact mirror commit; new-only admission credits it as added (acceptBasis: "mirror").
+land1=$(git --git-dir="$fx/origin.git" rev-parse main)
+git clone -q "file://$fx/origin.git" "$fx/mirror-final"
+printf 'p-s2\n' > "$fx/mirror-final/proofs/s2.lean"
+git -C "$fx/mirror-final" add proofs/s2.lean
+git -C "$fx/mirror-final" commit -qm '[mirror] accepted receipt 994'
+env=$(git -C "$fx/mirror-final" rev-parse HEAD)
+printf 'later\n' > "$fx/mirror-final/later.txt"
+git -C "$fx/mirror-final" add later.txt
+git -C "$fx/mirror-final" commit -qm 'later unrelated edit'
+git -C "$fx/mirror-final" push -q origin main
+rm -rf "$fx/mirror-final"
 rm -f "$MOCK_SITE/verdicts.log" "$MOCK_SITE/credits.log"
-jq -n --arg c "$env" '[{seq: 994, path: "proofs/s2.lean", landedSha: $c, state: "accepted"}]' > "$MOCK_SITE/owed.json"
+jq -n --arg c "$env" '[{seq: 994, path: "proofs/s2.lean", landedSha: $c, state: "accepted", acceptBasis: "mirror"}]' > "$MOCK_SITE/owed.json"
 run --sweep || fail "103b sweep: $(tail -5 "$fx/err")"
 jq -e --arg c "$env" 'select(.receipt == 994 and .mergeSha == $c and .status == "added")' "$MOCK_SITE/verdicts.log" > /dev/null || fail "103b sweep: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
 jq -e 'select(.seq == 994 and .credit == "ok")' "$MOCK_SITE/credits.log" > /dev/null || fail "103b sweep states: $(cat "$MOCK_SITE/credits.log" 2>/dev/null)"
-# (an env_commit not on main: owed again, nothing sent)
+# FINAL-off (acceptBasis: "env", or absent from an older Worker): landedSha is env_commit; a path already on main at
+# env_commit (a replacement/shortening) is credited as "modified", while an absent path is credited as "added".
+for basis in env absent; do
+  rm -f "$MOCK_SITE/verdicts.log" "$MOCK_SITE/credits.log"
+  if [[ $basis == env ]]; then
+    jq -n --arg c "$env" --arg b "$land1" '[
+      {seq: 994, path: "proofs/s2.lean", landedSha: $c, state: "accepted", acceptBasis: "env"},
+      {seq: 996, path: "proofs/s2.lean", landedSha: $b, state: "accepted", acceptBasis: "env"}
+    ]' > "$MOCK_SITE/owed.json"
+  else
+    jq -n --arg c "$env" --arg b "$land1" '[
+      {seq: 994, path: "proofs/s2.lean", landedSha: $c, state: "accepted"},
+      {seq: 996, path: "proofs/s2.lean", landedSha: $b, state: "accepted"}
+    ]' > "$MOCK_SITE/owed.json"
+  fi
+  run --sweep || fail "103b sweep ($basis): $(tail -5 "$fx/err")"
+  jq -e --arg c "$env" 'select(.receipt == 994 and .mergeSha == $c and .status == "modified")' "$MOCK_SITE/verdicts.log" > /dev/null || fail "103b sweep ($basis) replacement: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
+  jq -e --arg b "$land1" 'select(.receipt == 996 and .mergeSha == $b and .status == "added")' "$MOCK_SITE/verdicts.log" > /dev/null || fail "103b sweep ($basis) new: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
+  jq -e 'select(.seq == 994 and .credit == "ok")' "$MOCK_SITE/credits.log" > /dev/null && jq -e 'select(.seq == 996 and .credit == "ok")' "$MOCK_SITE/credits.log" > /dev/null || fail "103b sweep ($basis) states: $(cat "$MOCK_SITE/credits.log" 2>/dev/null)"
+done
+# (a mirror commit not on main: owed again, nothing sent)
 rm -f "$MOCK_SITE/verdicts.log" "$MOCK_SITE/credits.log"
-jq -n '[{seq: 994, path: "proofs/s2.lean", landedSha: "1111111111111111111111111111111111111111", state: "accepted"}]' > "$MOCK_SITE/owed.json"
+jq -n '[{seq: 994, path: "proofs/s2.lean", landedSha: "1111111111111111111111111111111111111111", state: "accepted", acceptBasis: "mirror"}]' > "$MOCK_SITE/owed.json"
 run --sweep || fail "103b sweep off main: $(tail -5 "$fx/err")"
 [[ ! -s $MOCK_SITE/verdicts.log ]] && jq -e 'select(.seq == 994 and .credit == "owed")' "$MOCK_SITE/credits.log" > /dev/null || fail "103b sweep off main: $(cat "$MOCK_SITE/verdicts.log" "$MOCK_SITE/credits.log" 2>/dev/null)"
 
@@ -2735,7 +2765,7 @@ GH
 ) || fail "103h: the recheck outbox's pull (above)"
 
 fi
-# 103d. (review P1-5) A statement credited at the checking server's accept (final on the site, on main only once
+# 103d. (review P1-5) A statement checked, waiting to land (pending on the site until
 # mirrored) and its proof in the same claim, end to end (land): the proof is never rejected for it (it waits)
 if want 103d; then
 setup
@@ -2743,11 +2773,32 @@ printf '%s\n' "961 statements/n96.lean alice n96" "962/s961 proofs/n96.lean alic
 echo 961 > "$MOCK_SITE/accept_credit"
 SITE_ACCEPT_SHADOW=1 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 run || fail "103d: $(tail -5 "$fx/err")"
 [[ -z $(reported 961) && $(reported 962) == defer* ]] || fail "103d: 961 [$(reported 961)] / 962 [$(reported 962)]"
-grep -q "statements/n96.lean (receipt 961): credited at the checking server's accept" "$fx/err" || fail "103d: not credited: $(grep -E 'accept' "$fx/err" | tail -3)"
+grep -q "statements/n96.lean (receipt 961): checked, waiting to land" "$fx/err" || fail "103d: not handed to the mirror: $(grep -E 'accept' "$fx/err" | tail -3)"
+
+fi
+# 103i. A dependent routed to local Lean (slow, last attempt, or runner-fault cap) keeps its receipt when its
+# prerequisite is admitted to the mirror during a wave. It must never compile against a TIP missing that file.
+if want 103i; then
+for local_reason in slow attempts runner; do
+  setup
+  printf '%s\n' "961 statements/n96.lean alice n96" "962/s961 proofs/n96.lean alice p-n96" | claim
+  case $local_reason in
+    slow) slow 962 1 ;;
+    attempts) jq 'map(if .seq == 962 then .attempts = 5 else . end)' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json" ;;
+    runner) runf 962 3 ;;
+  esac
+  echo 961 > "$MOCK_SITE/accept_credit"
+  SITE_NO_LOCAL_LEAN=0 SITE_SECOND_TRY=1 SITE_ACCEPT_SHADOW=1 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=1 run || fail "103i ($local_reason): $(tail -5 "$fx/err")"
+  [[ -z $(reported 961) && $(reported 962) == 'defer its statements/n96.lean is checked, waiting to land through the mirror' ]] ||
+    fail "103i ($local_reason): 961 [$(reported 961)] / 962 [$(reported 962)]"
+  [[ $(local_checks) == 0 && -z $(flags 962) && $(nl 962) == 1 ]] ||
+    fail "103i ($local_reason): local checks $(local_checks), flags [$(flags 962)], needsLocal [$(nl 962)]"
+  jq -e --argjson now "$(date +%s)" 'select(.seq == 962) | (.retryAt | fromdateiso8601) > $now' "$MOCK_SITE/reports.log" > /dev/null || fail "103i ($local_reason): no retry"
+done
 
 fi
 # 103e. The lane's functions alone (each reproduced against the 08045ec code first; the r2 review's against a29ee11):
-# - (P1-5) plan(): a proof whose statement in the claim was credited at the checking server's accept waits for it
+# - (P1-5) plan(): a proof whose statement in the claim was checked, waiting to land waits for it
 #   (plan_block), never "its prerequisite ... was not merged" (a permanent rejection of a valid proof)
 # - (P1-4) accept_admit: the lane's own landing rules sent with each file to the site's accept ("ok", else why not),
 #   so a file the site credits there passed them: a replacement that drops main's header lines, a proof of a statement
@@ -2778,11 +2829,11 @@ if want 103e; then
   flagged_on() { [[ $1 == "${FLAGAT:-none}" ]] && return 0; return "${FLAG:-1}"; }
   headers_kept() { return "${HK:-0}"; }; r_ctx_same() { return 0; }
   declare -A LANDED_AT=() ENVC=() ONLY=() LAND=() UNK=() PENDING=() STATUS=()
-  # plan(): the statement credited, its proof accepted (one landing)
+  # plan(): the statement awaits the mirror, its proof accepted (one landing)
   START=$c1; N=2; PATHS=(statements/n9.lean proofs/n9.lean); KIND=(statements proofs); SEQ=(1 2); BLOB=(x y); STATUS=([0]=A [1]=A)
-  VERDICT=(credited accepted); REASON=("" "")
+  VERDICT=(mirror_pending accepted); REASON=("" "")
   plan "$c1"
-  [[ ${VERDICT[1]} == defer && ${REASON[1]} == *"credited at the checking server's accept"* && ${#LANDED[@]} == 0 ]] || { echo "plan: proof ${VERDICT[1]}: ${REASON[1]}"; FAILS=1; }
+  [[ ${VERDICT[1]} == defer && ${REASON[1]} == *"checked, waiting to land"* && ${#LANDED[@]} == 0 ]] || { echo "plan: proof ${VERDICT[1]}: ${REASON[1]}"; FAILS=1; }
   # accept_admit <i> <env_commit> <index commit>: proofs/n8.lean is new on c1 and c2
   N=1; PATHS=(proofs/n8.lean); KIND=(proofs); STATUS=([0]=A)
   [[ $(accept_admit 0 "$c1" "$c1") == ok ]] || { echo "admit ok: $(accept_admit 0 "$c1" "$c1")"; FAILS=1; }

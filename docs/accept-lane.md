@@ -8,7 +8,7 @@ installed, deployed or switched on. Every switch is off: the site refuses every 
 **Rebase note.** r6 is r3 (LGTM on the lane side) rebased onto `claude/shadow-accept-r2` (a29ee11), whose site rules
 apply to the lane's accepts unchanged: the accept never compares snapshot_commit; `env_commit` must be the index's commit
 (`main_sync`, what `main_state` answers) or attested by the caller as its ancestor (`envOnMain`); every prereq blob must
-equal `main_files`; a file is credited only with `admit: "ok"` (the caller's landing rules on it now: tools/site_batch.sh
+equal `main_files`; a file is admitted for mirroring only with `admit: "ok"` (the caller's landing rules on it now: tools/site_batch.sh
 `accept_admit`), else `not_admitted`; the holds and the r7 PR ledger (`pr_ledger_paths`/`pr_ledger_state`) as there. The
 lane sends neither `envOnMain` nor `admit` (it has no clone).
 
@@ -45,14 +45,14 @@ when the index first and last held it, and the facts below) and `main_files`:
   has none). "Deferred" codes (`ADMIT_DEFERRED`) are the site not knowing yet; the others are a rule failing now. Either
   way nothing is rejected for admission. Every code but `ok` is logged in the shadow row as `not_admitted` plus `admit:<code>` and counted per
   code in `accept_summary`'s `notAdmitted` (rows, would credit, would credit but for the ledger); the route logs
-  `queue_lane_admit` with the codes. `tools/accept_lane.py` reports every file not credited `defer` (no mark), so a
+  `queue_lane_admit` with the codes. `tools/accept_lane.py` reports every file not accepted for mirroring `defer` (no mark), so a
   deferred file is retried; it never sees a rejection for admission.
 - The facts come from the GitHub lanes' `tools/main_sync.py` (OIDC), which adds `facts: {landStop, rules, flagged}` to a
   sync's last chunk (or a chunk of its own after it when the last has no room), read from the commit's tree with
   nothing fetched (flagged only when both review blobs are in the clone, and within 5,000 ids and 200,000 bytes of
   JSON, `MAIN_FLAGGED_MAX_BYTES`, which the site checks again: past it, unknown, and new proofs defer `flags_unknown`). The site stores them in `main_sync_hist` (migration `0010_main_sync_hist.sql`, the newest
   `MAIN_HIST_KEEP` 500 commits by `first_at`). Until a sync carries them, every lane accept is deferred
-  `land_stop_unknown`: nothing is credited through the lane, as before r7.
+  `land_stop_unknown`: nothing is admitted through the lane, as before r7.
 - `facts.catalogue` (`{dir: tree id or null}`, both folders, sent only when each present entry is a tree) is stored in
   `main_sync_hist.catalogue` (migration `0023_main_sync_hist_catalogue.sql`, a NO-OP: the Worker's init adds the column;
   rows from before read NULL and defer `catalogue_unknown`). The check compares the index's commit only: a catalogue
@@ -66,6 +66,10 @@ when the index first and last held it, and the facts below) and `main_files`:
   and can stay unpaid. Turn the mirror on with credit (or before it) and off only after credit is off and no row is
   pending. `/api/ledger-status` shows `mirror_lag` and warns `mirror_lagging` when credit is on and a row has waited
   for its mirror more than 6 h (`MIRROR_LAG_WARN_MS`).
+- With `OMA_ACCEPT_CREDIT_FINAL=1`, finality comes from the mirror, not from admission or observation clocks: it rechecks the catalogue, proof rules
+  and prerequisites against the exact LIVE parent before pushing. A proven change returns the row to the queue
+  without credit; an inconclusive read holds it pending. Only the report of that row's verified mirror landing
+  latches final credit. Existing admission gates remain unchanged.
 - The GitHub lanes' accepts (OIDC) are unchanged: their `admit` and `envOnMain` are still taken as sent.
 
 ## Modes
@@ -75,7 +79,7 @@ The site decides the mode and its gate enforces it; the lane reads it from `main
 | | shadow (`OMA_ACCEPT_SHADOW=1`, credit off) | live (`OMA_ACCEPT_CREDIT=1`) | off (neither) |
 |---|---|---|---|
 | claim | one sample: min(`ACCEPT_LANE_SHADOW_FILES` 10, room) every `ACCEPT_LANE_SHADOW_INTERVAL` (600 s), one slot; site cap `OMA_ACCEPT_LANE_SHADOW_FILES` (20, ≤ 50) | min(200, room, `ACCEPT_LANE_MAX_FILES`), one claim in flight (`ACCEPT_LANE_INFLIGHT` clamped to 1 in code); site cap `OMA_ACCEPT_LANE_MAX_FILES` (200) | refused (404) |
-| accept | records `would_credit` (logged: "N would credit (shadow)"), credits nothing | credits signed, verified receipts | refused (404) |
+| accept | records `would_credit` (logged: "N would accept (shadow)"), credits nothing | accepts signed, verified receipts for mirroring; credit waits for landing | refused (404) |
 | give-back | released at once: `defer` with `retryAt` ≤ now + 60 s, no `slow`/`runnerFault` mark | `defer` with `retryAt` > now + 60 s and ≤ now + 6 h, marks allowed; or released at once with `laneSkip` (the bound) | released at once (as shadow) |
 | rejected | never | signed rejections reported (below) | never |
 | re-check bound | each receipt sent to hz1 at most once (`ACCEPT_LANE_SHADOW_MAX_CHECKS` 1), then `laneSkip` | at most `ACCEPT_LANE_MAX_CHECKS` (3); retryAt doubles each time; then `laneSkip` | — |
@@ -84,7 +88,7 @@ The site decides the mode and its gate enforces it; the lane reads it from `main
 **New paths only (`ACCEPT_LANE_NEW_PATHS=1`, off by default).** The lane's claim then carries `newPaths: true`, and the
 site's claim query (lib/submitstore.ts `claim`, the submission's own tests) leaves out every submission with an
 outstanding (queued or claimed) file whose path is on main in the site's index (`main_files` at `main_sync.load_gen`,
-by primary key), and claims nothing while no index is published. Such a file can never be credited at acceptance
+by primary key), and claims nothing while no index is published. Such a file cannot be admitted for mirroring
 (`path_on_main`: `already_on_main`, or a replacement, `headers_unverifiable`), so the lane stops claiming files only to
 give them back. Whole submissions as always: a statement never leaves without the proofs filed with it, nor a proof
 without its statement; a submission with any file on main stays with the GitHub lanes (or becomes claimable here once
@@ -168,7 +172,10 @@ were 0009 and 0010 on r3; 0008 runs after 0007). The table is also in `lib/submi
 5. **Accept, in chunks.** `accept` calls of at most `ACCEPT_LANE_ACCEPT_CHUNK_BYTES` (256 KiB) and 100 files each, since
    the site reads 512 KB of a body at most (r1 sent one call: 200 receipts could pass the cap, a 413, and every file
    deferred).
-6. **Give back** everything not credited (`report`, in parts of at most 200 rows and `ACCEPT_LANE_ACCEPT_CHUNK_BYTES`,
+   The live response's `accepted: true` means the file is checked and waiting to land through the mirror;
+   `credited` stays false until the mirror's `done` latch. The lane counts it as accepted for mirroring and
+   does not give it back or include it in a credited count. Ordinary and shadow mode are unchanged.
+6. **Give back** everything not accepted for mirroring (`report`, in parts of at most 200 rows and `ACCEPT_LANE_ACCEPT_CHUNK_BYTES`,
    as the accept calls: a rejection carries its signed receipt, so 200 could pass the 512 KB cap), as in the table. A
    `laneSkip` row never carries `slow`/`runnerFault`. A report the site refuses for its
    mode (the mode changed since `main_state`, or the accept was turned off mid-claim) is sent again without
@@ -225,7 +232,7 @@ All defers are bounded by the re-check bound above.
 
 Ids, paths, hashes, counts and HTTP statuses only: never a token, a file's text, or the server's reasons. **Every 429
 from the site** is logged on its own line, `site 429 rate_limited #<count> (action <a>, retry_after <s> s)`, and
-counted as `site_429` in the status file (`ACCEPT_LANE_STATUS_FILE`, with credited, given back, rejected,
+counted as `site_429` in the status file (`ACCEPT_LANE_STATUS_FILE`, with accepted, given back, rejected,
 would_accept, busy %, mode).
 
 ## The site credential (lib/acceptlane.ts, app/api/queue/route.ts)
@@ -266,9 +273,9 @@ site verifies both. On `claude/shadow-accept-r1` (unchanged here):
   starting `hz1-test`; `:2380` the only `state = 'accepted'` write is guarded by it.
 - `app/api/queue/route.ts` (accept): the lane's request reaches the same `acceptShadow` call with the same `verify`.
 
-`tests/acceptlane.test.mjs` ("trust") sends, with the lane key and credit on: a good receipt (credited), a forged
+`tests/acceptlane.test.mjs` ("trust") sends, with the lane key and credit on: a good receipt (checked, waiting to land), a forged
 signature, a record edited after signing, another seq's receipt, a key not pinned, a pinned key id signed by another
-key, a receipt for other bytes, no receipt, and a test-key receipt: only the good one is credited.
+key, a receipt for other bytes, no receipt, and a test-key receipt: only the good one is accepted for mirroring; none is credited before `mirrored`.
 
 ## Install on the checking box (Julian's call, after review)
 
@@ -415,7 +422,7 @@ with no read grant on any other key's batches; its secret never leaves hz1 (`/et
 only to the site and the public gateway.
 
 Shadow first: the site with `OMA_ACCEPT_SHADOW=1`, `OMA_ACCEPT_CREDIT=0`, then
-`systemctl enable --now lts-accept-lane`; watch `journalctl -u lts-accept-lane` (busy %, per claim: credited / given
+`systemctl enable --now lts-accept-lane`; watch `journalctl -u lts-accept-lane` (busy %, per claim: accepted / given
 back / rejected) and the site's `accept_summary`. Stop: `systemctl disable --now lts-accept-lane` (files given back);
 revoke: remove the key from `OMA_ACCEPT_LANE_KEYS`.
 

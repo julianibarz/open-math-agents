@@ -137,7 +137,7 @@ const mainReader = (t: Trace): OnMain => async (ids) => {
 };
 
 /** The proofs waiting in the site's queue that keep these problems (or steps) from `me` now, by id (lib/deskholds.ts:
- * credited at acceptance, or accepted by the checking server and still open, any author; or another author's of the last
+ * accepted for mirroring, or accepted by the checking server and still open, any author; or another author's of the last
  * SITE_HOLD_MS, not a capped handle), the problem's twin listing too (as GET /api/desk/taken). Within the request's
  * budget `b`; null when the queue cannot tell: the desk then answers 503 (as before 21 Dec with DESK_FAIL_OPEN=1). */
 type SiteHold = DeskHold;
@@ -188,7 +188,7 @@ async function siteHeldResponse(id: string, me: string, b: Budget, exempt = fals
     error: "proof_pending", problem: id, receipt: e.seq, by: e.handle, since: e.receivedAt, ...(e.accepted ? { accepted: true } : {}),
     ...(e.checked ? { checked: true } : {}),
     hint: e.accepted
-      ? `proofs/${id}.lean was accepted by the checking server (receipt ${e.seq}, ${e.receivedAt}) and reaches main shortly: a copy earns 0 points. ` +
+      ? `proofs/${id}.lean was accepted by the checking server (receipt ${e.seq}, ${e.receivedAt}) and is waiting to land: a copy earns 0 points. ` +
         "Take another problem (call the desk without problem=); force=1 hands it out anyway, but a copy is turned away."
       : e.checked
       ? `proofs/${id}.lean passed the checking server (receipt ${e.seq} by @${e.handle}, ${e.receivedAt}) and is waiting to land: a copy earns 0 points. ` +

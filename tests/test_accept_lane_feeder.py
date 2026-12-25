@@ -59,7 +59,7 @@ def configure(directory, loop=False, **extra):
 
 
 def stats():
-    return {"credited": 0, "given_back": 0, "rejected": 0, "site_429": 0}
+    return {"accepted": 0, "given_back": 0, "rejected": 0, "site_429": 0}
 
 
 def events_body(events=None, next_after=0, batch_done=False):
@@ -2082,7 +2082,7 @@ class FeederTests(unittest.TestCase):
         self.assertEqual((len(polls), wait.call_count), (6, 4))
         self.assertTrue(all("after=0&" in path for path in polls[:3]))
         self.assertTrue(all("after=7&" in path for path in polls[3:]))
-        self.assertEqual((st["credited"], st["given_back"]), (1, 1))
+        self.assertEqual((st["accepted"], st["given_back"]), (1, 1))
         self.assertFalse(f.pending())
 
     def test_endpoint_schemas_validate_before_clearing_probe(self):
@@ -2393,7 +2393,7 @@ class FeederTests(unittest.TestCase):
                 self.assertEqual(actions, ["accept", "renew", "cancel", "report"])
                 self.assertEqual(len(waits), 1)
                 self.assertEqual(len(polls), 1 if phase == "renew" else 2)
-                self.assertEqual((st["credited"], st["given_back"]), (1, 1))
+                self.assertEqual((st["accepted"], st["given_back"]), (1, 1))
                 self.assertEqual(f.pending(), {sibling: sibling_before})
                 self.assertFalse(lane.STOP.is_set())
                 self.assertEqual(lane.EXIT["code"], 0)
@@ -2531,9 +2531,9 @@ class FeederTests(unittest.TestCase):
                 self.assertFalse(t.is_alive())
         lane.write_status(cfg, st)
         self.assertFalse(errors)
-        self.assertEqual((st["credited"], st["site_429"]), (80, 80))
+        self.assertEqual((st["accepted"], st["site_429"]), (80, 80))
         self.assertEqual(len(set(temps)), 80)
-        self.assertEqual(json.loads(Path(cfg.status_file).read_text())["credited"], 80)
+        self.assertEqual(json.loads(Path(cfg.status_file).read_text())["accepted"], 80)
 
     def test_legacy_clamp_and_output_unchanged(self):
         cfg = self.cfg(loop=False, ACCEPT_LANE_INFLIGHT="9")

@@ -86,14 +86,33 @@ def first_parents(live, page, previous=None):
     return {"commits": chain, "complete": False, **({"pending": old_tip} if old_tip else {})}
 
 
+def extend_history(previous, page):
+    """Append only a page rooted at the previous walk's missing first parent."""
+    if previous.get("complete") or not previous.get("commits"):
+        raise ValueError("history has no missing first parent")
+    chain = previous["commits"]
+    continuation = first_parents(chain[-1]["parents"][0], page)
+    seen = {item["sha"] for item in chain}
+    if any(item["sha"] in seen for item in continuation["commits"]):
+        raise ValueError("first-parent cycle across pages")
+    seen.update(item["sha"] for item in continuation["commits"])
+    if not continuation["complete"] and continuation["commits"][-1]["parents"][0] in seen:
+        raise ValueError("first-parent cycle across pages")
+    return {"commits": chain + continuation["commits"], "complete": continuation["complete"],
+            **({"pending": sha(previous["pending"])} if not continuation["complete"] and previous.get("pending") else {})}
+
+
 def main():
     if len(sys.argv) not in (3, 4):
         print("usage: mirror_history.py LIVE INPUT_JSON [PREVIOUS_CHAIN]", file=sys.stderr)
         return 2
     try:
+        live = sha(sys.argv[1])
         page = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
         previous = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8")) if len(sys.argv) == 4 else None
-        result = first_parents(sys.argv[1], page, previous)
+        # Same LIVE resumes its missing tail; a new LIVE splices the old chain
+        # only when an explicit first-parent link reaches its tip.
+        result = extend_history(previous, page) if previous and previous["commits"][0]["sha"] == live else first_parents(live, page, previous)
     except (OSError, UnicodeError, ValueError) as exc:
         # Commit messages are untrusted; never include their contents in errors.
         reason = str(exc) if type(exc) is ValueError else "could not read commits JSON"

@@ -164,10 +164,10 @@ export type TakenAnswer =
   | { taken: true; why: "pr" | "batch" | "submitted"; pr?: number; by?: string; since: string; passed: boolean; hint: string; twin?: string }
   | { taken: true; why: "site"; seq: number; by: string; since: string; passed: boolean; accepted?: true; checked?: true; hint: string; twin?: string };
 /** The site's queue (OMA_SUBMIT=site receipts not yet landed or rejected): proof path -> the receipt that may hold it
- * (lib/deskholds.ts readDeskHolds); accepted: credited at the checking server's acceptance and not mirrored to main yet
- * (final: it holds its path as a landing does, whoever its author, however old); checked: the checking server accepted
+ * (lib/deskholds.ts readDeskHolds); accepted: checked, waiting for the mirror to land it
+ * (it holds its place whoever its author, however old); checked: the checking server accepted
  * it (a verified production-key receipt) and its outcome is still open (it holds its path until landed or rejected). */
-export type Queued = ReadonlyMap<string, { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true }>;
+export type Queued = ReadonlyMap<string, { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true; creditPending?: true }>;
 
 /** How long another author's ordinary site receipt (not yet checked) holds its problem: 24 h (Guillaume, 21 Dec, B(2):
  * 784 of the 2,712 already_on_main/not_shorter rejects of 20 Dec followed another handle's receipt of the same path by
@@ -177,7 +177,7 @@ export const SITE_HOLD_MS = 24 * 3600_000;
 
 /**
  * Whether a site receipt (the earliest outstanding one of its path, lib/submitcore.ts earliestView) keeps its problem
- * from `me`: one credited at the checking server's acceptance, or accepted by it and still open (checked), always, any
+ * from `me`: one waiting for the mirror, or accepted by it and still open (checked), always, any
  * author's; otherwise only another author's, never a handle in `capped`, for SITE_HOLD_MS after it was received (v3, 12
  * Dec: nobody blocks a problem for long with a receipt that costs nothing; 24 h since 21 Dec, B(2)). One rule for GET /api/desk/taken (takenView) and the desk's handouts
  * (app/api/desk/next).
@@ -191,10 +191,10 @@ export function siteHolds(e: { handle: string; receivedAt: string; accepted?: tr
 /** GET /api/desk/taken: for each id, why it is taken (a proof on main, or another author's filing; of the problem or of
  * its twin listing, twinOf), or nothing. onMain must hold the twins' answers too (the route asks for both). A site
  * receipt counts SITE_HOLD_MS after it was received, never for a handle in `capped` (overCap of the desk's events),
- * never the asker's own; a receipt credited at acceptance (accepted) counts whatever its age, handle or author, passed
- * (r2 review P2: it is final, as on main: those three filters dropped it, and labelled it passed: false). */
+ * never the asker's own; a receipt waiting for the mirror (accepted) counts whatever its age, handle or author, passed
+ * (r2 review P2: those three filters dropped it and labelled it passed: false). */
 export function takenView(ids: string[], me: string, taken: ReadonlyMap<string, Taken>, onMain: ReadonlySet<string>, repo: string,
-  queued: Queued = new Map(), now = Date.now(), capped: ReadonlySet<string> = new Set()) {
+  queued: Queued = new Map(), now = Date.now(), capped: ReadonlySet<string> = new Set(), creditFinal = false) {
   const out: Record<string, TakenAnswer> = {};
   for (const id of ids) {
     const twin = twinOf(id);
@@ -217,10 +217,12 @@ export function takenView(ids: string[], me: string, taken: ReadonlyMap<string, 
       for (const q of twin ? [id, twin] : [id]) {
         const e = queued.get(`proofs/${q}.lean`);
         if (!e) continue;
-        if (e.accepted) {   // (credited at acceptance: final, as a landing; on main once mirrored)
+        if (e.accepted) {   // checked and holding its place until the mirror lands or requeues it
           out[id] = {
             taken: true, why: "site", seq: e.seq, by: e.handle, since: e.receivedAt, passed: true, accepted: true, ...(q !== id ? { twin: q } : {}),
-            hint: `${q !== id ? `proofs/${q}.lean${also}` : "This"} was accepted and credited (receipt ${e.seq}, ${e.receivedAt}); it reaches main shortly: a copy earns 0 points, take another problem.`,
+            hint: creditFinal || e.creditPending
+              ? `${q !== id ? `proofs/${q}.lean${also}` : "This"} is checked, waiting to land (receipt ${e.seq}, ${e.receivedAt}); its place is held until the mirror lands or requeues it: take another problem.`
+              : `${q !== id ? `proofs/${q}.lean${also}` : "This"} was accepted and credited (receipt ${e.seq}, ${e.receivedAt}); it reaches main shortly: a copy earns 0 points, take another problem.`,
           };
           break;
         }
