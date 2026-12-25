@@ -265,7 +265,7 @@ test("live: a creditable accept becomes 'accepted' (final, credit owed, mirror p
   // the mirror's work list: ascending, with the body (served as a claim's) and the signed receipt; a body that cannot be
   // served stops the page there (more: true, blocked), never skipped
   const acc60 = { seq: 60, claim: CLAIM, hzKeyId: k.id, hzSeq: 60, acceptedAt: NOW.toISOString() };
-  assert.deepEqual(await t.store.mirrorPending(10, 0, 1_000_000), { more: true, files: [], parked: 0, blocked: { seq: 60, acceptance: acc60 } });
+  assert.deepEqual(await t.store.mirrorPending(10, 0, 1_000_000), { more: true, files: [], parked: 0, blocked: { seq: 60, acceptance: acc60, reason: "missing" } });
   t.db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, 12, 'theorem x :=')").run(sha(60), blob(60));
   const row60 = t.db.prepare("SELECT record, verdict_sig, key_id FROM sub_accept WHERE seq = 60").get();
   assert.deepEqual(await t.store.mirrorPending(10, 0, 1_000_000), { more: false, files: [{ seq: 60, path: "proofs/a.lean", sha256: sha(60), gitBlob: blob(60),
@@ -765,7 +765,10 @@ test("the shadow next to the real outcome: filled by the next accept call, count
   // the mirror's lag: one done 90 s after its acceptance, one pending since NOW
   t.db.prepare("UPDATE sub_accept SET mirror_state = 'done', mirror_at = ? WHERE seq = 100").run(ISO(90_000));
   t.db.prepare("UPDATE sub_accept SET mirror_state = 'pending' WHERE seq = 104").run();
-  assert.deepEqual((await acceptSummary(t.dbx, new Date(NOW.getTime() + 600_000))).mirror, { done: 1, medianLagS: 90, maxLagS: 90, pending: 1, oldestPendingS: 600 });
+  assert.deepEqual((await acceptSummary(t.dbx, new Date(NOW.getTime() + 600_000))).mirror, { done: 1, medianLagS: 90, maxLagS: 90, pending: 1, oldestPendingS: 600, parked: 0, oldestParkedS: null });
+  // parked rows: counted whole with oldest parked age
+  t.db.prepare("UPDATE sub_accept SET mirror_state = 'parked', accepted_at = ? WHERE seq = 103").run(ISO(-1200_000));
+  assert.deepEqual((await acceptSummary(t.dbx, new Date(NOW.getTime() + 600_000))).mirror, { done: 1, medianLagS: 90, maxLagS: 90, pending: 1, oldestPendingS: 600, parked: 1, oldestParkedS: 1800 });
 });
 
 test("S1: the outcome fill is bounded (200 open rows a call, from a cursor): rows open for long never keep later ones from being filled; the summary's pending count and oldest are whole", async () => {
@@ -1437,6 +1440,7 @@ test('mirror requeue restores one attempt, records the reason and preserves acce
     const priorCredit = creditRow(), audit = t.db.prepare('SELECT * FROM sub_accept_double').all();
     assert.equal((await t.store.acceptedUnmirrored([t.f.path])).size, 1);
     assert.equal((await t.store.owed(NOW, 10, true)).length, ['owed', 'held', 'withheld'].includes(credit) ? 1 : 0);
+    t.db.prepare("UPDATE sub_accept SET mirror_body_tries = 2, mirror_park_reason = 'body_unreadable' WHERE seq = 800").run();
     assert.equal(await t.store.mirrorRequeue([...t.ids, ...t.ids], 'already_proved:twin beta is on main', NOW), 1);
     assert.deepEqual({ ...t.db.prepare('SELECT state, claim, claim_until, attempts, retry_at, reason FROM sub_queue').get() },
       { state: 'queued', claim: null, claim_until: null, attempts: 1, retry_at: null, reason: 'already proved: twin beta is on main' });
@@ -1444,8 +1448,8 @@ test('mirror requeue restores one attempt, records the reason and preserves acce
     assert.deepEqual(t.db.prepare('SELECT * FROM sub_accept_double').all(), audit, 'retain the credit audit');
     assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM sub_path_reserve WHERE seq = 800').get().n, 0);
     assert.equal(t.db.prepare('SELECT mode FROM sub_lane_skip2 WHERE seq = 800').get().mode, 'live');
-    assert.deepEqual({ ...t.db.prepare('SELECT mirror_state, would_credit, refuse_reason FROM sub_accept').get() },
-      { mirror_state: null, would_credit: 1, refuse_reason: 'mirror:already_proved:twin beta is on main' });
+    assert.deepEqual({ ...t.db.prepare('SELECT mirror_state, mirror_body_tries, mirror_park_reason, would_credit, refuse_reason FROM sub_accept').get() },
+      { mirror_state: null, mirror_body_tries: 0, mirror_park_reason: null, would_credit: 1, refuse_reason: 'mirror:already_proved:twin beta is on main' });
     assert.equal((await t.store.acceptedUnmirrored([t.f.path])).size, 0);
     assert.deepEqual(await t.store.mirrorPending(10, 0, 1000), { more: false, files: [], parked: 0 });
     assert.deepEqual(await t.store.owed(NOW, 10, true), [], 'existing sweep selects only landed or accepted rows');

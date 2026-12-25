@@ -86,6 +86,7 @@ export type LedgerStatus = {
     path_reserve: { required: boolean; active: boolean; unmirrored: boolean } | null;
   };
   would_credit_last_hour: { since: string; accepted: number; would_credit: number; credited: number; would_double_credit_alerts: number | null } | null;
+  mirror_parked: { count: number; oldest_age_s: number | null } | null;
   sender: Snapshot;
   credit_check: Snapshot;
   main: { commit: string | null; synced_at: string | null; observed_at: string | null; loading: boolean; usable: boolean } | null;
@@ -268,11 +269,32 @@ async function lastHourOf(db: D1Like, now: Date): Promise<LedgerStatus["would_cr
   return { since, accepted: num(r?.n) ?? 0, would_credit: num(r?.w) ?? 0, credited: num(r?.c) ?? 0, would_double_credit_alerts: alerts };
 }
 
+/**
+ * Parked mirror rows (sub_accept, by its partial index sub_accept_mirror_parked): count and oldest age in seconds
+ * (from accepted_at, strict ISO 8601; null when none or invalid). Read only, no DDL: if the partial index does not
+ * exist yet on an existing sub_accept table, answers {count: 0, oldest_age_s: null}; if sub_accept is missing or
+ * unreadable, answers null (fail closed).
+ */
+async function mirrorParkedOf(db: D1Like, now: Date): Promise<LedgerStatus["mirror_parked"]> {
+  try {
+    const r = await db.prepare(
+      "SELECT COUNT(*) AS n, MIN(accepted_at) AS oldest FROM sub_accept INDEXED BY sub_accept_mirror_parked WHERE mirror_state = 'parked'",
+    ).first<{ n?: unknown; oldest?: unknown }>();
+    const count = num(r?.n) ?? 0;
+    const oldestIso = count > 0 ? iso(r?.oldest) : null;
+    const oldestAge = oldestIso !== null ? Math.max(0, Math.round((now.getTime() - Date.parse(oldestIso)) / 1000)) : null;
+    return { count, oldest_age_s: oldestAge };
+  } catch (e) {
+    if (/no such index/i.test(String(e))) return { count: 0, oldest_age_s: null };
+    return null;
+  }
+}
+
 /** The status (db null: no D1 binding, every D1 part null). Read only; never throws for a missing table. */
 export async function ledgerStatus(db: D1Like | null, sw: LedgerStatusEnv, now: Date): Promise<LedgerStatus> {
-  const [state, meta, reserve, hour] = db
-    ? await Promise.all([ledgerState(db, now), metaRows(db), pathReserveOf(db, sw), lastHourOf(db, now)])
-    : [undefined, null, null, null];
+  const [state, meta, reserve, hour, parked] = db
+    ? await Promise.all([ledgerState(db, now), metaRows(db), pathReserveOf(db, sw), lastHourOf(db, now), mirrorParkedOf(db, now)])
+    : [undefined, null, null, null, null];
   const head = state === undefined ? undefined : state.head;
   const main = state === undefined ? undefined : state.main;
   const reason = ledgerKnownReason(head, main, now);
@@ -293,6 +315,7 @@ export async function ledgerStatus(db: D1Like | null, sw: LedgerStatusEnv, now: 
     switches: { accept_shadow: sw.shadow === true, accept_credit: sw.credit === true, accept_kill_env: sw.kill === true,
       kill: killOf(meta), path_reserve: reserve },
     would_credit_last_hour: hour,
+    mirror_parked: parked,
     sender: snapshotOf(meta, LEDGER_STATUS_SENDER_KEY, SENDER_FIELDS),
     credit_check: snapshotOf(meta, LEDGER_STATUS_CREDIT_CHECK_KEY, CREDIT_CHECK_FIELDS),
     main: mainOf(main, now),

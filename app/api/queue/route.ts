@@ -110,11 +110,13 @@ async function get(req: Request) {
  *          row sub_meta 'accept_credit_on') still a shadow (shadow: true). With a lane key (the accept lane): admit,
  *          envOnMain, admitAt and replacesBlob are the site's own (lib/acceptadmit.ts laneAdmit), the lane's ignored;
  *          refuse carries "admit:<code>"
- *   mirror_pending {limit, after?}: the bulk mirror's work list (tools/accept_mirror.sh; read only): {ok, more, files:
+ *   mirror_pending {limit, after?}: the bulk mirror's work list (tools/accept_mirror.sh): {ok, more, files:
  *          [{seq, path, sha256, gitBlob, content, acceptedAt, envCommit, acceptance, receipt: {record, sig, key_id}}],
- *          parked, blocked?: {seq, acceptance}}, ascending seq; skips mirror_state 'parked'
- *   mirror_body_unreadable {seqs: [seq], acceptances: [acceptance], park_after?}: increment sub_accept.mirror_body_tries
- *          for a matching pending acceptance; parks (mirror_state 'parked', mirror_park_reason 'body_unreadable') once
+ *          parked, blocked?: {seq, acceptance, reason}}, ascending seq; skips mirror_state 'parked' and automatically
+ *          unparks up to MIRROR_UNPARK_CHECK parked rows whose bodies read cleanly again
+ *   mirror_body_unreadable {seqs: [seq], acceptances: [acceptance], park_after?, reason?}: increment
+ *          sub_accept.mirror_body_tries for a matching pending acceptance only on a definitive miss (missing or
+ *          hash_mismatch; outages never count); parks (mirror_state 'parked', mirror_park_reason 'body_unreadable') once
  *          tries reaches park_after (clamped 1..20, default 3). Never touches sub_queue or credit: {ok, tries, parked}.
  *   mirror_requeue {seqs, acceptances, reason}: atomically return matching pending acceptances to the queue.
  *   mirrored {seqs, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state
@@ -362,11 +364,11 @@ async function post(req: Request) {
       if (sh.kill || (await acceptKillRecord(sh.db)) !== null) return json({ error: "accept_killed" }, 409);
       await ensureAcceptSchema(sh.db);
       if (b.action === "mirror_pending") {
-        // {limit, after?}: read only, ascending seq > after, within MAX_BYTES of bodies; more: rows remain
+        // {limit, after?}: ascending seq > after, within MAX_BYTES of bodies; more: rows remain; auto-unparks readable parked rows
         const after = b.after === undefined || b.after === null ? 0 : Number(b.after);
         if (!Number.isSafeInteger(after) || after < 0) return json({ error: "bad_request", hint: "after: a receipt number" }, 400);
         const limit = Math.min(2000, Math.max(1, Math.floor(Number(b.limit) || 200)));
-        const r = await store.mirrorPending(limit, after, MAX_BYTES);
+        const r = await store.mirrorPending(limit, after, MAX_BYTES, now);
         return json({ ok: true, more: r.more, files: r.files, parked: r.parked, ...(r.blocked ? { blocked: r.blocked } : {}) });
       }
       // {seqs, mirror_sha, already?, lagSeconds?}: those receipts' bytes are on main in mirror_sha (mirror_state 'done');
@@ -384,11 +386,18 @@ async function post(req: Request) {
       if (b.action === "mirror_body_unreadable") {
         const acceptances = seqs && seqs.length === 1 ? parseAcceptances(b.acceptances, seqs) : null;
         if (!acceptances) return json({ error: "bad_request", hint: "seqs: [seq]; acceptances: echo blocked acceptance" }, 400);
+        if (b.reason !== undefined && b.reason !== null && b.reason !== "missing" && b.reason !== "hash_mismatch" && b.reason !== "unavailable") {
+          return json({ error: "bad_request", hint: "reason: missing | hash_mismatch | unavailable" }, 400);
+        }
+        if (b.reason === "unavailable") {
+          console.log({ event: "accept_mirror_body_unreadable", seq: seqs![0], tries: 0, parked: false, skipped: "unavailable" });
+          return json({ ok: true, tries: 0, parked: false });
+        }
         const raw = b.park_after === undefined || b.park_after === null ? 3
           : typeof b.park_after === "boolean" || Array.isArray(b.park_after) || b.park_after === "" ? Number.NaN : Number(b.park_after);
         const parkAfter = Number.isFinite(raw) ? Math.min(20, Math.max(1, Math.floor(raw))) : 3;
         const r = await store.mirrorBodyUnreadable(acceptances[0], parkAfter, now);
-        console.log({ event: "accept_mirror_body_unreadable", seq: seqs![0], tries: r.tries, parked: r.parked, parkAfter });
+        console.log({ event: "accept_mirror_body_unreadable", seq: seqs![0], tries: r.tries, parked: r.parked, parkAfter, ...(r.reason ? { reason: r.reason } : {}) });
         return json({ ok: true, tries: r.tries, parked: r.parked });
       }
       if (b.action === "mirror_requeue") {

@@ -404,7 +404,7 @@ skip_note() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$BC/mirror.skip"; }
 declare -A BODY_REPORTED=()
 PARKED_COUNT=0
 read_rows() {
-  local after=$CURSOR start=$CURSOR got=0 bytes=0 ans page np n k b lim rc ended=0 cut=0 pk blocked bseq bacc bkey bans btries bparked
+  local after=$CURSOR start=$CURSOR got=0 bytes=0 ans page np n k b lim rc ended=0 cut=0 pk blocked bseq bacc bkey bans btries bparked breason
   : > "$BC/mirror.rows"
   while (( got < MAX && bytes < BYTES )); do
     lim=$(( MAX - got < PAGE ? MAX - got : PAGE ))
@@ -431,12 +431,15 @@ read_rows() {
             if (( rc == 0 )); then
               btries=$(jq -r '.tries | numbers | floor' <<< "$bans" 2>/dev/null) || btries=0
               bparked=$(jq -r 'if .parked == true then 1 else 0 end' <<< "$bans" 2>/dev/null) || bparked=0
+              # (the site counts a try only on a definitive miss: no such key, or other bytes; an outage counts none)
+              breason=$(jq -r '.reason // "unknown" | strings' <<< "$bans" 2>/dev/null) || breason=unknown
+              [[ $breason =~ ^[a-z_]{1,20}$ ]] || breason=unknown
               if (( bparked )); then
                 PARKED_COUNT=$(( PARKED_COUNT + 1 ))
-                log "receipt $bseq: body unreadable (try $btries of $PARK_TRIES): parked; continuing past it"
+                log "receipt $bseq: body unreadable ($breason, try $btries of $PARK_TRIES): parked; continuing past it"
                 continue
               fi
-              log "receipt $bseq: body unreadable (try $btries of $PARK_TRIES): still pending, ending this round"
+              log "receipt $bseq: body unreadable ($breason, try $btries of $PARK_TRIES): still pending, ending this round"
             else
               log "receipt $bseq: mirror_body_unreadable report failed: ending this round"
             fi
@@ -952,9 +955,16 @@ basis_summary() {
   done
   log "held_over_24h=$count oldest_held_h=$((oldest / 3600)) parked=${PARKED_COUNT:-0}"
 }
+# (a job warning while any row is parked: counts only, no paths; docs/accept-mirror.md says how to unpark)
+parked_warning() {
+  if [[ ${PARKED_COUNT:-0} =~ ^[0-9]+$ ]] && (( PARKED_COUNT > 0 )); then
+    echo "::warning title=Accept mirror parked::${PARKED_COUNT} row(s) parked (body unreadable); see docs/accept-mirror.md (unpark)"
+  fi
+  return 0
+}
 BASIS_LEFT=$BASIS_NETWORK_S; BASIS_BUDGET_LIVE=""; BASIS_COMPARE_LEFT=90
 unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY
-trap 'basis_summary' EXIT
+trap 'basis_summary; parked_warning' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 basis_cap() {  # requested seconds -> BASIS_CAP; keep a minute for the final site check/push

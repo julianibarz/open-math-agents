@@ -769,7 +769,7 @@ export async function acceptRecheck(db: D1Like, items: { seq: number; match: boo
  * The shadow's accuracy before going live (the queue's 'accept_summary' action; read only): rows decided (landed or
  * rejected), how many agree (would_credit and landed, or refused and rejected), the disagreements by refuse reason
  * (refused but landed: each of its reasons once; would credit but rejected: 'would_credit'), the rows still undecided,
- * and the mirror's lag (accepted_at -> mirror_at: done rows' median and largest, pending rows' count and oldest).
+ * and the mirror's lag (accepted_at -> mirror_at: done rows' median and largest, pending and parked rows' counts and oldest).
  * sansLedger: the same agreement for would_credit_sans_ledger (the PR ledger's reasons left out, ACCEPT_LEDGER_REASONS;
  * its byReason without them), and wouldCredit / wouldCreditSansLedger: how many rows each would credit. notAdmitted: per
  * not_admitted code (admit:<code>), the rows and how many would credit (and would credit sans ledger) were they admitted.
@@ -784,14 +784,15 @@ export async function acceptSummary(db: D1Like, now: Date, windowMs = ACCEPT_SUM
   await ensureAcceptSchema(db);
   const w = Number.isFinite(windowMs) && windowMs > 0 ? Math.min(windowMs, 90 * 86_400_000) : ACCEPT_SUMMARY_WINDOW_MS;
   const since = new Date(now.getTime() - w).toISOString();
-  const [g, m, pm, dc, ra, rc] = (await db.batch([
+  const [g, m, pm, pk, dc, ra, rc] = (await db.batch([
     db.prepare(`SELECT would_credit, would_credit_sans_ledger, refuse_reason, outcome, COUNT(*) AS n FROM sub_accept_vs_outcome
       WHERE accepted_at >= ?1 GROUP BY would_credit, would_credit_sans_ledger, refuse_reason, outcome`).bind(since),
-    // (the lag of the newest 5000 mirrored rows of the window; the pending rows counted whole and their oldest read through
-    // the partial index sub_accept_mirror_pending: before, the 5000 oldest rows of any state hid a wedged mirror after ~17 h)
+    // (the lag of the newest 5000 mirrored rows of the window; the pending and parked rows counted whole and their oldest read through
+    // their partial indexes: before, the 5000 oldest rows of any state hid a wedged mirror after ~17 h)
     db.prepare(`SELECT accepted_at, mirror_at FROM sub_accept INDEXED BY sub_accept_at WHERE accepted_at >= ?1 AND mirror_state = 'done'
       ORDER BY accepted_at DESC LIMIT 5000`).bind(since),
     db.prepare(`SELECT COUNT(*) AS n, MIN(accepted_at) AS oldest FROM sub_accept INDEXED BY sub_accept_mirror_pending WHERE mirror_state = 'pending'`),
+    db.prepare(`SELECT COUNT(*) AS n, MIN(accepted_at) AS oldest FROM sub_accept INDEXED BY sub_accept_mirror_parked WHERE mirror_state = 'parked'`),
     // (the would-have-double-credited cases of the window: counted whole, the first 50 listed to be explained)
     db.prepare(`SELECT d.seq, a.path, d.double_why, d.double_at, d.credit_at, COUNT(*) OVER () AS n FROM sub_accept_double d JOIN sub_accept a ON a.seq = d.seq
       WHERE d.double_at IS NOT NULL AND a.accepted_at >= ?1 ORDER BY d.seq LIMIT 50`).bind(since),
@@ -834,6 +835,10 @@ export async function acceptSummary(db: D1Like, now: Date, windowMs = ACCEPT_SUM
   const p0 = pm.results?.[0] ?? {};
   const pending = Number(p0.n ?? 0);
   const oldestPendingS = pending && typeof p0.oldest === "string" ? Math.round((now.getTime() - Date.parse(p0.oldest)) / 1000) : null;
+  const pk0 = pk.results?.[0] ?? {};
+  const parked = Number(pk0.n ?? 0);
+  const oldestParkedS = parked && typeof pk0.oldest === "string" && Number.isFinite(Date.parse(pk0.oldest))
+    ? Math.max(0, Math.round((now.getTime() - Date.parse(pk0.oldest)) / 1000)) : null;
   lags.sort((a, b) => a - b);
   return {
     since, rows, decided, agree, disagree: decided - agree, undecided, byReason, wouldCredit, wouldCreditSansLedger, notAdmitted,
@@ -844,7 +849,7 @@ export async function acceptSummary(db: D1Like, now: Date, windowMs = ACCEPT_SUM
     // (RED ALERT: never revoked automatically; each one explained by hand. Drills counted apart)
     redAlerts: Number(rc.results?.[0]?.real ?? 0), redAlertDrills: Number(rc.results?.[0]?.drills ?? 0),
     redAlertRows: (ra.results ?? []).map((x) => ({ seq: Number(x.seq), kind: String(x.kind), path: String(x.path), at: String(x.at), detail: x.detail === null ? null : String(x.detail), forced: Number(x.forced) === 1 })),
-    mirror: { done: lags.length, medianLagS: lags.length ? lags[Math.floor(lags.length / 2)] : null, maxLagS: lags.length ? lags[lags.length - 1] : null, pending, oldestPendingS },
+    mirror: { done: lags.length, medianLagS: lags.length ? lags[Math.floor(lags.length / 2)] : null, maxLagS: lags.length ? lags[lags.length - 1] : null, pending, oldestPendingS, parked, oldestParkedS },
   };
 }
 

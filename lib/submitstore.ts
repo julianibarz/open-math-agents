@@ -529,6 +529,10 @@ export type BlobStoreOpts = { mode: BlobStoreMode; bucket: BodyBucket | null; mi
 export type BlobStats = { put: number; exists: number; putFailed: number; got: number; getFailed: number };
 /** Per isolate: the mirror's writes (exists: one of the same size was there) and its reads in the bucket's place. */
 export type MirrorStats = { put: number; exists: number; failed: number; got: number; getFailed: number };
+/** Why fillBodies could not serve a body: definitive absence, corrupt bytes, or a transient/config failure. */
+export type MissingBodyReason = "missing" | "hash_mismatch" | "unavailable";
+/** Maximum parked rows re-checked per mirrorPending call for automatic unparking. */
+export const MIRROR_UNPARK_CHECK = 10;
 const COUNTS_TTL_MS = 30_000; // the public route shares a copy for another 30 s at most
 /** The purge's candidates (purgeCandidates): the newest receipts of each path named that it reads (older ones: the sweep). */
 const PURGE_PER_PATH = 16;
@@ -1028,35 +1032,72 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * A row read with empty contents is read from the bucket too, whatever its store says (bodyFromBucket): never handed
    * out empty in place of its body (the backfill, blobBackfillStep, clears a row's contents once the bucket holds them).
    */
-  private async fillBodies<T extends { sha256: string; content: string; blob_store?: string | null }>(rows: T[]): Promise<{ rows: T[]; missing: Set<string> }> {
-    const want = [...new Set(rows.filter(bodyFromBucket).map((r) => r.sha256))];
+  private async fillBodies<T extends { sha256: string; content: string; blob_store?: string | null }>(rows: T[]): Promise<{ rows: T[]; missing: Set<string>; reasons: Map<string, MissingBodyReason> }> {
+    const bucketRows = rows.filter(bodyFromBucket);
+    const want = [...new Set(bucketRows.map((r) => r.sha256))];
     const missing = new Set<string>();
-    if (!want.length) return { rows, missing };
+    const reasons = new Map<string, MissingBodyReason>();
+    if (!want.length) return { rows, missing, reasons };
+    const storeOf = new Map<string, string | null>();
+    for (const r of bucketRows) {
+      if (r.blob_store === "hf" || !storeOf.has(r.sha256)) storeOf.set(r.sha256, r.blob_store ?? null);
+    }
+    const classify = (r: { ok: true; value: string | null } | { ok: false; error: unknown }): MissingBodyReason => {
+      if (r.ok) return "missing";
+      const e = r.error as { status?: unknown; message?: unknown } | null;
+      const msg = e instanceof Error ? e.message : String(e?.message ?? e ?? "");
+      if ((e?.status === undefined || e?.status === null || e?.status === 200) && /sha256 mismatch/i.test(msg)) return "hash_mismatch";
+      return "unavailable";
+    };
     const bucket = this.blobs.bucket;
     const got = new Map<string, string>();
+    const bucketReason = new Map<string, MissingBodyReason>();
     if (bucket) {
       const out = await limited(want, BLOB_FETCH_CONCURRENCY, (sha) => bucket.get(sha));
-      out.forEach((r, i) => { if (r.ok && r.value !== null) got.set(want[i], r.value); });
+      out.forEach((r, i) => {
+        if (r.ok && r.value !== null) got.set(want[i], r.value);
+        else bucketReason.set(want[i], classify(r));
+      });
     }
     const fromBucket = got.size;
     this.blobStats.got += fromBucket;
+    const mirror = this.blobs.mirror?.bucket ?? null;
+    const mirrorReason = new Map<string, MissingBodyReason>();
     if (fromBucket < want.length) {
       this.blobStats.getFailed += want.length - fromBucket;
       // the mirror in the bucket's place (missing, down, or other bytes): its bytes checked against the hash the same way
-      const mirror = this.blobs.mirror?.bucket;
       const rest = want.filter((sha) => !got.has(sha));
       if (mirror) {
         const out = await limited(rest, BLOB_FETCH_CONCURRENCY, (sha) => mirror.get(sha));
-        out.forEach((r, i) => { if (r.ok && r.value !== null) got.set(rest[i], r.value); });
+        out.forEach((r, i) => {
+          if (r.ok && r.value !== null) got.set(rest[i], r.value);
+          else mirrorReason.set(rest[i], classify(r));
+        });
         this.mirrorStats.got += got.size - fromBucket;
         this.mirrorStats.getFailed += want.length - got.size;
       }
     }
-    for (const sha of want) if (!got.has(sha)) missing.add(sha);
+    for (const sha of want) {
+      if (got.has(sha)) continue;
+      missing.add(sha);
+      const isHf = storeOf.get(sha) === "hf" || this.blobs.mode === "hf";
+      if (!bucket && !mirror) {
+        reasons.set(sha, isHf ? "unavailable" : "missing");
+      } else if (!bucket) {
+        // Primary bucket unbound while mirror was tried: if the body lives in HF, we could not check HF -> unavailable.
+        reasons.set(sha, isHf ? "unavailable" : mirrorReason.get(sha)!);
+      } else if (!mirror) {
+        reasons.set(sha, bucketReason.get(sha)!);
+      } else {
+        const b = bucketReason.get(sha)!, m = mirrorReason.get(sha)!;
+        reasons.set(sha, b === "unavailable" || m === "unavailable" ? "unavailable"
+          : b === "hash_mismatch" || m === "hash_mismatch" ? "hash_mismatch" : "missing");
+      }
+    }
     if (got.size > fromBucket || missing.size) {
       console.error({ event: "blob_get_failed", missing: missing.size, wanted: want.length, bucket: Boolean(bucket), fromMirror: got.size - fromBucket });
     }
-    return { rows: rows.map((r) => (bodyFromBucket(r) && got.has(r.sha256) ? { ...r, content: got.get(r.sha256)! } : r)), missing };
+    return { rows: rows.map((r) => (bodyFromBucket(r) && got.has(r.sha256) ? { ...r, content: got.get(r.sha256)! } : r)), missing, reasons };
   }
   /**
    * What a claim hands out: its files with their contents. A submission (claimed whole) with a body the bucket could not
@@ -2680,6 +2721,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         attempts = MAX(attempts - 1, 0), retry_at = NULL, reason = ?2, updated_at = ?3
         WHERE ${pending}`).bind(ids, queueReason, at),
       this.db.prepare(`UPDATE sub_accept SET mirror_state = NULL, mirror_sha = NULL, mirror_at = NULL,
+        mirror_body_tries = 0, mirror_park_reason = NULL,
         credited_at = COALESCE(credited_at, (SELECT q.landed_at FROM sub_queue q WHERE q.seq = sub_accept.seq), accepted_at),
         refuse_reason = ?2, updated_at = ?3
         WHERE seq IN (${MIRROR_ACCEPTANCES}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
@@ -2691,14 +2733,34 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   }
   /**
    * Records one unreadable-body observation for a matching pending acceptance (mirror_body_unreadable).
+   * Counts a try only on a definitive miss ("missing" or "hash_mismatch", verified via fillBodies); a transient
+   * outage ("unavailable") or a readable body never increments tries or parks the row.
    * Mirror-only: increments sub_accept.mirror_body_tries and, once tries reaches parkAfter (1..20), sets
    * sub_accept.mirror_state = 'parked' and sub_accept.mirror_park_reason = 'body_unreadable'. Never touches
    * sub_queue or any credit column; leaves non-matching, already-mirrored, requeued or killed rows untouched.
    */
-  async mirrorBodyUnreadable(acceptance: MirrorAcceptance, parkAfter: number, now: Date): Promise<{ tries: number; parked: boolean }> {
+  async mirrorBodyUnreadable(acceptance: MirrorAcceptance, parkAfter: number, now: Date): Promise<{ tries: number; parked: boolean; reason?: MissingBodyReason | "ok" }> {
     await this.init();
     const at = now.toISOString();
     const clamp = Math.min(20, Math.max(1, Math.floor(parkAfter)));
+    const cur = await this.db.prepare(
+      `SELECT a.mirror_body_tries, a.mirror_state, a.sha256, b.content, b.store AS blob_store
+       FROM sub_accept a LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
+       WHERE a.seq = ?1 AND a.claim IS ?2 AND a.hz_key_id IS ?3 AND a.hz_seq IS ?4 AND a.accepted_at = ?5
+         AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = a.seq AND q.state = 'accepted') AND ${ACCEPT_NOT_KILLED}`,
+    ).bind(acceptance.seq, acceptance.claim, acceptance.hzKeyId, acceptance.hzSeq, acceptance.acceptedAt)
+      .first<{ mirror_body_tries: number | null; mirror_state: string | null; sha256: string; content: string | null; blob_store: string | null }>();
+    if (!cur) return { tries: 0, parked: false };
+    if (cur.mirror_state === "parked") return { tries: Number(cur.mirror_body_tries ?? 0), parked: true };
+    if (cur.mirror_state !== "pending") return { tries: 0, parked: false };
+    const { rows: [checked], missing, reasons } = await this.fillBodies([{ sha256: cur.sha256, content: cur.content ?? "", blob_store: cur.blob_store }]);
+    if (checked.content !== "" && !missing.has(checked.sha256)) {
+      return { tries: Number(cur.mirror_body_tries ?? 0), parked: false, reason: "ok" };
+    }
+    const reason: MissingBodyReason = reasons.get(checked.sha256) ?? "unavailable";
+    if (reason !== "missing" && reason !== "hash_mismatch") {
+      return { tries: Number(cur.mirror_body_tries ?? 0), parked: false, reason };
+    }
     const res = (await this.db.batch([
       this.db.prepare(
         `UPDATE sub_accept
@@ -2718,35 +2780,103 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const changed = changes(res[0]);
     const row = res[1]?.results?.[0];
     if (!row || (changed === 0 && row.mirror_state !== "parked")) return { tries: 0, parked: false };
-    return { tries: Number(row.mirror_body_tries ?? 0), parked: row.mirror_state === "parked" };
+    return { tries: Number(row.mirror_body_tries ?? 0), parked: row.mirror_state === "parked", reason };
   }
   /**
-   * The bulk mirror's work list (the queue's 'mirror_pending' action; read only): receipts credited at acceptance whose
+   * Re-checks up to MIRROR_UNPARK_CHECK parked rows through the partial index sub_accept_mirror_parked
+   * (rotating via sub_meta 'mirror_unpark_after' when more than MIRROR_UNPARK_CHECK rows are parked).
+   * Any parked row whose body now reads cleanly returns to mirror_state 'pending' with mirror_park_reason NULL
+   * and mirror_body_tries 0. Never touches sub_queue or any credit column; respects ACCEPT_NOT_KILLED.
+   */
+  private async recheckParkedBodies(parkedCount: number, now: Date): Promise<number> {
+    const parkedSql = `SELECT a.seq, a.sha256, b.content, b.store AS blob_store
+      FROM sub_accept a INDEXED BY sub_accept_mirror_parked
+        CROSS JOIN sub_queue q ON q.seq = a.seq
+        LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
+      WHERE a.mirror_state = 'parked' AND q.state = 'accepted' AND a.seq > ?1
+      ORDER BY a.seq LIMIT ?2`;
+    let cur = 0;
+    const rotate = parkedCount > MIRROR_UNPARK_CHECK;
+    if (rotate) {
+      const m = await this.db.prepare("SELECT v FROM sub_meta WHERE k = 'mirror_unpark_after'").first<{ v: string }>();
+      cur = Math.max(0, Number(m?.v ?? 0) || 0);
+    }
+    type ParkedRow = { seq: number; sha256: string; content: string | null; blob_store: string | null };
+    let prow: ParkedRow[];
+    try {
+      prow = (await this.db.prepare(parkedSql).bind(cur, MIRROR_UNPARK_CHECK).all<ParkedRow>()).results;
+      if (cur > 0 && prow.length === 0) {
+        cur = 0;
+        prow = (await this.db.prepare(parkedSql).bind(0, MIRROR_UNPARK_CHECK).all<ParkedRow>()).results;
+      }
+    } catch (e) {
+      if (/no such index: sub_accept_mirror_parked/i.test(String(e))) return 0;
+      throw e;
+    }
+    const nextCur = rotate && prow.length === MIRROR_UNPARK_CHECK ? Number(prow[prow.length - 1].seq) : 0;
+    if (!prow.length) return 0;
+    const { rows: checked, missing } = await this.fillBodies(prow.map((x) => ({ ...x, content: x.content ?? "" })));
+    const ready = checked.filter((x) => x.content !== "" && !missing.has(x.sha256)).map((x) => Number(x.seq));
+    const stmts: D1Stmt[] = [];
+    if (ready.length) {
+      stmts.push(this.db.prepare(
+        `UPDATE sub_accept
+         SET mirror_state = 'pending', mirror_park_reason = NULL, mirror_body_tries = 0, updated_at = ?2
+         WHERE seq IN (SELECT value FROM json_each(?1)) AND mirror_state = 'parked'
+           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted')
+           AND ${ACCEPT_NOT_KILLED}`,
+      ).bind(JSON.stringify(ready), now.toISOString()));
+    }
+    if (rotate) {
+      stmts.push(this.db.prepare(
+        `INSERT INTO sub_meta (k, v) SELECT 'mirror_unpark_after', ?1 WHERE ${ACCEPT_NOT_KILLED}
+         ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
+      ).bind(String(nextCur)));
+    }
+    if (!stmts.length) return 0;
+    const out = await this.db.batch(stmts);
+    const unparked = ready.length ? changes(out[0]) : 0;
+    if (unparked) console.log({ event: "accept_mirror_unparked", seqs: ready, updated: unparked });
+    return unparked;
+  }
+  /**
+   * The bulk mirror's work list (the queue's 'mirror_pending' action): receipts credited at acceptance whose
    * file is not on main yet, seq > after, ascending, at most `limit`, and no more bodies than maxBytes (at least one row):
    * each with its content (served as a claim's: the files' bucket for a body kept there; a body that cannot be served
-   * now leaves the page there, more: true, blocked: {seq, acceptance}, so the mirror never skips a row silently) and its
-   * signed receipt. Parked rows (mirror_state = 'parked') are never returned as pending and are counted in `parked`. Read
+   * now leaves the page there, more: true, blocked: {seq, acceptance, reason}, so the mirror never skips a row silently) and its
+   * signed receipt. Parked rows (mirror_state = 'parked') are never returned as pending and are counted in `parked`; when
+   * any exist, up to MIRROR_UNPARK_CHECK parked rows are re-checked per call through sub_accept_mirror_parked and
+   * automatically returned to pending once their bodies read cleanly again. Read
    * through the partial index sub_accept_mirror_pending (INDEXED BY: r2 review P2, never a walk of sub_accept by seq; the
    * queue's mirror_pending ensures it first, lib/acceptshadow.ts ensureAcceptSchema), as the OUTER loop: CROSS JOIN pins
    * the join order (r3 review P2: with a plain JOIN SQLite may start from sub_queue or sub_receipts, and INDEXED BY then
    * only forces the index for the inner lookups, a scan of every pending row per outer row).
    */
-  async mirrorPending(limit: number, after: number, maxBytes: number): Promise<{ more: boolean; files: { seq: number; path: string; sha256: string; gitBlob: string | null;
+  async mirrorPending(limit: number, after: number, maxBytes: number, now: Date = new Date()): Promise<{ more: boolean; files: { seq: number; path: string; sha256: string; gitBlob: string | null;
     content: string; acceptedAt: string; envCommit: string | null; acceptance: MirrorAcceptance; receipt: { record: string | null; sig: string | null; key_id: string | null } }[];
-    blocked?: { seq: number; acceptance: MirrorAcceptance }; parked: number }> {
+    blocked?: { seq: number; acceptance: MirrorAcceptance; reason: MissingBodyReason }; parked: number }> {
     await this.init();
-    const [r, pk] = await Promise.all([
-      this.db.prepare(
-        `SELECT a.seq, a.path, a.sha256, COALESCE(a.git_blob, r.git_blob) AS git_blob, a.env_commit, a.accepted_at, a.claim, a.hz_key_id, a.hz_seq, a.record, a.verdict_sig, a.key_id,
-           b.content, b.store AS blob_store, b.size
-         FROM sub_accept a INDEXED BY sub_accept_mirror_pending CROSS JOIN sub_queue q ON q.seq = a.seq CROSS JOIN sub_receipts r ON r.seq = a.seq
-           LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
-         WHERE a.mirror_state = 'pending' AND q.state = 'accepted' AND a.seq > ?2 ORDER BY a.seq LIMIT ?1`,
-      ).bind(limit + 1, after).all<{ seq: number; path: string; sha256: string; git_blob: string | null; env_commit: string | null; accepted_at: string;
-        claim: string | null; hz_key_id: string | null; hz_seq: number | null; record: string | null; verdict_sig: string | null; key_id: string | null; content: string | null; blob_store: string | null; size: number | null }>(),
+    type PendingRow = { seq: number; path: string; sha256: string; git_blob: string | null; env_commit: string | null; accepted_at: string;
+      claim: string | null; hz_key_id: string | null; hz_seq: number | null; record: string | null; verdict_sig: string | null; key_id: string | null; content: string | null; blob_store: string | null; size: number | null };
+    const queryPending = () => this.db.prepare(
+      `SELECT a.seq, a.path, a.sha256, COALESCE(a.git_blob, r.git_blob) AS git_blob, a.env_commit, a.accepted_at, a.claim, a.hz_key_id, a.hz_seq, a.record, a.verdict_sig, a.key_id,
+         b.content, b.store AS blob_store, b.size
+       FROM sub_accept a INDEXED BY sub_accept_mirror_pending CROSS JOIN sub_queue q ON q.seq = a.seq CROSS JOIN sub_receipts r ON r.seq = a.seq
+         LEFT JOIN sub_blobs b ON b.sha256 = a.sha256
+       WHERE a.mirror_state = 'pending' AND q.state = 'accepted' AND a.seq > ?2 ORDER BY a.seq LIMIT ?1`,
+    ).bind(limit + 1, after).all<PendingRow>();
+    let [r, pk] = await Promise.all([
+      queryPending(),
       this.db.prepare("SELECT COUNT(*) AS n FROM sub_accept WHERE mirror_state = 'parked'").first<{ n: number }>(),
     ]);
-    const parked = Number(pk?.n ?? 0);
+    let parked = Number(pk?.n ?? 0);
+    if (parked > 0) {
+      const unparked = await this.recheckParkedBodies(parked, now);
+      if (unparked > 0) {
+        parked = Math.max(0, parked - unparked);
+        r = await queryPending();
+      }
+    }
     let more = r.results.length > limit;
     const page: typeof r.results = [];
     let bytes = 0;
@@ -2755,12 +2885,16 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (page.length && bytes + n > maxBytes) { more = true; break; }
       page.push(x); bytes += n;
     }
-    const { rows, missing } = await this.fillBodies(page.map((x) => ({ ...x, content: x.content ?? "" })));
+    const { rows, missing, reasons } = await this.fillBodies(page.map((x) => ({ ...x, content: x.content ?? "" })));
     const files = [];
-    let blocked: { seq: number; acceptance: MirrorAcceptance } | undefined;
+    let blocked: { seq: number; acceptance: MirrorAcceptance; reason: MissingBodyReason } | undefined;
     for (const x of rows) {
       const acceptance: MirrorAcceptance = { seq: Number(x.seq), claim: x.claim, hzKeyId: x.hz_key_id, hzSeq: x.hz_seq, acceptedAt: x.accepted_at };
-      if (x.content === "" || missing.has(x.sha256)) { more = true; blocked = { seq: Number(x.seq), acceptance }; break; }   // (never past a row whose body is not served)
+      if (x.content === "" || missing.has(x.sha256)) {
+        more = true;
+        blocked = { seq: Number(x.seq), acceptance, reason: reasons.get(x.sha256) ?? "unavailable" };
+        break;
+      }   // (never past a row whose body is not served)
       files.push({ seq: Number(x.seq), path: x.path, sha256: x.sha256, gitBlob: x.git_blob, content: x.content, acceptedAt: x.accepted_at, envCommit: x.env_commit,
         acceptance, receipt: { record: x.record, sig: x.verdict_sig, key_id: x.key_id } });
     }

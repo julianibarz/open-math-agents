@@ -455,12 +455,12 @@ test("mirror_body_unreadable parks bad body after 3 tries, unblocks good rows, p
   const badCredit = () => JSON.stringify(db.prepare("SELECT q.credit, q.credit_due, a.credited_at, a.would_credit, a.would_credit_sans_ledger FROM sub_queue q JOIN sub_accept a USING (seq) WHERE q.seq = 11").get());
   const queueBefore = badSubQueue(), creditBefore = badCredit();
 
-  // mirror_pending is read-only: returns prefix [10] and blocked {seq: 11, acceptance}; after=10 returns empty with blocked.
+  // mirror_pending returns prefix [10] and blocked {seq: 11, acceptance, reason: "missing"}; after=10 returns empty with blocked.
   const [st0, p0] = await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 });
-  assert.deepEqual([st0, p0.more, p0.parked, p0.files.map(x => x.seq), p0.blocked], [200, true, 0, [10], { seq: 11, acceptance: id11 }]);
+  assert.deepEqual([st0, p0.more, p0.parked, p0.files.map(x => x.seq), p0.blocked], [200, true, 0, [10], { seq: 11, acceptance: id11, reason: "missing" }]);
   const [st1, p1] = await post({ action: "mirror_pending", oidc: "good", after: 10, limit: 10 });
-  assert.deepEqual([st1, p1.more, p1.parked, p1.files, p1.blocked], [200, true, 0, [], { seq: 11, acceptance: id11 }]);
-  assert.equal(db.prepare("SELECT mirror_body_tries FROM sub_accept WHERE seq = 11").get().mirror_body_tries, 0, "mirror_pending is read-only");
+  assert.deepEqual([st1, p1.more, p1.parked, p1.files, p1.blocked], [200, true, 0, [], { seq: 11, acceptance: id11, reason: "missing" }]);
+  assert.equal(db.prepare("SELECT mirror_body_tries FROM sub_accept WHERE seq = 11").get().mirror_body_tries, 0, "mirror_pending does not increment tries");
 
   // Auth, validation, kill switches, and identity checks match mirror_requeue.
   const req11 = { action: "mirror_body_unreadable", oidc: "good", seqs: [11], acceptances: [id11], park_after: 3 };
@@ -549,4 +549,128 @@ test("mirror_body_unreadable parks bad body after 3 tries, unblocks good rows, p
   assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [23], acceptances: [id23], park_after: null }), [200, { ok: true, tries: 3, parked: true }]);
   assert.equal((await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 }))[1].parked, 4);
   globalThis.__hold = undefined;
+});
+
+test("outages do not count tries; definitive missing/hash_mismatch park; auto-unpark restores cleanly; requeue resets tries; accept_summary reports parked", async t => {
+  const { BucketError, MirrorError } = await import("../lib/hfbucket.ts");
+  const { MIRROR_UNPARK_CHECK } = await import("../lib/submitstore.ts");
+  const { db, dbx } = await setup(); t.after(() => db.close());
+  // Controllable primary + mirror bucket behaviors keyed by sha256.
+  const primary = new Map(), mirror = new Map();
+  const makeBucket = (map, kind) => ({
+    put: async () => "created",
+    get: async (sha) => {
+      const v = map.get(sha);
+      if (v === undefined || v === null) return null;
+      if (v instanceof Error) throw v;
+      return v;
+    },
+  });
+  globalThis.__store = new D1SubmitStore(dbx, {
+    blobStore: { mode: "hf", bucket: makeBucket(primary, "hf"), mirror: { write: false, bucket: makeBucket(mirror, "r2") } },
+  });
+  await globalThis.__store.init();
+  const { POST } = await import("../app/api/queue/route.ts");
+  const post = async (b) => {
+    const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) }));
+    return [r.status, await r.json()];
+  };
+  globalThis.__acc = acc(dbx, { credit: true });
+  globalThis.__hold = undefined;
+  await post({ action: "mirror_pending", oidc: "good", limit: 1 });
+
+  const addHf = (seq, path, acceptedOffsetMs = 0) => {
+    const sha = String(seq).padStart(64, "0"), blob = String(seq).padStart(40, "0"), at = ISO(acceptedOffsetMs);
+    db.prepare("INSERT INTO sub_receipts VALUES (?, ?, 'alice', ?, ?, ?, 'sub1', 'd', 'p', 'h')").run(seq, ISO(-86_400_000 + seq), path, blob, sha);
+    db.prepare("INSERT INTO sub_queue (seq, submission, state, claim, claim_until, landed_at, credit, credit_due, updated_at) VALUES (?, 'sub1', 'accepted', ?, NULL, ?, 'ok', NULL, ?)")
+      .run(seq, `cHF00000${seq}`, at, at);
+    db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content, store) VALUES (?, ?, 32, '', 'hf')").run(sha, blob);
+    db.prepare(`INSERT INTO sub_accept (seq, claim, path, sha256, git_blob, env_commit, hz_key_id, hz_seq, key_id, sig_ok, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state, credited_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'prod-key', ?, 'prod-key', 1, ?, ?, 1, 1, 'pending', ?)`).run(seq, `cHF00000${seq}`, path, sha, blob, "e".repeat(40), 2000 + seq, at, at, at);
+    return { sha, id: { seq, claim: `cHF00000${seq}`, hzKeyId: "prod-key", hzSeq: 2000 + seq, acceptedAt: at } };
+  };
+
+  // 1. Bucket outage (503 / timeout): blocked.reason is "unavailable", mirror_body_unreadable does NOT count a try.
+  const r30 = addHf(30, "proofs/outage.lean", -3600_000);
+  primary.set(r30.sha, new BucketError("get", 503, "HTTP 503"));
+  mirror.set(r30.sha, null); // even if mirror lacks the key, primary 503 is an outage -> unavailable
+  const [, pOut1] = await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 });
+  assert.deepEqual(pOut1.blocked, { seq: 30, acceptance: r30.id, reason: "unavailable" });
+  // Direct call without reason (old client) and with reason: "unavailable" both leave tries at 0.
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [30], acceptances: [r30.id], park_after: 1 }), [200, { ok: true, tries: 0, parked: false }]);
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [30], acceptances: [r30.id], park_after: 1, reason: "unavailable" }), [200, { ok: true, tries: 0, parked: false }]);
+  assert.equal((await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [30], acceptances: [r30.id], reason: "bogus" }))[0], 400);
+  assert.deepEqual({ ...db.prepare("SELECT mirror_state, mirror_body_tries, mirror_park_reason FROM sub_accept WHERE seq = 30").get() },
+    { mirror_state: "pending", mirror_body_tries: 0, mirror_park_reason: null });
+
+  // Primary 404 + mirror timeout -> also "unavailable" (cannot prove absence across mirror).
+  primary.set(r30.sha, null);
+  mirror.set(r30.sha, new MirrorError("get", "timeout"));
+  const [, pOut2] = await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 });
+  assert.deepEqual(pOut2.blocked, { seq: 30, acceptance: r30.id, reason: "unavailable" });
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [30], acceptances: [r30.id], park_after: 1 }), [200, { ok: true, tries: 0, parked: false }]);
+  assert.equal(db.prepare("SELECT mirror_body_tries FROM sub_accept WHERE seq = 30").get().mirror_body_tries, 0);
+
+  // 2. Definitive missing (null in both primary and mirror): counts tries and parks.
+  mirror.set(r30.sha, null);
+  const [, pMiss] = await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 });
+  assert.deepEqual(pMiss.blocked, { seq: 30, acceptance: r30.id, reason: "missing" });
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [30], acceptances: [r30.id], park_after: 2, reason: "missing" }), [200, { ok: true, tries: 1, parked: false }]);
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [30], acceptances: [r30.id], park_after: 2, reason: "missing" }), [200, { ok: true, tries: 2, parked: true }]);
+
+  // 3. Hash mismatch on bytes read (with mirror missing): blocked.reason is "hash_mismatch", counts tries and parks.
+  const r31 = addHf(31, "proofs/corrupt.lean", -600_000);
+  primary.set(r31.sha, new BucketError("get", 200, "sha256 mismatch"));
+  mirror.set(r31.sha, null);
+  const [, pHash] = await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 });
+  assert.deepEqual(pHash.blocked, { seq: 31, acceptance: r31.id, reason: "hash_mismatch" });
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [31], acceptances: [r31.id], park_after: 2, reason: "hash_mismatch" }), [200, { ok: true, tries: 1, parked: false }]);
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [31], acceptances: [r31.id], park_after: 2, reason: "hash_mismatch" }), [200, { ok: true, tries: 2, parked: true }]);
+
+  // 4. accept_summary reports parked count (2) and oldest parked age (~3600s).
+  const [stSum, sum] = await post({ action: "accept_summary", oidc: "good" });
+  assert.equal(stSum, 200);
+  assert.equal(sum.mirror.parked, 2);
+  assert.ok(sum.mirror.oldestParkedS >= 3590 && sum.mirror.oldestParkedS <= 3660, `oldestParkedS=${sum.mirror.oldestParkedS}`);
+
+  // 5. Auto-unpark: once seq 30's body reads back cleanly, mirror_pending returns it to pending with tries=0, park_reason=NULL, credit untouched.
+  const q30Before = JSON.stringify(db.prepare("SELECT * FROM sub_queue WHERE seq = 30").get());
+  const c30Before = JSON.stringify(db.prepare("SELECT credited_at, would_credit, would_credit_sans_ledger FROM sub_accept WHERE seq = 30").get());
+  primary.set(r30.sha, "theorem r30 : True := trivial\n");
+  const [, pUnpark] = await post({ action: "mirror_pending", oidc: "good", after: 0, limit: 10 });
+  assert.deepEqual([pUnpark.parked, pUnpark.files.map(x => x.seq), pUnpark.blocked], [1, [30], undefined]);
+  assert.deepEqual({ ...db.prepare("SELECT mirror_state, mirror_body_tries, mirror_park_reason FROM sub_accept WHERE seq = 30").get() },
+    { mirror_state: "pending", mirror_body_tries: 0, mirror_park_reason: null });
+  assert.equal(JSON.stringify(db.prepare("SELECT * FROM sub_queue WHERE seq = 30").get()), q30Before, "auto-unpark never touches sub_queue");
+  assert.equal(JSON.stringify(db.prepare("SELECT credited_at, would_credit, would_credit_sans_ledger FROM sub_accept WHERE seq = 30").get()), c30Before, "auto-unpark never touches credit columns");
+
+  // 6. mirrorRequeue resets mirror_body_tries to 0 and mirror_park_reason to NULL.
+  const r32 = addHf(32, "proofs/requeue_tries.lean", -300_000);
+  primary.set(r32.sha, null);
+  mirror.set(r32.sha, null);
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [32], acceptances: [r32.id], park_after: 5, reason: "missing" }), [200, { ok: true, tries: 1, parked: false }]);
+  assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [32], acceptances: [r32.id], park_after: 5, reason: "missing" }), [200, { ok: true, tries: 2, parked: false }]);
+  db.prepare("UPDATE sub_accept SET mirror_park_reason = 'body_unreadable' WHERE seq = 32").run();
+  assert.deepEqual(await post({ action: "mirror_requeue", oidc: "good", seqs: [32], acceptances: [r32.id], reason: "basis changed: tools/lint.py" }), [200, { ok: true, updated: 1 }]);
+  assert.deepEqual({ ...db.prepare("SELECT mirror_state, mirror_body_tries, mirror_park_reason FROM sub_accept WHERE seq = 32").get() },
+    { mirror_state: null, mirror_body_tries: 0, mirror_park_reason: null });
+
+  // 7. Bounded rotation: with > MIRROR_UNPARK_CHECK parked rows, a restored row beyond the first batch still unparks on the next call.
+  const extra = [];
+  for (let i = 0; i < MIRROR_UNPARK_CHECK + 1; i++) {
+    const seq = 100 + i;
+    const row = addHf(seq, `proofs/rot${i}.lean`, -120_000);
+    primary.set(row.sha, null); mirror.set(row.sha, null);
+    assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [seq], acceptances: [row.id], park_after: 1, reason: "missing" }), [200, { ok: true, tries: 1, parked: true }]);
+    extra.push(row);
+  }
+  const last = extra.at(-1);
+  // Restore only the last parked row (past the first MIRROR_UNPARK_CHECK parked rows: seq 31 + 100..108).
+  primary.set(last.sha, "theorem rot_last : True := trivial\n");
+  const [, pRot1] = await post({ action: "mirror_pending", oidc: "good", after: 50, limit: 10 });
+  assert.equal(pRot1.files.length, 0, "first call checks only the first MIRROR_UNPARK_CHECK parked rows");
+  assert.equal(pRot1.parked, MIRROR_UNPARK_CHECK + 2);
+  const [, pRot2] = await post({ action: "mirror_pending", oidc: "good", after: 50, limit: 10 });
+  assert.deepEqual(pRot2.files.map(x => x.seq), [last.id.seq], "second call rotates and unparks the restored row");
+  assert.equal(pRot2.parked, MIRROR_UNPARK_CHECK + 1);
 });
