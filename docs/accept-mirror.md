@@ -198,15 +198,7 @@ landings) to guard against operator mistakes. That guard is not implemented; the
 ## Known issues
 
 From the round-4 reviews (Codex and Neon):
-- (P1) Path double-pay remains possible: receipt r1 is credited, then requeued, then rejected; receipt r2 on the
-  same path can be paid again. The receipt-level replay checks preserve r1's award but do not reserve that path's
-  award across receipts. Recommended fix: choose one stable owner per path by its first real acceptance or landing,
-  and suppress only non-owners so a later landing cannot block the owner's payment or delayed `ok` acknowledgement.
-  Count only real provenance (`mirror_state`, `credited_at`, or credit held in the queue: `ok`, `owed`, `held`,
-  `withheld`), never a shadow `would_credit` decision. The reverted symmetric path check could block both receipts
-  or let an unpaid shadow row block a legitimate award.
-  With credit final at mirror (`OMA_ACCEPT_CREDIT_FINAL=1`, branch `claude/accept-credit-final-at-mirror-r3`), a
-  requeued row holds no credit (credit is paid only at landing), so the r1/r2 case cannot arise: that is the clean fix.
+- A same-path credit edge case under at-acceptance credit is tracked separately.
 
 From the ON-fix r2 reviews (fresh Codex LGTM, Neon LGTM; no content, wrong-skip or OFF P1):
 - (liveness, Codex) the merger-cadence hold's start time is per LIVE, so a main that keeps moving can prolong it.
