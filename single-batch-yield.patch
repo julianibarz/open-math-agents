@@ -1,0 +1,95 @@
+diff --git a/tests/test_merger_batch_yield.sh b/tests/test_merger_batch_yield.sh
+new file mode 100755
+index 0000000..f8ca89f
+--- /dev/null
++++ b/tests/test_merger_batch_yield.sh
+@@ -0,0 +1,27 @@
++#!/usr/bin/env bash
++# merger_loop.sh site_hold_save: a verdict_one.sh hold for an older open batch (.github/merger-batch-yield) gets the
++# site hold's growing wait; other outcomes forget the wait. verdict_one.sh's hold block is read for its shape.
++set -euo pipefail
++here=$(cd "$(dirname "$0")/.." && pwd); fail=0; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
++eval "$(sed -n '/^site_hold_save() {/,/^}/p' "$here/tools/merger_loop.sh")"
++ROOT=$T/root; W=$T/w; mkdir -p "$ROOT" "$W"
++check() { eval "[[ $1 ]]" && echo "ok: $2" || { echo "FAIL: $2"; fail=1; }; }
++touch "$W/order_hold.flag"; echo 'held: older batch #4242 of another author has proofs/x.lean (filing order)' > "$W/log.txt"
++OMA_SITE_YIELD_RECHECK=600 OMA_SITE_YIELD_RECHECK_MAX=3600 site_hold_save 7 abc "$W"
++read -r p n t < "$ROOT/sitehold/abc"; now=$(date -u +%s)
++check "$p == 7 && $n == 1 && $t -ge $(( now + 590 )) && $t -le $(( now + 610 ))" "first batch hold waits 600 s"
++site_hold_save 7 abc "$W"; read -r p n t < "$ROOT/sitehold/abc"
++check "$n == 2 && $t -ge $(( now + 1190 ))" "second hold of the same head doubles"
++if grep -q 'held for an earlier site receipt' "$ROOT/vlog.txt"; then r=0; else r=1; fi; check "$r == 0" "logged"
++echo 'held: older batch of nobody' > "$W/log.txt"; site_hold_save 7 abc "$W"
++check "! -e $ROOT/sitehold/abc" "a hold line without a number is not a batch hold: wait forgotten"
++touch "$W/order_hold.flag"; echo 'held: site receipt 12 (t) has proofs/x.lean before this pull request' > "$W/log.txt"
++site_hold_save 8 def "$W"; check "-e $ROOT/sitehold/def" "site receipt holds unchanged"
++rm -f "$W/order_hold.flag"; site_hold_save 8 def "$W"; check "! -e $ROOT/sitehold/def" "no hold: wait forgotten"
++v=$here/tools/verdict_one.sh
++if grep -q 'base/.github/merger-batch-yield' "$v"; then r=0; else r=1; fi; check "$r == 0" "verdict_one reads the switch on main"
++blk=$(sed -n '/merger-batch-yield on main/,/batchyieldunknown/p' "$v")
++if grep -q 'one_file_batch_order' <<< "$blk"; then r=0; else r=1; fi; check "$r == 0" "the hold uses one_file_batch_order"
++if grep -q 'touch order_hold.flag; echo "\$BATCH_HOLD"; exit 0' <<< "$blk"; then r=0; else r=1; fi; check "$r == 0" "a hold exits 0 with order_hold.flag"
++if grep -q 'goes on' <<< "$blk"; then r=0; else r=1; fi; check "$r == 0" "unknown lists: goes on"
++exit $fail
+diff --git a/tools/merger_loop.sh b/tools/merger_loop.sh
+index 81ab868..d79ddc2 100644
+--- a/tools/merger_loop.sh
++++ b/tools/merger_loop.sh
+@@ -1390,7 +1390,8 @@ publish_pending() {  # the open pull requests, by problem id (their title), to t
+   echo "$(date -u +%H:%M:%S) pending: published $(jq -c '{items,prs}' <<< "$reply")" >> "$ROOT/merger_out.txt"
+ }
+ # site_hold_save <pr> <head> <worker dir>: after a worker, the wait before the site is asked again about a head that
+-# verdict_one.sh held for an earlier site receipt (or, live switch on, for no trusted answer): OMA_SITE_YIELD_RECHECK
++# verdict_one.sh held for an earlier site receipt (or, live switch on, for no trusted answer), or for an older open batch
++# of another author with its file (.github/merger-batch-yield): OMA_SITE_YIELD_RECHECK
+ # seconds (600) at the first hold, doubled at each hold of the same head up to OMA_SITE_YIELD_RECHECK_MAX (3600).
+ # Held because the site answered 429 (its rate limit: the answer is unknown, not a receipt): asked again in
+ # OMA_SITE_YIELD_BUSY_RECHECK seconds (60, plus up to 30 at random), and the count of holds does not grow.
+@@ -1405,7 +1406,7 @@ site_hold_save() {
+     mkdir -p "$ROOT/sitehold" && printf '%s %s %s\n' "$1" "$n" "$(( $(date -u +%s) + wait ))" > "$f.tmp" &&
+       mv -f "$f.tmp" "$f" || rm -f "$f.tmp"
+     echo "$(date -u +%H:%M:%S) #$1: the site answered 429 (rate limited), asked again in ${wait}s" >> "$ROOT/vlog.txt"
+-  elif [[ -e $3/order_hold.flag ]] && grep -q '^held: site receipt ' "$3/log.txt" 2>/dev/null; then
++  elif [[ -e $3/order_hold.flag ]] && grep -qE '^held: (site receipt|older batch #[0-9]+ of another author) ' "$3/log.txt" 2>/dev/null; then
+     [[ $base =~ ^[0-9]{1,5}$ ]] || base=600; [[ $max =~ ^[0-9]{1,6}$ ]] || max=3600
+     read -r p n t < "$f" 2>/dev/null && [[ $n =~ ^[1-9][0-9]{0,3}$ ]] || n=0
+     (( n < 1000 )) && n=$(( n + 1 ))
+diff --git a/tools/verdict_one.sh b/tools/verdict_one.sh
+index dc47b28..52b951f 100644
+--- a/tools/verdict_one.sh
++++ b/tools/verdict_one.sh
+@@ -2102,6 +2102,34 @@ case "$VERDICT" in
+         touch order_hold.flag; echo "$SITE_HOLD"; exit 0
+       fi
+     fi
++    # Filing order against older open "[batch]" pull requests (#220974; switch .github/merger-batch-yield on main: "on"
++    # holds, anything else or no file: off). The one-file-batch road above already asks one_file_batch_order; a single
++    # pull request did not, so a single opened after another author's batch could land the batch's file first. The same
++    # check, with its lists and no Git read: 1, an older batch of another author has this file: held, not rejected (no
++    # done mark, asked again with the site hold's growing wait, merger_loop.sh site_hold_save; once that batch lands the
++    # file is on main as usual, if it is rejected this pull request goes on). 2, the lists are not known now (none begun
++    # after this pull request yet, too old, a read failed): it goes on as before, so the switch never stops singles.
++    if [[ -z $ONE_FILE_BATCH && $FPATH == proofs/* || -z $ONE_FILE_BATCH && $FPATH == reductions/* ]] &&
++       [[ -r ${GITHUB_WORKSPACE:-.}/base/.github/merger-batch-yield ]] &&
++       read -r BATCH_YIELD < "${GITHUB_WORKSPACE:-.}/base/.github/merger-batch-yield" 2>/dev/null && [[ ${BATCH_YIELD%%[[:space:]]*} == on ]]; then
++      tick batchyield
++      BATCH_OLDER="" BATCH_RC=0
++      BATCH_OLDER=$(one_file_batch_order 2>/dev/null) || BATCH_RC=$?
++      if (( BATCH_RC == 1 )) && [[ $BATCH_OLDER =~ \#([1-9][0-9]{0,8}) ]]; then
++        BATCH_BY=${BASH_REMATCH[1]}
++        BATCH_HOLD="held: older batch #$BATCH_BY of another author has $FPATH (filing order)"
++        intake_live
++        declare -F site_receipt_comment_once >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/site_receipt.sh" 2>/dev/null || :
++        declare -F site_receipt_comment_once >/dev/null && site_receipt_comment_once "$PR" "Waiting: the older pull request #$BATCH_BY of another author, a batch, has \`$FPATH\` too and was opened first. It goes first: once it lands, this file is on main and this pull request cannot merge; if it is rejected, this pull request is merged in its turn. Nothing to do for now; this is said once." batchyield || :
++        if [[ -n ${OMA_ORDER_TICKET:-} ]]; then
++          { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
++        fi
++        touch order_hold.flag; echo "$BATCH_HOLD"; exit 0
++      elif (( BATCH_RC != 0 )); then
++        tick batchyieldunknown
++        echo "filing order against older batches not known (${BATCH_OLDER:-no answer}): goes on"
++      fi
++    fi
+     # A review that leaves without a decision after its path is known keeps its file turn (tools/merger_turn.py
+     # writer), so no younger review of the same path passes it before its retry settles (finish_ordered_review).
+     save_writer_turn() {

@@ -7,3 +7,5 @@ prereq-reuse-fixes.patch (round 2): on top of batch-idle-2 (commit f9901896fc2f,
 prereq-reuse-fixes-on-main.patch: the same fixes on main 28d9648 alone (commit 23b1e2e60aea), for testing without parts 1 and 2. sha256 ddba8df4e8ad60157e456b83dc513121c3ad0de17df49c2984601fd1d2a24d8e. prereq-reuse-fixes.patch still applies on top of parts 1 + 2 (v2).
 
 batch-check-first-1103Z.tsv: refresh for .github/batch-check-first.tsv from the 25 Dec 11:03Z recount, format <number>TAB<head sha>; 1,633 rows (open singles, oldest first, one per file, file not on main 937e138bd6c8, statement or parent step on main; 67 more skipped: no readable head). sha256 3a3d34dec032f588431919d7fad92300ce27c1f138ff18c8f3138f167e951641
+
+single-batch-yield.patch (git apply on main 9f99f6f60523): single PRs hold for an older open [batch] of another author with the same file (#220974), switch .github/merger-batch-yield ("on"), off by default. sha256 ede2047a942ac9e968575a144618f120cbd62c489483068be45fda6fbdc1a3f8
