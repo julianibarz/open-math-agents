@@ -62,6 +62,11 @@ Before enabling credit or the mirror:
 - Deploy `laneAdmit` and the r7 `main_sync_hist` resets.
 - Verify there are **0 pre-laneAdmit `mirror_pending` rows**; deploying admission does not revalidate old accepts.
 - Never roll the Worker back to a pre-laneAdmit site while credit/lane keys are enabled.
+- `SITE_ACCEPT_MIRROR` must be `1` whenever `OMA_ACCEPT_CREDIT` is `1`. A row credited at acceptance is paid once the
+  mirror lands it or once its catalogue is confirmed. With credit on and the mirror off, accepted rows hold their paths
+  and can stay unpaid. Turn the mirror on with credit (or before it) and off only after credit is off and no row is
+  pending. `/api/ledger-status` shows `mirror_lag` and warns `mirror_lagging` when credit is on and a row has waited
+  for its mirror more than 6 h (`MIRROR_LAG_WARN_MS`).
 - Keep `main` protected. For any force-push, rewrite or rollback, set `OMA_ACCEPT_KILL=1`, reconcile pending rows
   whose signed `env_commit` left main, and only then re-enable acceptance/mirroring. History resets alone do not
   reconcile already accepted rows.

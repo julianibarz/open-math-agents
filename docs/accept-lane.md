@@ -61,6 +61,11 @@ when the index first and last held it, and the facts below) and `main_files`:
   per row and on every LIVE it plans against, `git diff-tree --no-renames --quiet <receipt env_commit> LIVE --
   <catalogue_files path>` (and the proof rules + prereqs), holding the row pending on a difference or a read error;
   (2) credit is final only at mirror time (or acceptance is ordered after catalogue publication).
+- `SITE_ACCEPT_MIRROR` must be `1` whenever `OMA_ACCEPT_CREDIT` is `1`. A row credited at acceptance is paid once the
+  mirror lands it or once its catalogue is confirmed. With credit on and the mirror off, accepted rows hold their paths
+  and can stay unpaid. Turn the mirror on with credit (or before it) and off only after credit is off and no row is
+  pending. `/api/ledger-status` shows `mirror_lag` and warns `mirror_lagging` when credit is on and a row has waited
+  for its mirror more than 6 h (`MIRROR_LAG_WARN_MS`).
 - The GitHub lanes' accepts (OIDC) are unchanged: their `admit` and `envOnMain` are still taken as sent.
 
 ## Modes

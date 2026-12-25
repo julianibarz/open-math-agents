@@ -54,6 +54,9 @@ const MIRROR_ACCEPTANCES = `SELECT a.seq FROM json_each(?1) mi CROSS JOIN sub_ac
  * ids (main_sync_hist.catalogue) are the env_commit's, both recorded. A catalogue change made before the acceptance is
  * then in that commit (main only moves forward), so the row stays unconfirmed: never credited, its mirror held too
  * (tools/accept_mirror.sh basis check); the accept audit and the site decide it. SQL; `seq` the receipt's seq.
+ * After a requeue and a re-accept, landed_at keeps the FIRST acceptance (A0): the observation must also follow the row's
+ * latest acceptance write (sub_accept.updated_at, set by every accept), so an observation older than the new acceptance
+ * never confirms it.
  */
 export const MAIN_CONFIRM_SKEW_S = 120;
 // A row the mirror landed (mirror_state 'done', mirror_sha set) counts as confirmed: the mirror re-checks the problem's
@@ -68,7 +71,8 @@ export const ACCEPT_CATALOGUE_CONFIRMED = (seq: string) => `(EXISTS (SELECT 1 FR
     JOIN sub_queue qc ON qc.seq = ${seq}
   WHERE ms.k = 1 AND ms.commit_sha != '' AND ms.pending IS NULL AND ms.observed_at IS NOT NULL
     AND COALESCE(NULLIF(ms.obs_commit, ''), ms.commit_sha) = ms.commit_sha
-    AND qc.landed_at IS NOT NULL AND julianday(ms.observed_at) >= julianday(qc.landed_at) + ${MAIN_CONFIRM_SKEW_S} / 86400.0
+    AND qc.landed_at IS NOT NULL
+    AND julianday(ms.observed_at) >= MAX(julianday(qc.landed_at), COALESCE(julianday(acc.updated_at), julianday(qc.landed_at))) + ${MAIN_CONFIRM_SKEW_S} / 86400.0
     AND hc.catalogue IS NOT NULL AND he.catalogue IS NOT NULL AND hc.catalogue = he.catalogue))`;
 export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS sub_receipts (seq INTEGER PRIMARY KEY, received_at TEXT NOT NULL, handle TEXT NOT NULL, path TEXT NOT NULL,

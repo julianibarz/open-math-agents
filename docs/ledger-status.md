@@ -41,6 +41,7 @@ contract-11`), any other value `"other"`. Every time (`ledger.*_at`, `main.synce
 | `would_credit_last_hour` | `sub_accept` by `accepted_at` (index `sub_accept_at`), `sub_accept_alert` (index `sub_accept_alert_at`) | `{since, accepted, would_credit, credited, would_double_credit_alerts}`: rows accepted in the last hour, those with `would_credit = 1`, those credited at acceptance (`mirror_state` set), and the hour's `would_double_credit` alerts (`null` if unreadable) |
 | `sender` | `sub_meta` `sender_status` | the sender's snapshot, allowlisted fields only (below); `null`: none |
 | `credit_check` | `sub_meta` `credit_check_last` | the last credit check, allowlisted fields only (below); `null`: none |
+| `mirror_lag` | `sub_accept` pending its mirror (index `sub_accept_mirror_pending`) | `{pending, oldest_pending_at, warning}`: rows pending the accept mirror, the oldest one's latest acceptance write, and `warning: "mirror_lagging"` when `OMA_ACCEPT_CREDIT` is on and that row has waited more than 6 h (is `SITE_ACCEPT_MIRROR` 1 and the mirror job running?); `null` if unreadable |
 | `main` | `main_sync` (k = 1, the same read as `ledger`) | `{commit, synced_at, observed_at, loading, usable}`; `usable`: complete, observed within 30 min |
 
 ### `ledger_known`

@@ -116,7 +116,7 @@ test("tables present: every field", async () => {
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("cache-control"), "public, max-age=30");
   assert.ok(Math.abs(Date.parse(body.now) - Date.now()) < 60_000);
-  assert.deepEqual(Object.keys(body), ["now", "worker", "ledger", "ledger_known", "switches", "would_credit_last_hour", "sender", "credit_check", "main"]);
+  assert.deepEqual(Object.keys(body), ["now", "worker", "ledger", "ledger_known", "switches", "would_credit_last_hour", "sender", "credit_check", "main", "mirror_lag"]);
   assert.deepEqual(body.worker, { contract: PR_LEDGER_CONTRACT, version_id: "0f1e2d3c-aaaa-bbbb-cccc-1234567890ab" });
   assert.deepEqual(body.ledger, { epoch: 1766200000000, gen: 7, done_gen: 7, c12_gen: 7, seeded: true, next_part: null, gen_parts: 3, gen_seed: 1,
     gen_base: null, from_at: ISO(-7 * 86_400_000), through_at: ISO(-60_000), invalid_reason: null, invalid_at: null, updated_at: ISO(-30_000),
@@ -133,6 +133,7 @@ test("tables present: every field", async () => {
   const { bad: _bad, ...checkShown } = CHECK;
   assert.deepEqual(body.credit_check, checkShown);
   assert.deepEqual(body.main, { commit: "a".repeat(40), synced_at: ISO(-120_000), observed_at: ISO(-60_000), loading: false, usable: true });
+  assert.deepEqual(body.mirror_lag, { pending: 0, oldest_pending_at: null, warning: null });
   // (point SELECTs only, a few)
   assert.ok(SENT.length <= 9, SENT.join("\n"));
   for (const s of SENT) assert.match(s, /^\s*SELECT\b/i, s);
@@ -212,7 +213,7 @@ test("fail closed: each read error makes its part null; ledger_known unreadable;
       assert.deepEqual({ ...b, now: null }, { now: null, worker: { contract: PR_LEDGER_CONTRACT, version_id: null }, ledger: null,
         ledger_known: { known: false, reason: "unreadable", receipts_from: null, receipts_through: null },
         switches: { accept_shadow: true, accept_credit: false, accept_kill_env: false, kill: null, path_reserve: { required: true, active: true, unmirrored: true } },
-        would_credit_last_hour: null, sender: null, credit_check: null, main: null });
+        would_credit_last_hour: null, sender: null, credit_check: null, main: null, mirror_lag: null });
     }],
   ];
   for (const [re, check] of cases) {
@@ -261,7 +262,7 @@ test("no D1 binding: every D1 part null; the switches still answer", async () =>
   assert.deepEqual({ ...body, now: null }, { now: null, worker: { contract: PR_LEDGER_CONTRACT, version_id: null }, ledger: null,
     ledger_known: { known: false, reason: "unreadable", receipts_from: null, receipts_through: null },
     switches: { accept_shadow: true, accept_credit: true, accept_kill_env: true, kill: null, path_reserve: null },
-    would_credit_last_hour: null, sender: null, credit_check: null, main: null });
+    would_credit_last_hour: null, sender: null, credit_check: null, main: null, mirror_lag: null });
 });
 
 test("no secret in the answer: no env value, lease, claim, sync id, op, kill detail or unknown head column", async () => {
@@ -460,4 +461,17 @@ test("GET only: the route exports GET (and its dynamic flag), no other method", 
   assert.deepEqual(Object.keys(route).sort(), ["GET", "dynamic"]);
   assert.equal(route.dynamic, "force-dynamic");
   for (const m of ["POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]) assert.equal(route[m], undefined);
+});
+
+test("mirror_lag: credit on and a row pending its mirror for more than 6 h warns mirror_lagging; credit off or a fresh row does not", async () => {
+  const { db, dbx } = await fullDb();   // (row 15: mirror pending, accepted 3 h ago)
+  globalThis.__env = env(dbx, { OMA_ACCEPT_CREDIT: "1" });
+  let b = (await get()).body;
+  assert.deepEqual(b.mirror_lag, { pending: 1, oldest_pending_at: ISO(-3 * 3600_000), warning: null });
+  db.prepare("UPDATE sub_accept SET updated_at = ? WHERE seq = 15").run(ISO(-7 * 3600_000));
+  b = (await get()).body;
+  assert.deepEqual(b.mirror_lag, { pending: 1, oldest_pending_at: ISO(-7 * 3600_000), warning: "mirror_lagging" });
+  globalThis.__env = env(dbx, { OMA_ACCEPT_CREDIT: "0" });
+  b = (await get()).body;
+  assert.equal(b.mirror_lag.warning, null);
 });

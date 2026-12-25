@@ -1565,3 +1565,31 @@ test('a mirrored row counts as catalogue-confirmed: paid once even when the conf
   assert.equal(await t.store.credit([{ seq: 800, credit: 'ok' }], NOW), 1);
   assert.deepEqual(await t.store.owed(NOW, 10, true), [], 'paid once: never offered again');
 });
+
+test('a re-accepted row is confirmed only by a main observation after its NEW acceptance (landed_at keeps the first one)', async () => {
+  const t = await requeueFixture('owed', 1);
+  // the first acceptance was 3 h ago (landed_at and accepted_at keep it across a requeue)
+  const first = ISO(-3 * 3600_000);
+  t.db.prepare('UPDATE sub_queue SET landed_at = ? WHERE seq = 800').run(first);
+  t.db.prepare('UPDATE sub_accept SET accepted_at = ?, updated_at = ? WHERE seq = 800').run(first, first);
+  const ids = (await t.store.mirrorPending(10, 0, 1000)).files.map(x => x.acceptance);
+  assert.equal(await t.store.mirrorRequeue(ids, 'already_proved:first', NOW), 1);
+  const claimB = 'c20261220000000abcd';
+  t.db.prepare("UPDATE sub_queue SET state = 'claimed', claim = ?, claim_until = ?, attempts = 1").run(claimB, ISO(3600_000));
+  const files = [{ ...t.f, receipt: await receiptFor(t.k, t.f, { seq: 1713, client_batch_id: `${claimB}-p1` }) }];
+  assert.equal((await acceptShadow(t.dbx, claimB, parseAcceptFiles(files), NOW, t.deps))[0].credited, true);
+  // (A0's accept keeps landed_at across a re-accept: COALESCE(landed_at, now); set here as it will be once A0 is merged)
+  t.db.prepare('UPDATE sub_queue SET landed_at = ? WHERE seq = 800').run(first);
+  const env = t.db.prepare('SELECT env_commit FROM sub_accept WHERE seq = 800').get().env_commit;
+  t.db.prepare('INSERT OR REPLACE INTO main_sync_hist (commit_sha, first_at, last_at, catalogue) VALUES (?, ?, ?, ?)')
+    .run(env, first, first, 'content/proposals=' + '1'.repeat(40) + ';content/physics/problems=-');
+  const observe = (at) => t.db.prepare('UPDATE main_sync SET commit_sha = ?, obs_commit = ?, pending = NULL, observed_at = ? WHERE k = 1').run(env, env, at);
+  // observed 1 h after the FIRST acceptance, 2 h before the new one: not a confirmation of the new acceptance
+  observe(ISO(-2 * 3600_000));
+  assert.equal((await t.store.acceptedReceipt(800)).catalogueConfirmed, false);
+  assert.deepEqual(await t.store.owed(NOW, 10, true), []);
+  // observed after the new acceptance (by more than the skew): confirmed, offered once
+  observe(ISO(3600_000));
+  assert.equal((await t.store.acceptedReceipt(800)).catalogueConfirmed, true);
+  assert.deepEqual((await t.store.owed(NOW, 10, true)).map(x => x.seq), [800]);
+});
