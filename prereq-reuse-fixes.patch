@@ -1,29 +1,51 @@
-From f0c8195c5e217538b23bc3c3dc4f3e248a729ef0 Mon Sep 17 00:00:00 2001
+From f9901896fc2fda9d6c284196bb30d9232dd21d2e Mon Sep 17 00:00:00 2001
 From: claude <noreply@anthropic.com>
-Date: Fri, 25 Dec 2026 06:17:21 +0000
+Date: Fri, 25 Dec 2026 06:27:48 +0000
 Subject: [PATCH] prerequisite reuse: fixes before it is switched on (reuse
  stays off by default)
 
 - batch-pr.yml: a step shows checks that disagreed with reuse and in full
   (the store's stop file) as a warning, as batch-check.yml does.
+- batch-check.yml: its own switch, OMA_PREREQ_REUSE_CHECKS (its managed retries
+  and re-checks run in the same rounds); OMA_PREREQ_REUSE is the [batch] lanes'.
 - batch_check.sh: a full check after a rejection with reuse always has
-  check.sh's own 3,060 s (REUSE_FULL_MIN); once (one pull request, the
-  merger's retries) reuses nothing.
-- prereq_store.py: a free-disk floor (OMA_PREREQ_FREE_GB, 8): below it no build
-  or assembly and the store is pruned to half; assemble() replaces a template
-  file instead of writing through its hard link.
+  check.sh's own 3,060 s (REUSE_FULL_MIN); a later one's "no verdict (exit 75)"
+  is retried alone, as a time limit; once (one pull request) reuses nothing.
+- prereq_store.py: a free-disk floor (OMA_PREREQ_FREE_GB, 8), looked at before
+  the overlay and each build: below it nothing is built and the store goes; a
+  full disk (ENOSPC) empties it too; assemble() replaces a template file
+  instead of writing through its hard link.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_011eLtqdUjtLLUuJ5jFNEC78
 ---
- .github/workflows/batch-pr.yml | 11 +++++++++++
- docs/prereq-reuse.md           | 11 +++++++----
- tests/test_prereq_reuse.py     | 28 ++++++++++++++++++++++++++++
- tools/batch_check.sh           |  7 +++++--
- tools/prereq_store.py          | 17 +++++++++++++++--
- 5 files changed, 66 insertions(+), 8 deletions(-)
- mode change 100755 => 100644 tools/batch_check.sh
+ .github/workflows/batch-check.yml |  7 +++--
+ .github/workflows/batch-pr.yml    | 11 +++++++
+ docs/prereq-reuse.md              | 20 ++++++++-----
+ tests/test_prereq_reuse.py        | 50 ++++++++++++++++++++++++++++++-
+ tools/batch_check.sh              | 13 ++++++--
+ tools/batch_check_yml.py          |  7 +++--
+ tools/prereq_store.py             | 30 +++++++++++++++++--
+ 7 files changed, 119 insertions(+), 19 deletions(-)
 
+diff --git a/.github/workflows/batch-check.yml b/.github/workflows/batch-check.yml
+index 5c1d1fa..c6137fe 100644
+--- a/.github/workflows/batch-check.yml
++++ b/.github/workflows/batch-check.yml
+@@ -247,9 +247,10 @@ jobs:
+           BATCH_HF_MODE: ${{ vars.BATCH_HF_MODE || 'off' }}
+           BATCH_HF_RECEIPT: ${{ vars.BATCH_HF_RECEIPT || '' }}
+           BATCH_REMOTE: ${{ vars.BATCH_REMOTE || '0' }}
+-          # OMA_PREREQ_REUSE=1 (repository variable; off by default): compiled prerequisites are reused between this
+-          # runner's checks (docs/prereq-reuse.md)
+-          OMA_PREREQ_REUSE: ${{ vars.OMA_PREREQ_REUSE || '0' }}
++          # OMA_PREREQ_REUSE_CHECKS=1 (repository variable; off by default): compiled prerequisites are reused between this
++          # runner's checks (docs/prereq-reuse.md). Its own variable, not the [batch] lanes' OMA_PREREQ_REUSE: these
++          # shards' managed retries and re-checks run in the same rounds, so reuse here is turned on separately
++          OMA_PREREQ_REUSE: ${{ vars.OMA_PREREQ_REUSE_CHECKS || '0' }}
+           OMA_PREREQ_AUDIT: ${{ vars.OMA_PREREQ_AUDIT || '5' }}
+           OMA_PREREQ_STORE: /mnt/oma/prereqs
+           LEANFAST_URL: ${{ vars.LEANFAST_BATCHCHECK_URL || vars.LEANFAST_URL || '' }}
 diff --git a/.github/workflows/batch-pr.yml b/.github/workflows/batch-pr.yml
 index 5026cab..276d4cf 100644
 --- a/.github/workflows/batch-pr.yml
@@ -47,17 +69,29 @@ index 5026cab..276d4cf 100644
          # (SITE_AX_LANE: a run that was cancelled or killed: its stop, if it met one, goes to main, then its hold is taken
          # away. Nothing to do after a lane that ended by itself)
 diff --git a/docs/prereq-reuse.md b/docs/prereq-reuse.md
-index a3b7b42..bf1ee08 100644
+index a3b7b42..60cbf7d 100644
 --- a/docs/prereq-reuse.md
 +++ b/docs/prereq-reuse.md
-@@ -35,16 +35,18 @@ needs it. The shards of `batch-check.yml` have no such list and store every modu
+@@ -1,7 +1,8 @@
+ # Reusing compiled prerequisites between checks
+ 
+-Off by default. Repository variable `OMA_PREREQ_REUSE=1` turns it on for the checks that run on GitHub runners
+-(`batch-check.yml`, `batch-pr.yml`), from each job's next start. Empty or `0`: every check is made as before.
++Off by default. Repository variable `OMA_PREREQ_REUSE=1` turns it on for the [batch] lanes' checks on GitHub runners
++(`batch-pr.yml`), and `OMA_PREREQ_REUSE_CHECKS=1` for `batch-check.yml`'s (its managed retries and re-checks run in the
++same rounds, so it is turned on separately), from each job's next start. Empty or `0`: every check is made as before.
+ 
+ ## What it does
+ 
+@@ -35,16 +36,19 @@ needs it. The shards of `batch-check.yml` have no such list and store every modu
  ## What reuse cannot do to a verdict
  
  - **A wrong rejection.** Whatever is not accepted with reuse is checked again in full, and the full verdict is given.
 -  If the first check took over 14 minutes, there may be
 -  no time for a second one: the file then gets no verdict and is checked in full next time.
 +  That full check always has at least `tools/check.sh`'s own time (60 + 1200 + 1800 s): if the first check took over
-+  340 s, there is no time for it, and the file gets no verdict and is checked in full next time.
++  340 s, there is no time for it, and the file gets no verdict and is checked in full next time (in `batch-check.yml`,
++  at once, alone, as after a time limit).
  - **A wrong acceptance.** 5% of the checks that reuse something (`OMA_PREREQ_AUDIT`, percent) are also made in full. The
    full check runs first and its verdict is the one given. Set the repository variable `OMA_PREREQ_AUDIT`
    to `100` to require a full check for every reuse candidate. The comparison runs in a separate directory.
@@ -73,19 +107,25 @@ index a3b7b42..bf1ee08 100644
  - Time limits, memory kills and faults count as no answer, not as a disagreement.
  
  ## Logs
-@@ -64,6 +66,7 @@ check reuse: none: {"modules": 1, "reused": 0, "built": 0, "why": "too few files
+@@ -60,10 +64,12 @@ check reuse: none: {"modules": 1, "reused": 0, "built": 0, "why": "too few files
+ 
+ | Variable | Default | |
+ |---|---|---|
+-| `OMA_PREREQ_REUSE` | `0` | `1`: on |
++| `OMA_PREREQ_REUSE` | `0` | `1`: on for `batch-pr.yml` |
++| `OMA_PREREQ_REUSE_CHECKS` | `0` | `1`: on for `batch-check.yml` |
  | `OMA_PREREQ_AUDIT` | `5` | percent of the checks with reuse that are also made in full |
  | `OMA_PREREQ_FILL` | `200` | seconds one check may spend on what the store lacks, taken off the check's own limit |
  | `OMA_PREREQ_STORE` | `/mnt/oma/prereqs` in the workflows | the store; 4 GiB, least recently used modules go first |
-+| `OMA_PREREQ_FREE_GB` | `8` | free space the store's disk must keep: below it nothing is built or assembled (the check is made without reuse) and the store is pruned to half |
++| `OMA_PREREQ_FREE_GB` | `8` | free space the store's disk must keep, looked at before each build: below it nothing is built or assembled (the check is made without reuse) and the whole store goes |
  
  ## Not covered
  
 diff --git a/tests/test_prereq_reuse.py b/tests/test_prereq_reuse.py
-index f9fc45d..7d5687c 100644
+index f9fc45d..8f40964 100644
 --- a/tests/test_prereq_reuse.py
 +++ b/tests/test_prereq_reuse.py
-@@ -338,6 +338,26 @@ class Store(Base):
+@@ -338,6 +338,31 @@ class Store(Base):
          self.assertEqual([r["reused"] + r["built"] for r in results], [3] * 4)
          self.assertEqual(sum(r["built"] for r in results), 3)
  
@@ -101,6 +141,11 @@ index f9fc45d..7d5687c 100644
 +        self.assertEqual((target / "lib/lean/Base.olean").read_text(), "new")
 +        self.assertEqual(template.read_text(), before)
 +
++    def test_batch_check_has_its_own_switch(self):
++        yml = (REPO / ".github/workflows/batch-check.yml").read_text()
++        self.assertIn("OMA_PREREQ_REUSE: ${{ vars.OMA_PREREQ_REUSE_CHECKS || '0' }}", yml)
++        self.assertNotIn("vars.OMA_PREREQ_REUSE ||", yml)
++
 +    def test_a_disk_short_of_space_builds_nothing(self):
 +        self.filled()
 +        self.env = {**self.env, "OMA_PREREQ_FREE_GB": "100000000"}
@@ -112,7 +157,7 @@ index f9fc45d..7d5687c 100644
      def test_the_least_recently_used_modules_go_first(self):
          self.filled()
          store = prereq_store.Store(self.store, None, self.fc, [], 0)
-@@ -436,6 +456,14 @@ class Policy(unittest.TestCase):
+@@ -436,6 +461,28 @@ class Policy(unittest.TestCase):
          self.assertEqual(got, "R fault:checker produced no verdict (exit 75) times of R")
          self.assertEqual(self.check("rejected|does not compile|2000"), "F accepted:ok times of F")
  
@@ -124,13 +169,35 @@ index f9fc45d..7d5687c 100644
 +        self.check("rejected|does not compile|330")
 +        self.assertEqual(len(self.limits), 2); self.assertGreaterEqual(self.limits[1], 3060)
 +
++    def test_a_rejection_too_late_for_a_full_check_is_retried_alone(self):
++        # (25 Dec) its "no verdict (exit 75)" counts as a limit for batch-check.yml's retry alone; another exit 75 not
++        script = r'''
++source <(sed '/^case "\$CMD" in/,$d' "$REPO/tools/batch_check.sh")
++W="$T/n"; mkdir -p "$W"; echo '{"verdict":"fault","reason":"checker produced no verdict (exit 75)"}' > "$W/verdict.json"
++needs_solo_retry "$W" 0 && echo plain-retried || echo plain-kept
++echo 'rejected after 400 s, to be checked again in full' > "$W/reuse.note"
++needs_solo_retry "$W" 0 && echo late-retried || echo late-kept
++'''
++        out = subprocess.run(["bash", "-c", script], env={**os.environ, "REPO": str(REPO), "T": str(self.t),
++                                                          "BC": str(self.t / "bc"), "WS": str(self.t)},
++                             stdout=subprocess.PIPE, text=True).stdout.split()
++        self.assertEqual(out, ["plain-kept", "late-retried"])
++
      def test_a_late_time_limit_keeps_its_own_words(self):
          self.assertEqual(self.check("rejected|timeout: over 30 minutes|2000"),
                           "R rejected:timeout: over 30 minutes times of R")
+@@ -524,7 +571,8 @@ class Harness(unittest.TestCase):
+     def test_the_lanes_share_one_store_and_show_what_was_reused(self):
+         for name in (".github/workflows/batch-check.yml", ".github/workflows/batch-pr.yml"):
+             text = (REPO / name).read_text()
+-            self.assertIn("OMA_PREREQ_REUSE: ${{ vars.OMA_PREREQ_REUSE || '0' }}", text)
++            self.assertIn("OMA_PREREQ_REUSE: ${{ vars.OMA_PREREQ_REUSE || '0' }}" if name.endswith("batch-pr.yml") else
++                          "OMA_PREREQ_REUSE: ${{ vars.OMA_PREREQ_REUSE_CHECKS || '0' }}", text)
+             self.assertIn("OMA_PREREQ_AUDIT: ${{ vars.OMA_PREREQ_AUDIT || '5' }}", text)
+             self.assertIn("OMA_PREREQ_STORE: /mnt/oma/prereqs", text)
+         for name in ("batch_pr.sh", "site_batch.sh"):
 diff --git a/tools/batch_check.sh b/tools/batch_check.sh
-old mode 100755
-new mode 100644
-index fb03d9b..f05418c
+index fb03d9b..d675ccf 100755
 --- a/tools/batch_check.sh
 +++ b/tools/batch_check.sh
 @@ -357,6 +357,7 @@ sandbox() {  # $1 work dir, $2 require-cap: only inside a memory cap
@@ -152,7 +219,26 @@ index fb03d9b..f05418c
      local unsettled=0; ! reuse_unsettled "$W" || unsettled=1
      LEAN_LIMIT=$(( REUSE_LIMIT - spent )) lean_check "$@"
      full=$(reuse_verdict "$W")
-@@ -2036,7 +2039,7 @@ once() {  # $1 PR
+@@ -716,13 +719,17 @@ PY
+ # Retry explicit resource failures alone, or ambiguous failures when another
+ # check could have competed for the runner.
+ needs_solo_retry() {  # $1 work dir, $2 whether another check overlapped
++  # (a rejection with reuse too late for a full check, reuse_check: its "no verdict (exit 75)" is the limit's, retried
++  # alone, without reuse, as a time limit is)
++  local late=0; grep -qs 'to be checked again in full' "$1/reuse.note" && late=1
+   python3 -I -c 'import json,sys
+ try: d = json.load(open(sys.argv[1]))
+ except Exception: sys.exit(1)
+ r = d.get("reason") or ""
+ resource = r.startswith(("timeout:", "checker produced no verdict: out of memory", "checker infrastructure:")) or (r.startswith("does not compile (exit ") and r.endswith(": killed)"))
++resource = resource or (sys.argv[3] == "1" and r == "checker produced no verdict (exit 75)")
+ ambiguous = r.startswith(("does not compile", "compiler reported errors", "checker produced no verdict", "could not build"))
+-sys.exit(0 if d.get("verdict") in ("rejected", "fault") and (resource or (sys.argv[2] == "1" and ambiguous)) else 1)' "$1/verdict.json" "$2"
++sys.exit(0 if d.get("verdict") in ("rejected", "fault") and (resource or (sys.argv[2] == "1" and ambiguous)) else 1)' "$1/verdict.json" "$2" "$late"
+ }
+ 
+ # CHECK_MEM_ALONE (default 13G): the memory cap of a check the runner runs alone (a second try, alone), where
+@@ -2036,7 +2043,7 @@ once() {  # $1 PR
      hf_route "$BC/w0" "$P" "$H" "$M" single 0 || hf_rc=$?
      case $hf_rc in
        0) : ;;
@@ -161,22 +247,48 @@ index fb03d9b..f05418c
        *) echo "#$P: HF review pending" >&2; return 75 ;;
      esac
    fi
+diff --git a/tools/batch_check_yml.py b/tools/batch_check_yml.py
+index 4897138..bcb3ca3 100644
+--- a/tools/batch_check_yml.py
++++ b/tools/batch_check_yml.py
+@@ -276,9 +276,10 @@ START = f"""\
+           BATCH_HF_MODE: ${{{{ vars.BATCH_HF_MODE || 'off' }}}}
+           BATCH_HF_RECEIPT: ${{{{ vars.BATCH_HF_RECEIPT || '' }}}}
+           BATCH_REMOTE: ${{{{ vars.BATCH_REMOTE || '0' }}}}
+-          # OMA_PREREQ_REUSE=1 (repository variable; off by default): compiled prerequisites are reused between this
+-          # runner's checks (docs/prereq-reuse.md)
+-          OMA_PREREQ_REUSE: ${{{{ vars.OMA_PREREQ_REUSE || '0' }}}}
++          # OMA_PREREQ_REUSE_CHECKS=1 (repository variable; off by default): compiled prerequisites are reused between this
++          # runner's checks (docs/prereq-reuse.md). Its own variable, not the [batch] lanes' OMA_PREREQ_REUSE: these
++          # shards' managed retries and re-checks run in the same rounds, so reuse here is turned on separately
++          OMA_PREREQ_REUSE: ${{{{ vars.OMA_PREREQ_REUSE_CHECKS || '0' }}}}
+           OMA_PREREQ_AUDIT: ${{{{ vars.OMA_PREREQ_AUDIT || '5' }}}}
+           OMA_PREREQ_STORE: /mnt/oma/prereqs
+           LEANFAST_URL: ${{{{ vars.LEANFAST_BATCHCHECK_URL || vars.LEANFAST_URL || '' }}}}
 diff --git a/tools/prereq_store.py b/tools/prereq_store.py
-index f17b10c..17b899b 100644
+index f17b10c..73a1917 100644
 --- a/tools/prereq_store.py
 +++ b/tools/prereq_store.py
-@@ -56,6 +56,10 @@ REQUIRED = [("lib/lean", ".olean"), ("lib/lean", ".ilean"), ("lib/lean", ".trace
+@@ -33,6 +33,7 @@ import argparse
+ import contextlib
+ import fcntl
+ import hashlib
++import errno
+ import json
+ import os
+ from pathlib import Path
+@@ -56,6 +57,10 @@ REQUIRED = [("lib/lean", ".olean"), ("lib/lean", ".ilean"), ("lib/lean", ".trace
  MAX_FILE = 512 * 1024 * 1024
  MAX_CHAIN = 200
  MAX_STORE = 4 * 1024 ** 3  # bytes of modules kept; past it the least recently used go
-+# free space the store's disk must keep (OMA_PREREQ_FREE_GB, default 8): below it nothing is built or assembled, the
-+# check is made without reuse ("disk"), and the store is pruned to half its size. The store's own count leaves out
++# free space the store's disk must keep (OMA_PREREQ_FREE_GB, default 8), looked at before the overlay and before each
++# build: below it nothing is built or assembled, the check is made without reuse ("disk"), and the whole store goes. The store's own count leaves out
 +# build folders, the lanes' copies and the work trees beside it on /mnt
 +MIN_FREE = int(float(os.environ.get("OMA_PREREQ_FREE_GB") or 8) * 1024 ** 3)
  FAILED_FOR = 3600  # seconds before a module that could not be stored is tried again
  # Storing a module costs about 25 s and saves about 9 s at every use, this one included.
  WORTH_STORING = 3
-@@ -382,7 +386,8 @@ class Store:
+@@ -382,7 +387,8 @@ class Store:
              raise Unsure(f"{module} is not stored")
          return files
  
@@ -186,7 +298,7 @@ index f17b10c..17b899b 100644
          entries = []
          for entry in (self.path / "modules").iterdir():
              try:
-@@ -392,7 +397,7 @@ class Store:
+@@ -392,7 +398,7 @@ class Store:
                  continue
          total = sum(size for _, size, _ in entries)
          for _, size, entry in sorted(entries):
@@ -195,7 +307,7 @@ index f17b10c..17b899b 100644
                  break
              shutil.rmtree(entry, ignore_errors=True)
              total -= size
-@@ -401,6 +406,10 @@ class Store:
+@@ -401,6 +407,10 @@ class Store:
          """The template's prebuilt libraries plus these files. Hard links: every sandbox mounts the result read-only
          and works on a copy of its own (tools/check.sh copies the template's build folder)."""
          def link(source, destination):
@@ -206,17 +318,50 @@ index f17b10c..17b899b 100644
              try:
                  os.link(source, destination)
              except OSError:
-@@ -420,6 +429,10 @@ def overlay(work, store_path, seconds, prefix, ahead=None):
+@@ -411,6 +421,15 @@ class Store:
+             link(path, target / name)
+ 
+ 
++def short_of_space(store, store_path):
++    """Under MIN_FREE free on the store's disk: the whole store goes (it is this job's alone, and remade as needed), and
++    this check is made without reuse."""
++    free = shutil.disk_usage(store_path).free
++    if free < MIN_FREE:
++        store.prune(0)
++        raise Unsure(f"disk: {free // 1024 ** 2} MiB free, under {MIN_FREE // 1024 ** 2} MiB")
++
++
+ def overlay(work, store_path, seconds, prefix, ahead=None):
+     started = time.monotonic()
+     fc = Path(os.environ["OMA_FC"])
+@@ -420,6 +439,7 @@ def overlay(work, store_path, seconds, prefix, ahead=None):
      try:
          chain = Chain(work, fc)
          store = Store(store_path, work, fc, prefix, seconds)
-+        free = shutil.disk_usage(store_path).free
-+        if free < MIN_FREE:
-+            store.prune(MAX_STORE // 2)
-+            raise Unsure(f"disk: {free // 1024 ** 2} MiB free, under {MIN_FREE // 1024 ** 2} MiB")
++        short_of_space(store, store_path)
          result["modules"] = len(chain.modules)
          coming = chain.ahead(ahead) if ahead is not None else None
          stored = set()
+@@ -437,6 +457,7 @@ def overlay(work, store_path, seconds, prefix, ahead=None):
+                     result["why"] = "too few files left that need it" if by_name else "needed for the first time"
+                     continue
+                 if not found:
++                    short_of_space(store, store_path)   # (before every build: the lanes beside it fill the disk too)
+                     found, built = store.fill(module, chain)
+             except Unsure as error:
+                 result["why"] = str(error)
+@@ -450,6 +471,11 @@ def overlay(work, store_path, seconds, prefix, ahead=None):
+             store.prune()
+     except (Unsure, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+         files = {}
++        if isinstance(error, OSError) and error.errno == errno.ENOSPC:   # (the disk filled up: the whole store goes)
++            try:
++                Store(store_path, work, fc, prefix, seconds).prune(0)
++            except Exception:
++                pass
+         result["why"] = f"{type(error).__name__}: {error}"
+     result["seconds"] = round(time.monotonic() - started, 2)
+     result["why"] = re.sub(r"[^ -~]+", " ", result["why"])[:500]
 -- 
 2.43.0
 

@@ -3,4 +3,4 @@ Both switches off by default: BATCH_GIT_LOW_SPEED_LIMIT/TIME empty, BATCH_SKIP_D
 
 batch-idle-2.patch: on top of batch-idle-1 (commit 3d908c13193c, parent 58d0e981ab01). sha256 0082a436162b0b9dbdf1e83899b766ddea39255cccf9e20cfce3c18af66cac20. Switch BATCH_READ_LOCAL, 0 by default.
 
-prereq-reuse-fixes.patch: on top of batch-idle-2 (commit f0c8195c5e21, parent 3d908c13193c). sha256 b7e945cf3873507deda777cb3bcb2ac5a960cf8091ed308359b7b3b4aa5b6abf. Reuse stays off (OMA_PREREQ_REUSE=0). Rollout: PREREQ-REUSE-ROLLOUT.md.
+prereq-reuse-fixes.patch (round 2): on top of batch-idle-2 (commit f9901896fc2f, parent 3d908c13193c). sha256 0740c588ddaad9ed6a08e6f367ea2715edf1d70d18788d0ec2ffe9bb6f99980e. Reuse stays off (OMA_PREREQ_REUSE=0, OMA_PREREQ_REUSE_CHECKS=0). Rollout: PREREQ-REUSE-ROLLOUT.md.
