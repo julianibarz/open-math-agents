@@ -1559,9 +1559,10 @@ credit_json() {  # stdin: "<seq> <state> [<due epoch>]" lines -> the credit acti
 if [[ ${1:-} == --sweep ]]; then
   ans=$(queue_api '{"action": "owed", "limit": 200}') || die "cannot read the credit still owed"
   : > "$BC/credits"; rm -f "$BC/settle"
-  # (state: "accepted" only after its mirror is final: landedSha is the exact mirror commit.
-  # No publisher-store settlement is involved for a mirror landing.)
-  jq -r '.files[] | [.seq, .path, .landedSha, (.state // "landed")] | @tsv' <<< "$ans" > "$BC/owed.tsv" || die "cannot read the credit still owed"
+  # (state: "accepted": acceptBasis "mirror" has landedSha = mirror commit (FINAL, new-path only -> added);
+  # "env" (or absent from an older Worker) has landedSha = env_commit (check on_tree for replacements).
+  # No publisher-store settlement is involved for an accepted row.)
+  jq -r '.files[] | [.seq, .path, .landedSha, (.state // "landed"), (.acceptBasis // "env")] | @tsv' <<< "$ans" > "$BC/owed.tsv" || die "cannot read the credit still owed"
   # (which of these landings are the publisher's (round 7): a landing commit without the publisher's Published-by line
   # is a lane's own, decided locally with no store call (main's behaviour, whatever the secret or the store's health);
   # for the line-carrying ones the decision store's own record is asked ONCE for the sweep (publisher_landings_load). A
@@ -1571,14 +1572,21 @@ if [[ ${1:-} == --sweep ]]; then
     while read -r c; do "${G[@]}" merge-base --is-ancestor "$c" ${BATCH_MAIN_REF:-refs/batch/main} 2>/dev/null && echo "$c"; done)
   (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" ||
     log "whose landings some of these are could not be read (the decision store): their credit stays owed (next sweep)"
-  while IFS=$'\t' read -r seq p c qs; do
+  while IFS=$'\t' read -r seq p c qs ab; do
     [[ $seq =~ ^[0-9]+$ && $c =~ ^[0-9a-f]{40}$ ]] || continue
-    if [[ $qs == accepted ]]; then   # (final mirror landing: c is the mirror commit.
-      # Admission is new-path only; recovery reports the exact mirror commit. Never the publisher's store.)
+    if [[ $qs == accepted ]]; then   # (basis mirror: c is the mirror commit, new-path only -> added;
+      # basis env (or older Worker): c is env_commit, check on_tree for replacements. Never the publisher's store.)
       if ! "${G[@]}" merge-base --is-ancestor "$c" ${BATCH_MAIN_REF:-refs/batch/main} 2>/dev/null; then
-        log "receipt $seq: its mirror commit $c is not on main"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue
+        log "receipt $seq: its ${ab:-env} commit $c is not on main"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue
       fi
-      printf '%s %s\n' "$seq" "$(credit_one "$seq" "$p" "$c" added)" >> "$BC/credits"; continue
+      if [[ ${ab:-env} == mirror ]]; then
+        st=added
+      else
+        on_tree "$c" "$p"; ot=$?
+        if (( ot == 2 )); then log "receipt $seq: whether $p replaced a file could not be read"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue; fi
+        st=added; (( ot == 0 )) && st=modified
+      fi
+      printf '%s %s\n' "$seq" "$(credit_one "$seq" "$p" "$c" "$st")" >> "$BC/credits"; continue
     fi
     # (a landing commit not on main: put back two hours as owed, else it stays first in line for every sweep)
     if ! "${G[@]}" merge-base --is-ancestor "$c" ${BATCH_MAIN_REF:-refs/batch/main} 2>/dev/null; then

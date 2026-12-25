@@ -224,6 +224,11 @@ landings) to guard against operator mistakes. That guard is not implemented; the
 
 ## Known issues
 
+- (P1, FINAL on only; must be fixed before `OMA_ACCEPT_CREDIT_FINAL` goes on) An ordinary receipt lands at T1, its path
+  is deleted, and a mirror receipt for the same path lands at T2. If the ordinary landing is reported and paid at
+  T3 > T2 before mirror recovery, `report()` stores T3 as its `landed_at`; `mirrored()`'s ownership test compares
+  landing times and does not see that already-paid owner, so the mirror is paid too (the path is awarded twice).
+
 - (P1, FINAL off while draining; last-round review, not fixed) Turning `OMA_ACCEPT_CREDIT` off (or `OMA_ACCEPT_CREDIT_FINAL` on)
   while an at-acceptance credited row is swept but not yet mirrored: `lib/accountmail.ts` gates on
   `acceptCreditAtAcceptance()`, so the mail reads `CREDITED_MIRROR_SQL`, skips the row while `mirror_state` is

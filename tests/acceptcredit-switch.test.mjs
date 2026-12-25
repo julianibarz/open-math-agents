@@ -584,3 +584,36 @@ test("FINAL-off mail and work queries include unmirrored at-acceptance credits a
   assert.deepEqual([mineMir.counts.landed, mineMir.counts.waiting], [0, 2]);
   assert.deepEqual(f.db.prepare(HOURS_MIRROR_SQL).all(RECEIVED), []);
 });
+
+test("owed() reports acceptBasis env vs mirror for accepted rows and omits it for landed rows", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  // Base mode (FINAL=0): env_commit before and after mirror (since credited_at was latched at acceptance).
+  const fEnv = await setup(t, MODES[4], true);
+  await fEnv.accept();
+  const check = async (want) => {
+    const r = await queue("owed");
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body.files.map(x => [x.seq, x.state, x.landedSha, "acceptBasis" in x ? x.acceptBasis : null]), want);
+  };
+  await check([[1, "accepted", ENV, "env"]]);
+  const idEnv = mirrorAcceptances(fEnv.db, [1]);
+  t.mock.timers.setTime(Date.parse(LANDED));
+  assert.equal((await queue("mirrored", {seqs:[1], acceptances:idEnv, mirror_sha:MIRROR, mergedAt:LANDED})).body.updated, 1);
+  await check([[1, "accepted", ENV, "env"]]);
+  // FINAL mode (FINAL=1): mirror_sha with acceptBasis "mirror", preserved even after FINAL is turned off.
+  t.mock.timers.setTime(Date.parse(ACCEPTED));
+  const fMir = await setup(t, MODES[6], true);
+  await fMir.accept();
+  const idMir = mirrorAcceptances(fMir.db, [1]);
+  t.mock.timers.setTime(Date.parse(LANDED));
+  assert.equal((await queue("mirrored", {seqs:[1], acceptances:idMir, mirror_sha:MIRROR, mergedAt:LANDED})).body.updated, 1);
+  await check([[1, "accepted", MIRROR, "mirror"]]);
+  globalThis.__creditEnv.OMA_ACCEPT_CREDIT_FINAL = "0";
+  fMir.store = (await import(`../lib/submitenv.ts?credit-switch=${++storeModule}`)).submitStore();
+  await check([[1, "accepted", MIRROR, "mirror"]]);
+  // Ordinary landed row: acceptBasis is omitted (both withAccepted=true and false).
+  fMir.db.prepare("INSERT INTO sub_receipts SELECT 2, received_at, handle, 'proofs/b.lean', git_blob, sha256, submission, sig_digest, prev_hash, entry_hash FROM sub_receipts WHERE seq = 1").run();
+  fMir.db.prepare("INSERT INTO sub_queue (seq, submission, state, landed_sha, landed_at, credit, updated_at) VALUES (2, 'sub1', 'landed', ?, ?, 'owed', ?)").run(LATER, LANDED, LANDED);
+  await check([[1, "accepted", MIRROR, "mirror"], [2, "landed", LATER, null]]);
+  assert.deepEqual((await fMir.store.owed(new Date(LANDED), 10, false)).map(x => [x.seq, x.state, x.landedSha, "acceptBasis" in x]), [[2, "landed", LATER, false]]);
+});

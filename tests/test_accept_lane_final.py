@@ -222,7 +222,7 @@ split_progress
 main_contains() { return 0; }
 on_tree() { echo 'unexpected parent lookup' >&2; return 0; }
 credit_one() { printf '%s' "$4"; }
-G=(main_contains); seq=1; p=proofs/a.lean; c=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; qs=accepted
+G=(main_contains); seq=1; p=proofs/a.lean; c=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; qs=accepted; ab=mirror
 for _ in once; do
 ''' + branch + '\ndone\ncat "$BC/credits"\n'
         with tempfile.TemporaryDirectory() as tmp:
@@ -230,6 +230,25 @@ for _ in once; do
                                     env={**os.environ, "BC": tmp}, check=True)
         self.assertEqual(result.stdout, "1 added\n")
         self.assertEqual(result.stderr, "")
+        for ab in ("env", ""):
+            for ot, want, err_sub in ((0, "1 modified\n", ""), (1, "1 added\n", ""), (2, "1 owed\n", "could not be read")):
+                with self.subTest(ab=ab, ot=ot):
+                    env_script = f'''
+main_contains() {{ return 0; }}
+log() {{ echo "$*" >&2; }}
+on_tree() {{ [[ $1 == "$c" && $2 == "$p" ]] || {{ echo "bad args: $*" >&2; return 2; }}; return {ot}; }}
+credit_one() {{ printf '%s' "$4"; }}
+G=(main_contains); seq=1; p=proofs/a.lean; c=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; qs=accepted; ab={ab}
+for _ in once; do
+''' + branch + '\ndone\ncat "$BC/credits"\n'
+                    with tempfile.TemporaryDirectory() as tmp:
+                        result = subprocess.run(["bash"], input=env_script, text=True, capture_output=True,
+                                                env={**os.environ, "BC": tmp}, check=True)
+                    self.assertEqual(result.stdout, want)
+                    if err_sub:
+                        self.assertIn(err_sub, result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, "")
 
     def shell_function(self, file, name):
         source = (ROOT / file).read_text()

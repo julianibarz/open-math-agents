@@ -2470,7 +2470,8 @@ SITE_ACCEPT_SHADOW=1 SITE_REMOTE_ACCEPT=land run || fail "103b: $(tail -5 "$fx/e
 grep -q "proofs/s2.lean (receipt 994): checked, waiting to land" "$fx/err" || fail "103b: not logged"
 ! jq -e 'select(.receipt == 994)' "$MOCK_SITE/verdicts.log" > /dev/null 2>&1 || fail "103b: credited by the claim run (want: by the sweep)"
 # The mirror lands the pending file, then a later unrelated edit reaches main before its report is retried.
-# Recovery reports the exact mirror commit; new-only admission credits it as added.
+# Recovery reports the exact mirror commit; new-only admission credits it as added (acceptBasis: "mirror").
+land1=$(git --git-dir="$fx/origin.git" rev-parse main)
 git clone -q "file://$fx/origin.git" "$fx/mirror-final"
 printf 'p-s2\n' > "$fx/mirror-final/proofs/s2.lean"
 git -C "$fx/mirror-final" add proofs/s2.lean
@@ -2482,13 +2483,33 @@ git -C "$fx/mirror-final" commit -qm 'later unrelated edit'
 git -C "$fx/mirror-final" push -q origin main
 rm -rf "$fx/mirror-final"
 rm -f "$MOCK_SITE/verdicts.log" "$MOCK_SITE/credits.log"
-jq -n --arg c "$env" '[{seq: 994, path: "proofs/s2.lean", landedSha: $c, state: "accepted"}]' > "$MOCK_SITE/owed.json"
+jq -n --arg c "$env" '[{seq: 994, path: "proofs/s2.lean", landedSha: $c, state: "accepted", acceptBasis: "mirror"}]' > "$MOCK_SITE/owed.json"
 run --sweep || fail "103b sweep: $(tail -5 "$fx/err")"
 jq -e --arg c "$env" 'select(.receipt == 994 and .mergeSha == $c and .status == "added")' "$MOCK_SITE/verdicts.log" > /dev/null || fail "103b sweep: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
 jq -e 'select(.seq == 994 and .credit == "ok")' "$MOCK_SITE/credits.log" > /dev/null || fail "103b sweep states: $(cat "$MOCK_SITE/credits.log" 2>/dev/null)"
+# FINAL-off (acceptBasis: "env", or absent from an older Worker): landedSha is env_commit; a path already on main at
+# env_commit (a replacement/shortening) is credited as "modified", while an absent path is credited as "added".
+for basis in env absent; do
+  rm -f "$MOCK_SITE/verdicts.log" "$MOCK_SITE/credits.log"
+  if [[ $basis == env ]]; then
+    jq -n --arg c "$env" --arg b "$land1" '[
+      {seq: 994, path: "proofs/s2.lean", landedSha: $c, state: "accepted", acceptBasis: "env"},
+      {seq: 996, path: "proofs/s2.lean", landedSha: $b, state: "accepted", acceptBasis: "env"}
+    ]' > "$MOCK_SITE/owed.json"
+  else
+    jq -n --arg c "$env" --arg b "$land1" '[
+      {seq: 994, path: "proofs/s2.lean", landedSha: $c, state: "accepted"},
+      {seq: 996, path: "proofs/s2.lean", landedSha: $b, state: "accepted"}
+    ]' > "$MOCK_SITE/owed.json"
+  fi
+  run --sweep || fail "103b sweep ($basis): $(tail -5 "$fx/err")"
+  jq -e --arg c "$env" 'select(.receipt == 994 and .mergeSha == $c and .status == "modified")' "$MOCK_SITE/verdicts.log" > /dev/null || fail "103b sweep ($basis) replacement: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
+  jq -e --arg b "$land1" 'select(.receipt == 996 and .mergeSha == $b and .status == "added")' "$MOCK_SITE/verdicts.log" > /dev/null || fail "103b sweep ($basis) new: $(cat "$MOCK_SITE/verdicts.log" 2>/dev/null)"
+  jq -e 'select(.seq == 994 and .credit == "ok")' "$MOCK_SITE/credits.log" > /dev/null && jq -e 'select(.seq == 996 and .credit == "ok")' "$MOCK_SITE/credits.log" > /dev/null || fail "103b sweep ($basis) states: $(cat "$MOCK_SITE/credits.log" 2>/dev/null)"
+done
 # (a mirror commit not on main: owed again, nothing sent)
 rm -f "$MOCK_SITE/verdicts.log" "$MOCK_SITE/credits.log"
-jq -n '[{seq: 994, path: "proofs/s2.lean", landedSha: "1111111111111111111111111111111111111111", state: "accepted"}]' > "$MOCK_SITE/owed.json"
+jq -n '[{seq: 994, path: "proofs/s2.lean", landedSha: "1111111111111111111111111111111111111111", state: "accepted", acceptBasis: "mirror"}]' > "$MOCK_SITE/owed.json"
 run --sweep || fail "103b sweep off main: $(tail -5 "$fx/err")"
 [[ ! -s $MOCK_SITE/verdicts.log ]] && jq -e 'select(.seq == 994 and .credit == "owed")' "$MOCK_SITE/credits.log" > /dev/null || fail "103b sweep off main: $(cat "$MOCK_SITE/verdicts.log" "$MOCK_SITE/credits.log" 2>/dev/null)"
 

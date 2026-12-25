@@ -594,7 +594,7 @@ export const toReceipt = (r: ReceiptRow): Receipt => ({
   submission: r.submission, sigDigest: r.sig_digest, prevHash: r.prev_hash, entryHash: r.entry_hash,
 });
 
-type QueueRow = ReceiptRow & { agent: string; model: string; content: string; blob_store?: string | null; state?: string; landed_sha?: string | null; refused?: number | null; claims?: string | null; slow?: number | null; runner_faults?: number | null; attempts?: number | null; needs_local?: number | null };
+type QueueRow = ReceiptRow & { agent: string; model: string; content: string; blob_store?: string | null; state?: string; landed_sha?: string | null; accept_basis?: "mirror" | "env" | null; refused?: number | null; claims?: string | null; slow?: number | null; runner_faults?: number | null; attempts?: number | null; needs_local?: number | null };
 const toQueueFile = (r: QueueRow): QueueFile => ({
   seq: Number(r.seq), path: r.path, gitBlob: r.git_blob, sha256: r.sha256, content: r.content, handle: r.handle,
   receivedAt: r.received_at, submission: r.submission, agent: r.agent, model: r.model, entryHash: r.entry_hash,
@@ -2878,10 +2878,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   async owed(now: Date, limit: number, withAccepted = false): Promise<CreditReceipt[]> {
     await this.init();
     // (without the files' contents: the sweep needs the receipt and the landing commit only)
+    const acceptMirror = `a.mirror_state = 'done' AND (${this.creditFinal ? "1" : "0"} OR q.landed_sha = a.mirror_sha)`;
     const r = await this.db.prepare(withAccepted
       ? `SELECT r.*, s.agent, s.model, '' AS content, q.state,
-         CASE WHEN q.state = 'accepted' THEN (SELECT CASE WHEN a.mirror_state = 'done' AND (${this.creditFinal ? "1" : "0"} OR q.landed_sha = a.mirror_sha) THEN a.mirror_sha ELSE a.env_commit END
-           FROM sub_accept a WHERE a.seq = q.seq) ELSE q.landed_sha END AS landed_sha FROM sub_queue q
+         CASE WHEN q.state = 'accepted' THEN (SELECT CASE WHEN ${acceptMirror} THEN a.mirror_sha ELSE a.env_commit END
+           FROM sub_accept a WHERE a.seq = q.seq) ELSE q.landed_sha END AS landed_sha,
+         CASE WHEN q.state = 'accepted' THEN (SELECT CASE WHEN ${acceptMirror} THEN 'mirror' ELSE 'env' END
+           FROM sub_accept a WHERE a.seq = q.seq) ELSE NULL END AS accept_basis FROM sub_queue q
        JOIN sub_receipts r ON r.seq = q.seq JOIN sub_submissions s ON s.id = r.submission
        WHERE q.state IN ('landed', 'accepted') AND q.credit IN ('owed', 'withheld', 'held') AND (q.credit_due IS NULL OR q.credit_due <= ?)
        ${this.creditFinal ? `AND (q.state = 'landed' OR (${ACCEPT_FINAL("q.seq")} AND q.landed_at IS NOT NULL)
@@ -2892,7 +2895,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
        WHERE q.state = 'landed' AND q.credit IN ('owed', 'withheld', 'held') AND (q.credit_due IS NULL OR q.credit_due <= ?)
        ORDER BY COALESCE(q.credit_due, ''), q.seq LIMIT ?`,
     ).bind(now.toISOString(), limit).all<QueueRow>();
-    return r.results.map((x) => ({ ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null }));
+    return r.results.map((x) => ({
+      ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null,
+      ...(x.accept_basis ? { acceptBasis: x.accept_basis } : {}),
+    }));
   }
   async receiptForCredit(seq: number): Promise<CreditReceipt | null> {
     await this.init();

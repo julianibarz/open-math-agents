@@ -917,6 +917,7 @@ export type QueueResult = {
 export type CreditState = { seq: number; credit: "ok" | "held" | "withheld" | "owed" | "refused"; due?: string };
 /** A receipt as the ledger credits it; landedAt: its first acceptance or landing (ISO, the original score time). */
 export type CreditReceipt = QueueFile & { state: string; landedSha: string | null; landedAt?: string | null;
+  acceptBasis?: "mirror" | "env";
   credit?: CreditState["credit"] | null;
   /** FINAL mirror duplicate finalized without a score time; never an ordinary shorter-proof landing. */
   pathCredited?: boolean;
