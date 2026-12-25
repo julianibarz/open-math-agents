@@ -1414,6 +1414,17 @@ test("receipt id: an unverified receipt never takes the slot; a different hz1 se
   assert.deepEqual(hzRow(t.db, 40).hz_seq, HZSEQ + 1);
 });
 
+// (owed() offers an accepted row only once its catalogue is confirmed: ACCEPT_CATALOGUE_CONFIRMED)
+function confirmCatalogue(db, seq) {
+  const env = db.prepare('SELECT env_commit FROM sub_accept WHERE seq = ?').get(seq).env_commit;
+  const landed = db.prepare('SELECT landed_at FROM sub_queue WHERE seq = ?').get(seq).landed_at;
+  db.prepare('INSERT OR REPLACE INTO main_sync_hist (commit_sha, first_at, last_at, catalogue) VALUES (?, ?, ?, ?)')
+    .run(env, landed, landed, 'content/proposals=' + '1'.repeat(40) + ';content/physics/problems=-');
+  const n = db.prepare('UPDATE main_sync SET commit_sha = ?, obs_commit = ?, pending = NULL, observed_at = ? WHERE k = 1')
+    .run(env, env, new Date(Date.parse(landed) + 3600_000).toISOString()).changes;
+  assert.equal(n, 1, 'the fixture has a main_sync row');
+}
+
 async function requeueFixture(credit = 'owed', attempts = 1) {
   const t = await setup([[800, 'proofs/requeue.lean', 'claimed', CLAIM]]);
   const { k, deps: dp } = await deps({ store: t.store }); t.deps = dp;
@@ -1433,6 +1444,7 @@ test('mirror requeue restores one attempt, records the reason and preserves acce
     const creditRow = () => ({ ...t.db.prepare('SELECT credit, credit_due, landed_sha, landed_at FROM sub_queue').get() });
     const priorCredit = creditRow(), audit = t.db.prepare('SELECT * FROM sub_accept_double').all();
     assert.equal((await t.store.acceptedUnmirrored([t.f.path])).size, 1);
+    confirmCatalogue(t.db, 800);
     assert.equal((await t.store.owed(NOW, 10, true)).length, ['owed', 'held', 'withheld'].includes(credit) ? 1 : 0);
     assert.equal(await t.store.mirrorRequeue([...t.ids, ...t.ids], 'already_proved:twin beta is on main', NOW), 1);
     assert.deepEqual({ ...t.db.prepare('SELECT state, claim, claim_until, attempts, retry_at, reason FROM sub_queue').get() },
