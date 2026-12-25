@@ -21,8 +21,35 @@ registerHooks({
     return next(url, context);
   },
 });
-const { acceptShadowEnv } = await import("../lib/acceptenv.ts");
+const { acceptShadowEnv, acceptCreditLive, acceptCreditFinal, acceptCreditAtAcceptance } = await import("../lib/acceptenv.ts");
 const { MAIN_INDEX_MAX_AGE_MS } = await import("../lib/mainindex.ts");
+
+test("live mirror credit is OFF by default and requires an explicit 1", () => {
+  for (const flag of [undefined, null, "", "0", "true", "on", true]) {
+    globalThis.__env = { SUBMISSIONS: {}, OMA_ACCEPT_CREDIT: flag };
+    assert.equal(acceptCreditLive(), false);
+    assert.equal(acceptShadowEnv(), null);
+    globalThis.__env.OMA_ACCEPT_SHADOW = "1";
+    assert.equal(acceptShadowEnv().credit, false, "shadow alone never enables live credit");
+  }
+  for (const flag of ["1", " 1 ", 1]) {
+    globalThis.__env = { SUBMISSIONS: {}, OMA_ACCEPT_CREDIT: flag };
+    assert.equal(acceptCreditLive(), true);
+    assert.equal(acceptShadowEnv().credit, true);
+  }
+});
+
+test("FINAL is OFF by default, uses the existing flag parser, and needs live CREDIT", () => {
+  for (const credit of [undefined, "0", "true", "1"]) {
+    for (const final of [undefined, null, "", "0", "true", "on", true, "1", " 1 ", 1]) {
+      globalThis.__env = { SUBMISSIONS: {}, OMA_ACCEPT_SHADOW: "1", OMA_ACCEPT_CREDIT: credit, OMA_ACCEPT_CREDIT_FINAL: final };
+      const deferred = credit === "1" && ["1", " 1 ", 1].includes(final);
+      assert.equal(acceptCreditFinal(), deferred);
+      assert.equal(acceptShadowEnv().creditFinal, deferred);
+      assert.equal(acceptCreditAtAcceptance(), !deferred, "main's behaviour unless final credit is effectively on");
+    }
+  }
+});
 
 test("r3 review P2: MAIN_INDEX_MAX_AGE_MS is clamped to 30 min; a smaller one is kept; a bad one is the default", () => {
   assert.equal(MAIN_INDEX_MAX_AGE_MS, 30 * 60_000);

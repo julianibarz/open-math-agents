@@ -55,7 +55,7 @@
  *   rules_unknown         DEFERRED  (proofs/) either commit's rule blobs were not recorded
  *   flagged_in_review               (proofs/, a new proof) its statement id is flagged in review on the index commit
  *   flags_unknown         DEFERRED  (proofs/, a new proof) the index commit's review flags were not recorded
- * Deferred and refused alike: the file is not credited at acceptance; the accept never marks or rejects anything, and the
+ * Deferred and refused alike: the file is not accepted for mirroring; the accept never marks or rejects anything, and the
  * lane gives a file not credited back to the queue (report "defer", no mark: tools/accept_lane.py), so it is claimed
  * again (by the lane or the GitHub lanes) and decided then. A code other than ok is recorded with the row's refuse
  * reasons as "not_admitted" and "admit:<code>" (lib/acceptshadow.ts), and counted per code by acceptSummary.

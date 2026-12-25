@@ -786,12 +786,17 @@ setup
 echo '{"enabled": true, "live": false, "earliest": {"proofs/s2.lean": {"seq": 9, "handle": "zoe", "receivedAt": "2026-11-30T00:00:00.000Z"}}}' > "$fx/receipts.json"
 run || fail "receipts while not live: $(tail -5 "$fx/err")"
 jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | merged' || fail "a receipt held a batch file back while the site is not live"
-# 12e5. A receipt credited at acceptance (accepted: final) is a path barrier whatever its author and time (r3 review
-# P1-c): the batch author's own receipt, received after the batch was opened, still keeps the file out.
+# 12e5. An accepted receipt waiting to land is a path barrier whatever its author and time (r3 review P1-c):
+# credited at acceptance (no creditPending) -> rejected; provisional (creditPending: true) -> defer.
 setup
 echo '{"earliest": {"proofs/s2.lean": {"seq": 11, "handle": "alice", "receivedAt": "2099-01-01T00:00:00.000Z", "accepted": true}}}' > "$fx/receipts.json"
-run || fail "an accepted receipt: $(tail -5 "$fx/err")"
-jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | rejected | already accepted and credited by the site (receipt 11)' || fail "an accepted receipt of the author's own, later, did not keep its file out"
+run || fail "an accepted receipt (credited): $(tail -5 "$fx/err")"
+jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | rejected | an accepted site submission (receipt 11)' || fail "an at-acceptance-credited receipt did not reject its colliding batch file"
+jq -r .body "$fx/comment.json" | grep -qF '`statements/new.lean` | merged' || fail "an accepted receipt held another file back"
+setup
+echo '{"earliest": {"proofs/s2.lean": {"seq": 11, "handle": "alice", "receivedAt": "2099-01-01T00:00:00.000Z", "accepted": true, "creditPending": true}}}' > "$fx/receipts.json"
+run || fail "an accepted receipt (provisional): $(tail -5 "$fx/err")"
+jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | defer | site receipt 11 is checked, waiting to land' || fail "a provisional accepted receipt of the author's own, later, did not defer its file"
 jq -r .body "$fx/comment.json" | grep -qF '`statements/new.lean` | merged' || fail "an accepted receipt held another file back"
 echo '{"earliest": {}}' > "$fx/receipts.json"
 # 12e6. Julian's P1 (19 Dec 13:36Z), the cross-lane race: the filing order read no accepted receipt (12e5's check
@@ -809,8 +814,8 @@ echo '{"ok": true, "required": true, "reserved": true, "until": "2099-01-01T00:0
 : > "$fx/reserve.log"; rc=0
 OMA_PATH_RESERVE_ANSWER="$fx/reserve.json" OMA_PATH_RESERVE_LOG="$fx/reserve.log" run || rc=$?
 [[ $rc != 0 && $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" && ! -e $fx/closed ]] || fail "reserved path: pushed or closed (rc $rc): $(tail -5 "$fx/err")"
-grep -q 'proofs/s2.lean is reserved by the site.s receipt 11 (credited at acceptance): not pushed, held' "$fx/err" || fail "reserved path: no log: $(tail -5 "$fx/err")"
-jq -r .body "$fx/comment.json" | grep -qF 'the site credited one of them at acceptance' || fail "reserved path: report"
+grep -q 'proofs/s2.lean is reserved by the site.s receipt 11 (checked, waiting to land): not pushed, held' "$fx/err" || fail "reserved path: no log: $(tail -5 "$fx/err")"
+jq -r .body "$fx/comment.json" | grep -qF 'a site receipt for one of them is checked, waiting to land' || fail "reserved path: report"
 ! jq -r .body "$fx/comment.json" | grep -qF '`proofs/s2.lean` | rejected' || fail "reserved path: the file was rejected, not held"
 jq -e '.holder == "batch:7" and ([.items[].path] | sort) == ["proofs/new.lean", "proofs/s2.lean", "statements/new.lean"]' "$fx/reserve.log" > /dev/null ||
   fail "reserved path: the reservation asked for $(cat "$fx/reserve.log")"
