@@ -6,6 +6,7 @@ missing indexes and malformed answers remain owed. No third-party dependencies.
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -94,13 +95,64 @@ def answer(entry, status, body, disabled, single=False):
     # Keep missing dependencies owed without changing the ordinary single path.
     result_state = ("owed" if disabled and body.get("error") in ("unknown_step", "unknown_target")
                     else state(status, body))
+    parent = parent_pending(body) if result_state == "refused" else None
+    if parent is not None:
+        result_state = "owed"
     # Callers also read the body directly (single) or render its error as TSV (batch_pr.sh).
     if result_state == "owed" and (body.get("ok", False) is not False or not isinstance(body.get("error", ""), str)):
         body = UNCONFIRMED[1]
     result = {"id": entry["id"], "status": status, "body": body, "state": result_state}
+    if parent is not None:
+        result["unregistered_parent"] = parent
     if single:
         result["single"] = True  # sent alone: the caller may settle it now, before the rest of its chunk
     return result
+
+
+# Opt-in, OFF by default (OMA_CREDIT_UNREGISTERED_PARENT=1, with OMA_CREDIT_PARENT_STATE and OMA_CREDIT_MAIN_DIR both
+# set; any of the three missing: today's behaviour). An unknown_step answer (final) for a step whose parent reduction
+# file IS on main (OMA_CREDIT_MAIN_DIR, a checkout of main) stays owed, as the batch_disabled fallback above keeps it,
+# for at most PARENT_DAYS after the first such refusal; then it is final again. The first refusal of each step is kept
+# in OMA_CREDIT_PARENT_STATE ("STEP_ID<TAB>EPOCH" lines, append only; tools/credit_retries.py puts it beside its own
+# retry state, which tools/merger_loop.sh checkpoints). An answer kept this way carries "unregistered_parent" (the first
+# refusal, epoch seconds), which the credit report counts apart. docs/credit-unregistered-parent.md.
+PARENT_SWITCH, PARENT_STATE, PARENT_MAIN = "OMA_CREDIT_UNREGISTERED_PARENT", "OMA_CREDIT_PARENT_STATE", "OMA_CREDIT_MAIN_DIR"
+PARENT_DAYS = 7
+STEP_ID = re.compile(r"([A-Za-z0-9][^/\s]*\.R[0-9]{1,2})\.H[1-4]")
+
+
+def parent_pending(body, now=None):
+    """The first refusal (epoch seconds) when this answer is an unknown_step the switch keeps owed, else None."""
+    if os.environ.get(PARENT_SWITCH) != "1" or body.get("error") != "unknown_step":
+        return None
+    state_file, main_dir = os.environ.get(PARENT_STATE, ""), os.environ.get(PARENT_MAIN, "")
+    step = body.get("id")
+    match = STEP_ID.fullmatch(step) if isinstance(step, str) else None
+    if not (state_file and main_dir and match) or ".." in match.group(1):
+        return None
+    if not (Path(main_dir) / "reductions" / f"{match.group(1)}.lean").is_file():
+        return None
+    now = int(time.time() if now is None else now)
+    first = None
+    try:
+        with open(state_file, encoding="utf-8") as f:
+            for line in f:
+                fields = line[:-1].split("\t") if line.endswith("\n") else ()   # (a torn last line is skipped)
+                if len(fields) == 2 and fields[0] == step and fields[1].isascii() and fields[1].isdigit():
+                    first = int(fields[1])
+                    break
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeDecodeError):
+        return None  # an unreadable start cannot be bounded: final, as today
+    if first is None:
+        try:
+            with open(state_file, "a", encoding="utf-8") as f:
+                f.write(f"{step}\t{now}\n")
+        except OSError:
+            return None
+        first = now
+    return first if now - first <= PARENT_DAYS * 86400 else None
 
 
 UNCONFIRMED = (503, {"error": "batch_unconfirmed"})

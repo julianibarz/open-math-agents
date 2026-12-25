@@ -658,6 +658,13 @@ for line in sys.stdin.buffer:
   # The one-shot credit backfill (tools/credit_backfill.py replaces its state file atomically: a copy is whole).
   if [[ -e "$ROOT/credit_backfill.state" ]]; then cp "$ROOT/credit_backfill.state" "$D/credit_backfill.state" || return 1
   else : > "$D/credit_backfill.state" || return 1; fi
+  # The first refusals of tools/credit_batch.py parent_pending (OMA_CREDIT_UNREGISTERED_PARENT, off by default): saved
+  # only when the file exists, so a checkpoint with the switch off is unchanged.
+  local PARENT_FIRST=()
+  if [[ -e "$ROOT/credit_parent_first.txt" ]]; then
+    cp "$ROOT/credit_parent_first.txt" "$D/credit_parent_first.txt" || return 1
+    PARENT_FIRST=(credit_parent_first.txt)
+  fi
   # Flagged-statement holds (flaghold/<pr>.<head>: the id; .ctx: what the hold depended on, tools/flagged_hold.sh):
   # "<pr>.<head>\t<id>\t<ctx line or empty>". Optional: an unreadable directory loses only skips, never a verdict.
   (cd "$ROOT/flaghold" 2>/dev/null || exit 0
@@ -698,7 +705,7 @@ for line in sys.stdin.buffer:
     OMA_RETRY_ROOT="$ROOT" python3 -I "$ROOT/base/tools/merger_retry.py" snapshot "$D" || return 1
     RETRY_STATE=(merger-retry.jsonl merger-retry-quarantine.jsonl)
   fi
-  T=$(for F in queue.tsv publications.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv credit-intents.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}" "${VOTE_STATE[@]}" "${FINAL_CURSOR[@]}" "${RETRY_STATE[@]}"; do
+  T=$(for F in queue.tsv publications.tsv done.list remerge.tsv rejected.txt credit_retry.txt credit_tries.txt credit_backfill.state writer-receipt.cursor writer-turns.tsv credit-intents.tsv flaghold.tsv saved vlog.txt status.txt writer-decisions.log writer-selection.json "${INTAKE_OFF[@]}" "${VOTE_STATE[@]}" "${FINAL_CURSOR[@]}" "${RETRY_STATE[@]}" "${PARENT_FIRST[@]}"; do
         printf '100644 blob %s\t%s\n' "$($G hash-object -w "$D/$F")" "$F"; done | $G mktree) || return 1
   C=$($G -c user.name=oma-merger -c user.email=oma-merger@users.noreply.github.com commit-tree "$T" -m "merger state") || return 1
   # Round 8: a failed push is a failed save (it returned 0, so no caller's "could not save" line ever fired). The
@@ -751,6 +758,9 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
     elif [[ $F == queue.tsv || $F == done.list ]]; then return 1
     else : > "$D/$F" || return 1; fi   # older checkpoints predate some of the retry files
   done
+  if grep -Fqx credit_parent_first.txt <<< "$files"; then   # (only in a checkpoint saved with the file: state_save)
+    $G show "$ref:credit_parent_first.txt" > "$D/credit_parent_first.txt" || return 1
+  fi
   if [[ -s "$D/writer-turns.tsv" ]]; then
     python3 -I "$ROOT/base/tools/merger_turn.py" restore-writer "$D/writer-turns.tsv" "$ROOT/writer-turns" || return 1
   fi
@@ -799,6 +809,9 @@ state_load() {  # a new merger (not a restart in place): what the previous one l
   mv "$D/credit_backfill.state" "$ROOT/credit_backfill.state" || return 1   # empty when the checkpoint has none
   # Failed tries of the previous runners (empty from a checkpoint that predates it: lowest numbers first, as before).
   mv "$D/credit_tries.txt" "$ROOT/credit_tries.txt" || return 1
+  if [[ -e "$D/credit_parent_first.txt" ]]; then
+    mv "$D/credit_parent_first.txt" "$ROOT/credit_parent_first.txt" || return 1
+  fi
   # Preserve this immutable list of targets for optional, run-scoped batch recovery.
   mv "$D/queue.tsv" "$ROOT/restored-queue.tsv" || echo "merger: historical batch lookup unavailable" >&2
   rm -rf "$D"

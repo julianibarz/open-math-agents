@@ -466,5 +466,77 @@ cat "$BC/credits"
         self.assertEqual(self.shell(script), "8 owed\n")
 
 
+class UnregisteredParent(unittest.TestCase):
+    """OMA_CREDIT_UNREGISTERED_PARENT (off by default): an unknown_step whose parent reduction is on main stays owed."""
+    STEP = "Green14.W.R1.H3.R1.H1.R1.H4"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.main = Path(self.tmp.name) / "main"
+        (self.main / "reductions").mkdir(parents=True)
+        (self.main / "reductions" / "Green14.W.R1.H3.R1.H1.R1.lean").write_text("-- fixture\n")
+        self.state = Path(self.tmp.name) / "credit_parent_first.txt"
+        self.on = {"OMA_CREDIT_UNREGISTERED_PARENT": "1", "OMA_CREDIT_PARENT_STATE": str(self.state),
+                   "OMA_CREDIT_MAIN_DIR": str(self.main)}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def answers(self, step=None):
+        rows = [{"index": 0, "status": 200, "body": {"ok": True}},
+                {"index": 1, "status": 409, "body": {"error": "unknown_step", "id": step or self.STEP}},
+                {"index": 2, "status": 409, "body": {"error": "unknown_problem", "id": "x"}},
+                {"index": 3, "status": 503, "body": {"error": "step_not_registered_yet", "id": self.STEP}},
+                {"index": 4, "status": 409, "body": {"error": "unknown_target", "target": self.STEP}}]
+        entries = [{"id": str(i), "item": {"pr": i}} for i in range(len(rows))]
+        return json.dumps(batch.submit(entries, lambda _: {"results": rows}), sort_keys=True)
+
+    def test_off_is_todays_behaviour_byte_for_byte(self):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("OMA_CREDIT_")}
+        with mock.patch.dict(os.environ, clean, clear=True):
+            today = self.answers()
+        self.assertEqual([a["state"] for a in json.loads(today)], ["ok", "refused", "refused", "owed", "refused"])
+        self.assertNotIn("unregistered_parent", today)
+        # the switch off ("0", or "1" without its state file or main checkout) changes nothing, and writes nothing
+        for env in ({"OMA_CREDIT_UNREGISTERED_PARENT": "0", "OMA_CREDIT_PARENT_STATE": str(self.state),
+                     "OMA_CREDIT_MAIN_DIR": str(self.main)},
+                    {"OMA_CREDIT_UNREGISTERED_PARENT": "1", "OMA_CREDIT_MAIN_DIR": str(self.main)},
+                    {"OMA_CREDIT_UNREGISTERED_PARENT": "1", "OMA_CREDIT_PARENT_STATE": str(self.state)}):
+            with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+                self.assertEqual(self.answers(), today)
+        self.assertFalse(self.state.exists())
+
+    def test_on_keeps_it_owed_for_seven_days_then_final(self):
+        with mock.patch.dict(os.environ, self.on):
+            got = json.loads(self.answers())
+            self.assertEqual([a["state"] for a in got], ["ok", "owed", "refused", "owed", "refused"])
+            first = got[1]["unregistered_parent"]
+            self.assertEqual(got[1]["body"], {"error": "unknown_step", "id": self.STEP})   # the site's own answer
+            self.assertEqual([("unregistered_parent" in a) for a in got], [False, True, False, False, False])
+            self.assertEqual(self.state.read_text(), f"{self.STEP}\t{first}\n")
+            self.assertEqual(json.loads(self.answers())[1]["unregistered_parent"], first)   # the first refusal is kept
+            self.assertEqual(self.state.read_text().count("\n"), 1)
+            with mock.patch.object(batch.time, "time", return_value=first + 7 * 86400):
+                self.assertEqual(json.loads(self.answers())[1]["state"], "owed")
+            with mock.patch.object(batch.time, "time", return_value=first + 7 * 86400 + 1):
+                late = json.loads(self.answers())[1]
+                self.assertEqual(late["state"], "refused")
+                self.assertNotIn("unregistered_parent", late)
+
+    def test_on_without_the_parent_on_main_stays_final(self):
+        with mock.patch.dict(os.environ, self.on):
+            for step in ("Green14.W.R1.H3.R1.H2", "../x.R1.H1", "notastep"):
+                got = json.loads(self.answers(step))[1]
+                self.assertEqual((got["state"], "unregistered_parent" in got), ("refused", False))
+        self.assertFalse(self.state.exists())
+
+    def test_single_mode_exit_code_follows_the_kept_state(self):
+        with mock.patch.dict(os.environ, self.on):
+            answer = batch.submit([{"id": "0", "item": {"pr": 1}}],
+                                  lambda _: {"results": [{"index": 0, "status": 409,
+                                                          "body": {"error": "unknown_step", "id": self.STEP}}]})[0]
+            self.assertEqual(answer["state"], "owed")   # main(): single returns 1 (owed): the caller retries it
+
+
 if __name__ == '__main__':
     unittest.main()

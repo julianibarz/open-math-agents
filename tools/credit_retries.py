@@ -353,6 +353,8 @@ def retry_bulk(root, work, limit, exact, numbers, outcomes, keep=frozenset(), un
                 else:
                     body = answer.get("body")
                     kind = body.get("error", "no_answer") if isinstance(body, dict) else "no_answer"
+                    if answer.get("unregistered_parent") is not None:
+                        kind = PARENT_OWED   # (credit_batch.parent_pending: switch on only)
                 outcomes[kind] = outcomes.get(kind, 0) + 1
                 if confirmed or (state == "refused" and not kept):
                     journal.write(b"done " + record + b"\n")
@@ -434,6 +436,9 @@ DRAIN_ASKED = "credit_drain_asked.txt"
 DRAIN_UNSURE = 3
 # Refusals another merge or a site update can lift: the drain keeps these credits owed.
 DRAIN_KEEP = frozenset(("too_many_reductions", "unknown_problem"))
+# An unknown_step kept owed because its parent reduction file is on main (credit_batch.parent_pending, off by default):
+# counted apart in the pass's outcomes, the credit report.
+PARENT_OWED = "unknown_step_parent_owed"
 DRAIN_WAITS = "step_not_registered_yet"  # a normal answer: the reduction that defines the step has no credit yet
 # The site is up and could not read GitHub for this item. Any other 5xx, or a 429, ends the pass.
 DRAIN_GITHUB_SIDE = frozenset((DRAIN_WAITS, "step_check_unavailable", "github_unavailable"))
@@ -735,18 +740,19 @@ def drain_pass(root, waiting, outcomes, spent):
             answer = answers.get(str(i), {})
             body = answer.get("body") if isinstance(answer.get("body"), dict) else {}
             state, error, status = answer.get("state", "owed"), body.get("error"), answer.get("status", 503)
+            parent = answer.get("unregistered_parent") is not None   # (credit_batch.parent_pending: switch on only)
             confirmed += state == "ok"
-            expected += state != "ok" and (error == DRAIN_WAITS or error in DRAIN_KEEP)
+            expected += state != "ok" and (error == DRAIN_WAITS or error in DRAIN_KEEP or parent)
             refused += state == "refused" and error not in DRAIN_KEEP
             if state == "owed" and (status == 429 or status >= 500) and error not in DRAIN_GITHUB_SIDE:
                 stop = f"the site answered {status} {error or ''}".rstrip()
                 site_side.add(record)
-            states.append((record, item, state, error, body))
+            states.append((record, item, state, error, body, parent))
         healthy = 2 * (len(chunk) - confirmed - expected) <= len(chunk)
         # A refusal is final only while the site confirms at least twice as many credits in this pass: a fault of ours
         # or of the site drops nothing.
         trusted = healthy and outcomes.get("ok", 0) + confirmed >= 2 * (outcomes.get("final", 0) + refused)
-        for record, item, state, error, body in states:
+        for record, item, state, error, body, parent in states:
             asked(record, sure=record not in site_side and healthy)
             if state == "ok":
                 journal.write(b"done " + record + b"\n")
@@ -760,7 +766,7 @@ def drain_pass(root, waiting, outcomes, spent):
                     journal.write(b"done " + record + b"\n")
                 count(f"{error}_kept" if kept else "final")
             else:
-                count(error or "no_answer")
+                count(PARENT_OWED if parent else error or "no_answer")
         return stop or (None if healthy else "over half of a chunk not confirmed")
 
     cwd = os.getcwd()
@@ -859,6 +865,14 @@ def drain_pass(root, waiting, outcomes, spent):
 def main():
     mode = sys.argv[1]
     root = Path(os.environ["CREDIT_RETRY_FILE"]).parent
+    if os.environ.get("OMA_CREDIT_UNREGISTERED_PARENT") == "1":
+        # (off by default) the first refusals of credit_batch.parent_pending live beside this retry state; merger_loop.sh
+        # checkpoints the file when it exists
+        # (absolute paths: the passes chdir into temporary directories; an empty value is unset)
+        state = os.environ.get("OMA_CREDIT_PARENT_STATE") or str(root / "credit_parent_first.txt")
+        os.environ["OMA_CREDIT_PARENT_STATE"] = os.path.abspath(state)
+        if os.environ.get("OMA_CREDIT_MAIN_DIR"):
+            os.environ["OMA_CREDIT_MAIN_DIR"] = os.path.abspath(os.environ["OMA_CREDIT_MAIN_DIR"])
     waiting = pending(root)
     if mode == "snapshot":
         # snapshot [TRIES_OUT]: the records still waiting, in retry order, on stdout (the checkpoint's
