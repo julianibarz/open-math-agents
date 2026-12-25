@@ -1550,8 +1550,8 @@ class Publisher:
                 reserved_out, answered = reserve_paths(members, 'durable-writer')
                 if reserved_out or not answered:
                     self.prepared = None
-                    print('durable writer: not pushed: ' + ('a path is reserved by the site for a receipt credited at '
-                          'acceptance' if answered else 'the final reservation got no answer'), flush=True)
+                    print('durable writer: not pushed: ' + ('a path is reserved by the site for a checked receipt '
+                          'waiting to land' if answered else 'the final reservation got no answer'), flush=True)
                     return
             deferred = []
             with publication_attempt(root):
@@ -5359,7 +5359,7 @@ class SolePublisher:
         if not self.ordinary_order_clear(prs):
             dropped.extend(self.order_late)
         # (the final reservation of every path the push lands, last, while .github/path-reserve is on on this main
-        # (tools/path_reserve.sh): a row with a path the site reserved for a receipt credited at acceptance is held, not
+        # (tools/path_reserve.sh): a row with a path the site reserved for a receipt checked and waiting to land is held, not
         # returned: it waits in the store (the plan is built again without it); no answer: nothing pushed this turn)
         if not dropped and path_reserve_on(self.repo, main):
             reserved_out, answered = reserve_paths(merged)
@@ -5367,7 +5367,7 @@ class SolePublisher:
                 self.not_before = time.time() + 30
                 return False
             if reserved_out:
-                self.log(f'{len(reserved_out)} rows held: a path is reserved by the site for a receipt credited at acceptance')
+                self.log(f'{len(reserved_out)} rows held: a path is reserved by the site for a receipt checked and waiting to land')
                 dropped.extend(reserved_out)
         return not dropped
 

@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""The after-the-fact audit of "credit at hz1 acceptance": credits awarded against accepted rows, per path. READ ONLY.
+"""The after-the-fact audit of final mirror credit, per path. READ ONLY.
 
 Julian (19 Dec 2026 13:36Z): the RED ALERT (lib/acceptshadow.ts ACCEPT_ALERT_*) is not a sufficient go-live gate (a
 same-byte external landing and a different-byte landing after the outcome fill raised none); the exit criteria need an
 independent check of what was really credited. This is it. It reads the submissions D1's tables (or a copy of them) and
 reports, per path, four violation classes (the SELECTs: tools/accept_audit.sql, one block each):
 
-  multi_credit          a path with more than one credit identity (receipts credited at acceptance or landed with a
+  multi_credit          a path with more than one credit identity (receipts finalized by the mirror or landed with a
                         credit, shadow rows that would have credited, a pull request the PR ledger records as merged)
-  accepted_no_landing   an accepted row with no matching landing (live: mirror not done; shadow: its receipt did not
+  accepted_no_landing   a final/shadow row with no matching landing (live: mirror commit missing; shadow: receipt did not
                         land) while main does not hold the accepted bytes; younger than --grace-hours: pending only
   landing_other_bytes   main, a merged pull request or another receipt landed the path with bytes other than the
                         accepted blob
-  external_same_bytes   a merged pull request or another receipt landed the same bytes (after the acceptance, or
-                        before it)
+  external_same_bytes   a merged pull request or another receipt landed the same bytes (after final mirror credit,
+                        or before it; shadow: relative to hypothetical credit)
 
-The accepted rows are sub_accept's rows credited at acceptance (basis "live") and the shadow rows that would have been
+The accepted rows are sub_accept's rows finalized by the mirror (basis "live") and the shadow rows that would have been
 (sub_accept_double, basis "shadow"): run it on the shadow's data now, and on the live trial's for the exit criteria.
+Pending accepts appear as waiting_to_land (basis "waiting") in pending, at any age. They never count as credit
+identities or as landings; a definitive mirror skip returning a receipt to the queue does not create a shadow credit.
 
 It never writes: only the SELECTs of tools/accept_audit.sql (each checked to be one WITH ... SELECT statement), on a
 read-only connection (mode=ro, query_only, and an authorizer that allows reads and functions only). It makes no network
@@ -32,6 +34,7 @@ Run:
                                                         the D1 HTTP API's /query answer); every check must be present
   python3 -I tools/accept_audit.py --list-checks
 Options: --grace-hours N (default 24: accepted_no_landing younger than that is pending), --now ISO (default: now).
+The grace period does not apply to waiting_to_land: waiting is never a credit violation.
 
 Output: one JSON object on stdout: ok, counts (violations per class), violations (each: kind, path, seq, basis, at,
 detail), pending, paths (the violations per path), stats (rows audited per basis). Exit 0: no violation; 1: at least
@@ -151,6 +154,8 @@ def audit(rows, names, now, grace_hours):
         x = {c: r.get(c) for c in COLS}
         if k == "stats":
             stats[x["basis"] or "?"] = x["detail"]
+        elif k == "waiting_to_land":
+            pending.append(x)
         elif k == "accepted_no_landing":
             t = parse_time(x["at"])
             young = t is not None and now - t < datetime.timedelta(hours=grace_hours)
@@ -171,7 +176,7 @@ def audit(rows, names, now, grace_hours):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(description="credit at hz1 acceptance: the read-only after-the-fact audit")
+    ap = argparse.ArgumentParser(description="final mirror credit: the read-only after-the-fact audit")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--sqlite", metavar="FILE")
     src.add_argument("--d1-json", metavar="FILE", nargs="+")
