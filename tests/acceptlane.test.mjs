@@ -53,7 +53,9 @@ const STUBS = {
   // (the Worker's settings: globalThis.__acc (accept) and globalThis.__lane (the lane's keys and policy), null: off;
   // acceptHoldsEnv, as lib/acceptenv.ts: the binding and the two switches whatever OMA_ACCEPT_SHADOW says, from __acc)
   "@/lib/acceptenv": `export const acceptShadowEnv = () => globalThis.__acc ?? null; export const acceptCreditLive = () => !!globalThis.__acc?.credit;
-    export const acceptHoldsEnv = () => globalThis.__acc ? { db: globalThis.__acc.db, credit: !!globalThis.__acc.credit, kill: !!globalThis.__acc.kill } : null;
+    export const acceptCreditFinal = () => !!globalThis.__acc?.credit && !!globalThis.__acc?.creditFinal;
+    export const acceptCreditAtAcceptance = () => !!globalThis.__acc?.credit && !globalThis.__acc?.creditFinal;
+    export const acceptHoldsEnv = () => globalThis.__acc ? { db: globalThis.__acc.db, credit: !!globalThis.__acc.credit, creditFinal: !!globalThis.__acc.creditFinal, kill: !!globalThis.__acc.kill } : null;
     export const acceptLaneEnv = () => globalThis.__lane ?? null;`,
 };
 registerHooks({
@@ -335,13 +337,14 @@ test("route: in scope by mode -> main_state (acceptMode), renew, claim (noLocal,
   assert.ok(logs.every((l) => !l.includes(TOKEN)));
 });
 
-test("trust: a lane-key accept credits ONLY a pinned production key's signature over the exact record, bound to the queued row", async () => {
+test("trust: a lane-key accept waits for mirroring ONLY with a pinned production key's signature over the exact record, bound to the queued row", async () => {
   const { db, dbx } = await setup();
   const k = await makeKey(), rogue = await makeKey();
   const S = JSON.parse(readFileSync(new URL("./hz1_test_receipts.json", import.meta.url), "utf8"));
   // the pinned keys: the production-shaped key, and the test key allowed too (verified, yet never credited)
   const keys = await parseReceiptKeys({ [k.id]: k.pub, [S.key_id]: S.pub_b64 }, { allowTest: true });
-  globalThis.__acc = accFor(dbx, keys, { credit: true });
+  globalThis.__store = new D1SubmitStore(dbx, { creditFinal: true });
+  globalThis.__acc = accFor(dbx, keys, { credit: true, creditFinal: true });
   globalThis.__lane = laneOn();
   const post = await poster();
   // (admit "ok" sent by the lane is ignored since r7: the site admits each file itself (lib/acceptadmit.ts), and every
@@ -373,7 +376,7 @@ test("trust: a lane-key accept credits ONLY a pinned production key's signature 
   const by = Object.fromEntries(body.results.map((r) => [r.seq, [r.credited, r.sigOk,
     r.refuse.filter((x) => !["pr_ledger_unknown", "not_admitted", "admit:receipt_refused", ...(r.sigOk ? [] : ["env_commit_unknown"])].includes(x))]]));
   assert.deepEqual(by, {
-    60: [true, true, []],
+    60: [false, true, []],
     61: [false, false, ["bad_sig"]],
     62: [false, false, ["bad_sig"]],
     63: [false, false, ["receipt_mismatch"]],
@@ -381,6 +384,8 @@ test("trust: a lane-key accept credits ONLY a pinned production key's signature 
     65: [false, false, ["bad_sig"]],
     66: [false, true, ["sha_mismatch", "blob_mismatch"]],
   });
+  assert.equal(body.results.find((r) => r.seq === 60).accepted, true, "the checked row waits for the mirror");
+  assert.ok(body.results.every((r) => r.credited === false), "acceptance does not finalize credit");
   const states = Object.fromEntries(db.prepare("SELECT seq, state FROM sub_queue ORDER BY seq").all().map((r) => [r.seq, r.state]));
   assert.deepEqual(states, { 60: "accepted", 61: "claimed", 62: "claimed", 63: "claimed", 64: "claimed", 65: "claimed", 66: "claimed" });
   // unsigned, and the lane's own "accepted" with no receipt at all: nothing
@@ -391,7 +396,7 @@ test("trust: a lane-key accept credits ONLY a pinned production key's signature 
   // site's own admission decides (lib/acceptadmit.ts, tests/acceptadmit.test.mjs), and admits it
   const good62 = await k.sign(record(62, "proofs/c.lean"));
   const [, bA] = await post({ action: "accept", claim: CLAIM, files: [file(62, "proofs/c.lean", good62, { admit: undefined })] });
-  assert.deepEqual(bA.results.map((r) => [r.seq, r.credited, r.sigOk, r.refuse.filter((x) => x !== "pr_ledger_unknown")]), [[62, true, true, []]]);
+  assert.deepEqual(bA.results.map((r) => [r.seq, r.credited, r.sigOk, r.refuse.filter((x) => x !== "pr_ledger_unknown")]), [[62, false, true, []]]);
   // the test key: its signature verifies (allowed here) yet it is never credited (ACCEPT_CREDITABLE: no hz1-test* key)
   const T = JSON.parse(S.receipts[0].record);
   db.prepare("INSERT INTO sub_receipts VALUES (?, ?, 'alice', ?, ?, ?, 'sub1', 'd', 'p', 'h')").run(T.seq, ISO(-86_400_000), T.path, T.git_blob, T.sha256);
@@ -405,7 +410,8 @@ test("rejections (live): the site verifies the hz1 signature itself; unsigned, f
   const { db, dbx } = await setup();
   const k = await makeKey(), rogue = await makeKey();
   const keys = await parseReceiptKeys({ [k.id]: k.pub });
-  globalThis.__acc = accFor(dbx, keys, { credit: true });
+  globalThis.__store = new D1SubmitStore(dbx, { creditFinal: true });
+  globalThis.__acc = accFor(dbx, keys, { credit: true, creditFinal: true });
   globalThis.__lane = laneOn();
   const post = await poster();
   const rej = (seq, path, o = {}) => k.sign(record(seq, path, { verdict: "rejected", failed_check: "compile", checker_sha256: null, ...o }));

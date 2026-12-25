@@ -19,6 +19,7 @@ GitHub mirror API GET fixtures: github_compare.json / github_commits.json, githu
 github_headers.json (optional response headers). Requests are also logged to github_requests.log; only the bounded
 compare page (per_page=1&page=2) and commits page (sha=<LIVE>&per_page=100) are accepted."""
 import json, os, re, sys, time, urllib.parse
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 D = os.environ["MOCK_SITE"]
@@ -85,6 +86,11 @@ class H(BaseHTTPRequestHandler):
             else:
                 return self.send(404, {"error": "mock: unknown GitHub path"})
             if not valid: return self.send(400, {"error": "mock: unbounded or invalid GitHub page"})
+            if fixture == "github_commits.json":
+                # Per-first-parent responses support branch-heavy pagination and later-page failures.
+                response = json.loads(read("github_commits_by_sha.json", "{}")).get(q["sha"])
+                if response is not None:
+                    return self.send(response.get("status", 200), response.get("body", []), response.get("headers", {}))
             return self.send(int(read("github_status", "200").strip()), json.loads(read(fixture, default)),
                              json.loads(read("github_headers.json", "{}")))
         if u.path == "/api/queue":   # counts.json (optional): the public counts, e.g. {"queued": 12000}
@@ -267,7 +273,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send(503, {"error": "mock: credit lost"})
             for r in b.get("results", []): log("credits.log", r)
             return self.send(200, {"ok": True, "updated": len(b.get("results", []))})
-        if a == "owed": return self.send(200, {"ok": True, "files": json.loads(read("owed.json", "[]"))})
+        if a == "owed":
+            requeued_seqs = {int(x) for x in read("mirror_requeued.done", "").split() if x.isdigit()}
+            owed_files = [f for f in json.loads(read("owed.json", "[]")) if not isinstance(f, dict) or f.get("seq") not in requeued_seqs]
+            return self.send(200, {"ok": True, "files": owed_files})
         if a == "accept":   # (the shadow of credit at the checking server's accept, lib/acceptshadow.ts: logged to accepts.log;
             # accept_off: 404 as the site with OMA_ACCEPT_SHADOW off; accept_fail: 500; accept_slow: seconds before the answer)
             log("accepts.log", {"claim": b.get("claim"), "files": b.get("files"), "t": time.time()})
@@ -276,14 +285,14 @@ class H(BaseHTTPRequestHandler):
             if os.path.exists(os.path.join(D, "accept_off")): return self.send(404, {"error": "accept_shadow_disabled"})
             if os.path.exists(os.path.join(D, "accept_killed")): return self.send(503, {"error": "accept_killed", "kill": "OMA_ACCEPT_KILL"})
             if os.path.exists(os.path.join(D, "accept_fail")): return self.send(500, {"error": "mock_accept_failed"})
-            # (accept_credit: receipt numbers the site credits at acceptance, OMA_ACCEPT_CREDIT: answered credited, and
+            # (accept_credit: receipt numbers accepted pending mirror, OMA_ACCEPT_CREDIT: answered accepted, and
             # dropped from the claim's held, as the site's state 'accepted' is no longer claimed)
             cr = {int(x) for x in read("accept_credit", "").split() if x.isdigit()}
             if cr:
                 held = [x for x in json.loads(read("held.json", "[]")) if x not in cr]
                 with open(os.path.join(D, "held.json"), "w") as f: json.dump(held, f)
             return self.send(200, {"ok": True, "shadow": (lane_mode != "live") if lane_mode else not cr, "results": [{"seq": f.get("seq"), "wouldCredit": True, "wouldCreditSansLedger": True, "refuse": [], "sigOk": False,
-                                                                          "credited": f.get("seq") in cr} for f in b.get("files", [])]})
+                                                                          "accepted": f.get("seq") in cr, "credited": False} for f in b.get("files", [])]})
         if a == "recheck":   # (the lane's sampled re-checks of the checking server's accepts, RECHECK_ONE_IN: rechecks.log)
             # (every call's results, in order, refused or not: recheck_calls.log, one line a call)
             fl = os.path.exists(os.path.join(D, "recheck_fail"))
@@ -308,6 +317,7 @@ class H(BaseHTTPRequestHandler):
                           key=lambda r: r["seq"] if isinstance(r, dict) else 0)
             lim = max(1, int(b.get("limit") or 100))
             out, more, blocked = [], len(rows) > lim, None
+            credit_final = not os.path.exists(os.path.join(D, "mirror_credit_final_off"))
             for r in rows[:lim]:
                 if isinstance(r, dict) and (r["seq"] in unreadable or r.get("unreadable") is True):
                     more = True
@@ -316,8 +326,8 @@ class H(BaseHTTPRequestHandler):
                     why = r.get("unreadable_reason", read("unreadable_reason", "").strip() or "missing")
                     if why != "none": blocked["reason"] = why
                     break
-                out.append(r)
-            resp = {"ok": True, "files": out, "parked": len(parked_set)}
+                out.append({**r, "credited": not credit_final} if isinstance(r, dict) and "credited" not in r else r)
+            resp = {"ok": True, "creditFinal": credit_final, "files": out, "parked": len(parked_set)}
             if more: resp["more"] = True
             if blocked is not None: resp["blocked"] = blocked
             return self.send(200, resp)
@@ -375,7 +385,7 @@ class H(BaseHTTPRequestHandler):
                     json.dump({"tries": tries_map, "parked": parked_list, "reasons": reasons_map}, f)
             log("mirror_body_unreadable.log", {"seq": seq, "acceptance": identity, "park_after": park_after, "tries": tries, "parked": parked})
             return self.send(200, {"ok": True, "tries": tries, "parked": parked})
-        if a == "mirror_requeue":
+        if a in ("mirror_requeue", "mirrored"):
             if os.path.exists(os.path.join(D, "mirror_off")): return self.send(404, {"error": "mirror_disabled"})
             if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
             identities = b.get("acceptances")
@@ -391,8 +401,22 @@ class H(BaseHTTPRequestHandler):
                        or not isinstance(x["acceptedAt"], str) or not 1 <= len(x["acceptedAt"]) <= 40
                        for i, x in enumerate(identities))):
                 return self.send(400, {"error": "bad_request"})
-            if not isinstance(b.get("reason"), str) or not b["reason"].strip() or len(b["reason"].encode("utf-16-le")) // 2 > 240:  # JS length: UTF-16 units
+            if a == "mirror_requeue" and (not isinstance(b.get("reason"), str) or not b["reason"].strip() or len(b["reason"].encode("utf-16-le")) // 2 > 240):  # JS length: UTF-16 units
                 return self.send(400, {"error": "bad_request"})
+            if a == "mirrored" and (not isinstance(b.get("mirror_sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", b["mirror_sha"])):
+                return self.send(400, {"error": "bad_request"})
+            if a == "mirrored":
+                try:
+                    reported_at = time.time()
+                    # Older clients omit the landing time; report time is its safe upper bound.
+                    value = b.get("mergedAt", datetime.fromtimestamp(reported_at, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+                    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", value):
+                        raise ValueError("invalid mergedAt")
+                    stamp = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+                    if stamp > reported_at or any(datetime.fromisoformat(x["acceptedAt"].replace("Z", "+00:00")).timestamp() > stamp for x in identities):
+                        raise ValueError("mergedAt outside acceptance/report bounds")
+                except (ValueError, TypeError, OverflowError):
+                    return self.send(400, {"error": "bad_request"})
             identities = [{k: x[k] for k in ("seq", "claim", "hzKeyId", "hzSeq", "acceptedAt")} for x in identities]
             current = json.loads(read("mirror_pending.json", "[]"))
             completed = json.loads(read("mirror_identities.done", "[]"))
@@ -400,21 +424,19 @@ class H(BaseHTTPRequestHandler):
             parked_set = set(json.loads(read("mirror_parked.json", '{"parked":[]}')).get("parked", []))
             matching = []
             for x in identities:
-                if x not in matching and x not in completed and x["seq"] not in landed and x["seq"] not in parked_set and any(isinstance(r, dict) and r.get("acceptance") == x for r in current): matching.append(x)
-            if os.path.exists(os.path.join(D, "mirror_requeue_fail")): return self.send(503, {"error": "unavailable"})
+                if x not in matching and x not in completed and x["seq"] not in landed and x["seq"] not in parked_set and any(isinstance(r, dict) and r.get("acceptance") == x and (a != "mirror_requeue" or r.get("credit") not in ("ok", "refused")) for r in current): matching.append(x)
+            if os.path.exists(os.path.join(D, "mirrored_fail" if a == "mirrored" else "mirror_requeue_fail")): return self.send(503, {"error": "unavailable"})
             seqs = [x["seq"] for x in matching]
+            if a == "mirrored":
+                log("mirrored.log", {"seqs": seqs, "acceptances": matching, "mirror_sha": b["mirror_sha"], "mergedAt": value, "already": b.get("already", False), "lagSeconds": b.get("lagSeconds")})
+                with open(os.path.join(D, "mirrored.done"), "a") as f: f.write(" ".join(str(x) for x in seqs) + "\n")
+                return self.send(200, {"ok": True, "updated": len(seqs)})
             with open(os.path.join(D, "mirror_identities.done"), "w") as f: json.dump(completed + matching, f)
             reason = b["reason"].strip()
             queue_reason = "already proved: " + reason[len("already_proved:"):].strip() if reason.startswith("already_proved:") else "mirror: " + reason
             log("mirror_requeued.log", {"seqs": seqs, "acceptances": matching, "reason": reason, "queueReason": queue_reason})
             with open(os.path.join(D, "mirror_requeued.done"), "a") as f: f.write(" ".join(str(x) for x in seqs) + "\n")
             return self.send(200, {"ok": True, "updated": len(seqs)})
-        if a == "mirrored":   # logged to mirrored.log; its seqs no longer pending (mirrored.done); mirror_kill as above
-            if os.path.exists(os.path.join(D, "mirror_kill")): return self.send(403 if os.path.exists(os.path.join(D, "mirror_kill_403")) else 409, {"error": read("mirror_kill", "").strip() or "accept_killed"})
-            if os.path.exists(os.path.join(D, "mirrored_fail")): return self.send(503, {"error": "unavailable"})   # (a report lost)
-            log("mirrored.log", {"seqs": b.get("seqs"), "mirror_sha": b.get("mirror_sha"), "already": b.get("already", False), "lagSeconds": b.get("lagSeconds")})
-            with open(os.path.join(D, "mirrored.done"), "a") as f: f.write(" ".join(str(x) for x in b.get("seqs", [])) + "\n")
-            return self.send(200, {"ok": True, "updated": len(b.get("seqs", []))})
         if a == "main_state":
             if os.path.exists(os.path.join(D, "main_state_error")): return self.send(503, {"ok": False, "error": "unavailable"})
             d = read("main_state_delay", "").strip()

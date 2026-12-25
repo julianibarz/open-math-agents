@@ -201,8 +201,8 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
 # (ASHADOW), in ONE call, with what the server's result says of each (content_sha256, env_commit, its signed receipt when
 # it has one). Shadow (the site's OMA_ACCEPT_SHADOW): the site only records what it would decide; this run reads nothing
 # from the answer but counts for the log. Live (the site's OMA_ACCEPT_CREDIT, off by default): a file the site answers
-# credited (state 'accepted' there: final, credit owed, mirrored to main later by tools/accept_mirror*) is no longer
-# landed nor reported here (VERDICT credited, REPORTED); every other file lands as before. An answer lost or late: the
+# accepted (state 'accepted' there: checked, waiting to land through tools/accept_mirror*) is no longer
+# landed nor reported here (VERDICT mirror_pending, REPORTED); every other file lands as before. An answer lost or late: the
 # files land as before (one the site made 'accepted' meanwhile is no longer held: the renewal before the push drops it).
 # Best effort, never in the lane's way: one try, cut at SITE_ACCEPT_SHADOW_TIMEOUT (10 s, 1..30), its token at 5 s, no
 # retry, no pause, never past land_until or the run's deadline; any failure is logged and the landing goes on. Not with
@@ -479,9 +479,9 @@ accept_index_commit() {
 # accept_admit <index> <env_commit> <main>: the lane's own landing rules on the file, as plan() applies them before a
 # landing, against <main>: the commit of main the site's index describes (accept_index_commit), the one the accept call
 # binds (admitAt) and the site checks in the row's own transaction (lib/acceptshadow.ts admit_stale). "ok", else why
-# not. The site credits a file at acceptance only on "ok" (lib/acceptshadow.ts not_admitted), so a file the site makes
-# final there passed them too: review P1-4 (accept_shadow ran before plan(): a shorter replacement that dropped main's
-# -- Credit: or -- Source: lines, or a proof of a statement flagged in review, could be credited and made final). r2
+# not. The site accepts a file for mirroring only on "ok" (lib/acceptshadow.ts not_admitted), so a file accepted
+# there passed them too: review P1-4 (accept_shadow ran before plan(): a shorter replacement that dropped main's
+# -- Credit: or -- Source: lines, or a proof of a statement flagged in review, could be accepted for mirroring). r2
 # review P1-b: they were read at START (main as the claim began), so a flag, a rule change or a land stop that reached
 # main while the claim was checked was bypassed; no <main>: 'no_index_commit' (never "ok"). Whether the file is new or a
 # replacement is read on <main> too (not STATUS, START's). r3 review P1-b: a statement or reduction <main> already has
@@ -596,16 +596,16 @@ accept_send() {
   code=$(OIDC="$oidc" jq -nc --arg c "$CLAIM" --argjson f "$files" '{action: "accept", claim: $c, files: $f, oidc: env.OIDC}' 2>/dev/null |
     curl -sS -m "$m" -o "$ao" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$SITE/api/queue" 2>/dev/null) || code=000
   if [[ $code == 200 ]]; then
-    log "accept shadow: $(jq -r '[.results[]? | select(.wouldCredit == true)] | length' "$ao" 2>/dev/null || echo "?") of $(jq -r 'length' <<< "$files") files would be credited now, $(jq -r '[.results[]? | select(.wouldCreditSansLedger == true)] | length' "$ao" 2>/dev/null || echo "?") with the PR ledger check left out (recorded on the site only)"
+    log "accept shadow: $(jq -r '[.results[]? | select(.wouldCredit == true)] | length' "$ao" 2>/dev/null || echo "?") of $(jq -r 'length' <<< "$files") files would be admitted now, $(jq -r '[.results[]? | select(.wouldCreditSansLedger == true)] | length' "$ao" 2>/dev/null || echo "?") with the PR ledger check left out (recorded on the site only)"
     local s c=0
     while read -r s; do
       for k in "${ks[@]}"; do
         [[ ${SEQ[$k]} == "$s" ]] || continue
-        VERDICT[$k]=credited; REASON[$k]="credited at the checking server's accept"; REPORTED[$k]=1; c=$(( c + 1 ))
-        log "${PATHS[$k]} (receipt $s): credited at the checking server's accept (the site's state 'accepted'): not landed here, mirrored later"
+        VERDICT[$k]=mirror_pending; REASON[$k]="checked, waiting to land"; REPORTED[$k]=1; c=$(( c + 1 ))
+        log "${PATHS[$k]} (receipt $s): checked, waiting to land through the mirror"
       done
-    done < <(jq -r '.results[]? | select(.credited == true) | .seq | numbers | floor' "$ao" 2>/dev/null)
-    (( c == 0 )) || log "accept: $c files credited at the checking server's accept"
+    done < <(jq -r '.results[]? | select(.accepted == true or .credited == true) | .seq | numbers | floor' "$ao" 2>/dev/null)
+    (( c == 0 )) || log "accept: $c files checked, waiting to land through the mirror"
   else
     log "accept shadow: the site answered HTTP $code$(jq -r '.error // empty | strings | select(test("^[A-Za-z0-9_]{1,40}$")) | ": " + .' "$ao" 2> /dev/null) (nothing else changes)"
   fi
@@ -1559,9 +1559,10 @@ credit_json() {  # stdin: "<seq> <state> [<due epoch>]" lines -> the credit acti
 if [[ ${1:-} == --sweep ]]; then
   ans=$(queue_api '{"action": "owed", "limit": 200}') || die "cannot read the credit still owed"
   : > "$BC/credits"; rm -f "$BC/settle"
-  # (state: "accepted" for a file credited at the checking server's accept (the site's OMA_ACCEPT_CREDIT): its landedSha
-  # is the receipt's env_commit, nothing of it is on main yet, and no landing (nor the publisher's store) is involved)
-  jq -r '.files[] | [.seq, .path, .landedSha, (.state // "landed")] | @tsv' <<< "$ans" > "$BC/owed.tsv" || die "cannot read the credit still owed"
+  # (state: "accepted": acceptBasis "mirror" has landedSha = mirror commit (FINAL, new-path only -> added);
+  # "env" (or absent from an older Worker) has landedSha = env_commit (check on_tree for replacements).
+  # No publisher-store settlement is involved for an accepted row.)
+  jq -r '.files[] | [.seq, .path, .landedSha, (.state // "landed"), (.acceptBasis // "env")] | @tsv' <<< "$ans" > "$BC/owed.tsv" || die "cannot read the credit still owed"
   # (which of these landings are the publisher's (round 7): a landing commit without the publisher's Published-by line
   # is a lane's own, decided locally with no store call (main's behaviour, whatever the secret or the store's health);
   # for the line-carrying ones the decision store's own record is asked ONCE for the sweep (publisher_landings_load). A
@@ -1571,16 +1572,20 @@ if [[ ${1:-} == --sweep ]]; then
     while read -r c; do "${G[@]}" merge-base --is-ancestor "$c" ${BATCH_MAIN_REF:-refs/batch/main} 2>/dev/null && echo "$c"; done)
   (( ${#cs[@]} == 0 )) || publisher_landings_load "${cs[@]}" ||
     log "whose landings some of these are could not be read (the decision store): their credit stays owed (next sweep)"
-  while IFS=$'\t' read -r seq p c qs; do
+  while IFS=$'\t' read -r seq p c qs ab; do
     [[ $seq =~ ^[0-9]+$ && $c =~ ^[0-9a-f]{40}$ ]] || continue
-    if [[ $qs == accepted ]]; then   # (credited at acceptance: c, its env_commit, must be on main; the hold and the review
-      # flags as a landing's (credit_one); a replacement when its path is on main at c; never the publisher's store)
+    if [[ $qs == accepted ]]; then   # (basis mirror: c is the mirror commit, new-path only -> added;
+      # basis env (or older Worker): c is env_commit, check on_tree for replacements. Never the publisher's store.)
       if ! "${G[@]}" merge-base --is-ancestor "$c" ${BATCH_MAIN_REF:-refs/batch/main} 2>/dev/null; then
-        log "receipt $seq: its env_commit $c is not on main"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue
+        log "receipt $seq: its ${ab:-env} commit $c is not on main"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue
       fi
-      on_tree "$c" "$p"; ot=$?
-      if (( ot == 2 )); then log "receipt $seq: whether $p replaced a file could not be read"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue; fi
-      st=added; (( ot == 0 )) && st=modified
+      if [[ ${ab:-env} == mirror ]]; then
+        st=added
+      else
+        on_tree "$c" "$p"; ot=$?
+        if (( ot == 2 )); then log "receipt $seq: whether $p replaced a file could not be read"; printf '%s owed\n' "$seq" >> "$BC/credits"; continue; fi
+        st=added; (( ot == 0 )) && st=modified
+      fi
       printf '%s %s\n' "$seq" "$(credit_one "$seq" "$p" "$c" "$st")" >> "$BC/credits"; continue
     fi
     # (a landing commit not on main: put back two hours as owed, else it stays first in line for every sweep)
@@ -2283,7 +2288,11 @@ results() {  # the report: landed / defer / rejected / fault for every file (not
     elif [[ ${1:-} == decided ]]; then   # (SITE_SPLIT=claim, before the handoff: rejected or deferred here, nothing waiting)
       [[ ( -z ${LANDED_AT[$i]:-} && -z ${WAIT[$i]:-} && ( ${VERDICT[$i]} == rejected || ${VERDICT[$i]} == defer ) ) || -n ${EARLY_LANDED[$i]:-} ]] || continue
     fi
-    if [[ -n ${LANDED_AT[$i]:-} ]]; then out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg c "${LANDED_AT[$i]}" '{seq: $s, outcome: "landed", sha: $c}')
+    if [[ -n ${LANDED_AT[$i]:-} ]]; then
+      # committedAt: the landing commit's committer time (the site keeps it apart from when it records the report)
+      local ct; ct=$("${G[@]}" log -1 --format=%ct "${LANDED_AT[$i]}" 2>/dev/null) || ct=""
+      if [[ $ct =~ ^[0-9]+$ ]]; then ct=$(date -u -d "@$ct" +%Y-%m-%dT%H:%M:%SZ); else ct=""; fi
+      out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg c "${LANDED_AT[$i]}" --arg t "$ct" '{seq: $s, outcome: "landed", sha: $c} + (if $t == "" then {} else {committedAt: $t} end)')
     elif [[ ${VERDICT[$i]} == defer ]]; then
       out+=$(jq -nc --argjson s "${SEQ[$i]}" --arg r "${REASON[$i]}" --arg t "$(date -u -d "@${RETRY[$i]:-$(( $(date +%s) + 7200 ))}" +%Y-%m-%dT%H:%M:%SZ)" \
         --arg k "${KEEP[$i]:-}" --arg w "${SLOWREP[$i]:-}" --arg f "${RUNREP[$i]:-}" --arg p "${PASSED[$i]:-}" --arg nl "$(needs_lean "$i" && echo 1)" \
@@ -2355,6 +2364,22 @@ changed_in() {  # <commit> <path>: 0 when the commit holds the file and changed 
   at=$("${G[@]}" rev-parse -q --verify "$1:$2" 2>/dev/null) || return 1
   pa=$("${G[@]}" rev-parse -q --verify "$1^1:$2" 2>/dev/null) || pa=""
   [[ $pa != "$at" ]]
+}
+# Filing-order exemption only: reached_main supplied this first-parent commit. Mirror trailers are not ordinary
+# Receipt: credit records. Verify the exact prerequisite bytes and the same submission's receipt number here.
+# Returns 0 for a match, 1 for a definitive mismatch, 2 when Git could not read it (keep the receipt's place).
+mirror_prereq_same() {
+  local i=$1 p=$2 c=$3 meta body seq path sha actual
+  meta=$("${G[@]}" log -1 --format='%P%x09%an%x09%ae%x09%cn%x09%ce%x09%s' "$c") || return 2
+  awk -F'\t' -v n="$BOT_NAME" -v e="$BOT_EMAIL" '$1 ~ /^[0-9a-f]+$/ && length($1)==40 &&
+    $2==n && $3==e && $4==n && $5==e && $6 ~ /^\[site\] [0-9]+ files \(claim m[0-9]+\)$/ { ok=1 } END { exit !ok }' <<< "$meta" || return 1
+  body=$("${G[@]}" log -1 --format=%B "$c") || return 2
+  while read -r seq path sha; do
+    [[ $seq =~ ^[0-9]+$ && $path == "$p" && ${GROUP[$i]} == *" $seq "* && $sha =~ ^[0-9a-f]{64}$ ]] || continue
+    actual=$(timeout -k 2 30 "${G[@]}" cat-file blob "$c:$p" < /dev/null | sha256sum | cut -c1-64) || return 2
+    [[ $sha == "$actual" ]] && return 0
+  done < <(sed -n 's/^Mirrored: //p' <<< "$body")
+  return 1
 }
 claim_held() {  # <index> <claims, comma-joined>: 0 when one of them held that receipt, as the site recorded it
   local c; local -a cs=()
@@ -2512,7 +2537,11 @@ for (( i = 0; i < N; i++ )); do
         if (( rc == 0 && t > AT[i] )); then
           s=$(awk -v p="$pre" -v c="$c" '$2 == p && $5 == c { print $1; exit }' "$BC/landed-receipts")
           if [[ ! ( $s =~ ^[0-9]+$ && ${GROUP[$i]} == *" $s "* ) ]]; then
-            VERDICT[$i]=rejected; REASON[$i]="filed early: received before its prerequisite $pre was on main; send it again now that it is"; continue
+            mirror_prereq_same "$i" "$pre" "$c"; rc=$?
+            if (( rc == 2 )); then keep_place "$i" "whether $pre reached main through the mirror could not be read (filing order)"; continue; fi
+            if (( rc != 0 )); then
+              VERDICT[$i]=rejected; REASON[$i]="filed early: received before its prerequisite $pre was on main; send it again now that it is"; continue
+            fi
           fi
         fi
       elif (( other )); then   # its prerequisite in this claim, from another submission: on main only with this commit
@@ -2741,7 +2770,7 @@ store_offered_elsewhere() {
   grep -xE '[0-9]{1,18}' <<< "$out"
   return 0
 }
-# a file whose statement or reduction in this claim waits (deferred, waiting, or faulted), waits with it; whole chains,
+# a file whose statement or reduction in this claim waits (including the mirror), waits with it; whole chains,
 # until nothing changes (also before each check phase, below)
 defer_dependents() {
   local pass i j pre moved
@@ -2751,7 +2780,10 @@ defer_dependents() {
       [[ -z ${VERDICT[$i]} && -z ${WAIT[$i]:-} ]] || continue
       pre=$(prerequisite_of "${PATHS[$i]}") || continue
       for (( j = 0; j < N; j++ )); do
-        if [[ ${PATHS[$j]} == "$pre" && ( ${VERDICT[$j]} == defer || ${VERDICT[$j]} == fault || -n ${WAIT[$j]:-} ) ]]; then
+        [[ ${PATHS[$j]} == "$pre" ]] || continue
+        if [[ ${VERDICT[$j]} == mirror_pending || ${VERDICT[$j]} == credited ]]; then
+          VERDICT[$i]=defer; REASON[$i]="its $pre is checked, waiting to land through the mirror"; RETRY[$i]=${RETRY[$j]:-$(( $(date +%s) + 900 ))}; moved=1
+        elif [[ ${VERDICT[$j]} == defer || ${VERDICT[$j]} == fault || -n ${WAIT[$j]:-} ]]; then
           VERDICT[$i]=defer; REASON[$i]="its $pre waits"; RETRY[$i]=${RETRY[$j]:-$(( $(date +%s) + 900 ))}; moved=1
         fi
       done
@@ -2939,6 +2971,7 @@ if (( second_try_ok )); then
 fi
 if (( REMOTE )); then   # (the files accepted so far are on the tip the files left to check here are checked on)
   # (not a file an earlier run landed: on START already, or replaced on main since)
+  # Mirror-owned files stay out: defer_dependents keeps their dependents from checking until they land on main.
   acc=(); for (( i = 0; i < N; i++ )); do
     [[ ${VERDICT[$i]} == accepted ]] || continue
     [[ -n ${LANDED_AT[$i]:-} ]] && "${G[@]}" merge-base --is-ancestor "${LANDED_AT[$i]}" "$START" 2>/dev/null && continue
@@ -3164,9 +3197,9 @@ plan() {  # $1 main as fetched: LANDED (indexes; only those in ONLY when it is s
           if [[ ${VERDICT[$j]} == accepted && -z ${LANDED_AT[$j]:-} && -n ${PENDING[$j]:-} ]]; then
             POSTPONED+=("$i"); [[ ${PENDING[$j]} == s ]] && POSTPONE_S=1; continue
           fi
-          # (credited at the checking server's accept: final on the site, on main once mirrored (tools/accept_mirror*):
+          # (checked and waiting to land through tools/accept_mirror*:
           # this file waits for it, never rejected for it, review P1-5)
-          if [[ ${VERDICT[$j]} == credited ]]; then plan_block "$i" "its $pre was credited at the checking server's accept and is not on main yet" 900; continue; fi
+          if [[ ${VERDICT[$j]} == mirror_pending || ${VERDICT[$j]} == credited ]]; then plan_block "$i" "its $pre is checked, waiting to land through the mirror" 900; continue; fi
           if [[ ${VERDICT[$j]} == defer ]]; then plan_block "$i" "its $pre waits" 7200; else VERDICT[$i]=rejected; REASON[$i]="its prerequisite $pre in this claim was not merged"; fi
           continue
         else
@@ -3355,7 +3388,7 @@ reserve_landed() {  # the landing's final path reservation (see the push loop): 
   if (( rr == 1 )); then
     for i in "${LANDED[@]}"; do
       by=$(awk -F'\t' -v p="${PATHS[$i]}" '$1 == p { print $2; exit }' "$BC/reserve-lost.tsv")
-      [[ -z $by ]] || keep_place "$i" "reserved by the site for its $by (credited at acceptance): not landed beside it, tried again"
+      [[ -z $by ]] || keep_place "$i" "reserved by the site for its $by (checked, waiting to land): not landed beside it, tried again"
     done
     return 1
   fi
@@ -3936,7 +3969,7 @@ recheck_report mismatch   # (RECHECK_ONE_IN > 0 only: a mismatch here, and any t
 # never the previous wave's kept LANDED subset (kept_plan only validates files already in that subset).
 land_coalesce_wait
 accept_shadow   # (SITE_ACCEPT_SHADOW=1 only: the site's record of the checking server's accepts, and with the site's
-# OMA_ACCEPT_CREDIT the files it credited then, taken out of this landing; never fails, never waits past its cut; none
+# OMA_ACCEPT_CREDIT the files it accepted for mirroring, taken out of this landing; never fails, never waits past its cut; none
 # from a runner that saw a mismatch)
 recheck_report match   # (the matches AFTER the accept: their rows exist then; r2 review P2)
 has_accepted=0; for (( i = 0; i < N; i++ )); do [[ ${VERDICT[$i]} == accepted && -z ${LANDED_AT[$i]:-} ]] && has_accepted=1; done
@@ -4124,7 +4157,7 @@ if (( has_accepted )); then
     if (( rt == 2 )); then lu_sleep 1; continue; fi
     # (the final reservation of every landed path, while .github/path-reserve is on on the main pushed onto
     # (tools/path_reserve.sh; Julian's P1, 19 Dec 13:36Z): each path as its receipt's own landing (never held by that
-    # receipt's own acceptance); a path the site reserved for ANOTHER receipt credited at acceptance keeps its place,
+    # receipt's own acceptance); a path the site reserved for ANOTHER receipt waiting for the mirror keeps its place,
     # planned again without it; no answer: not pushed, again after a pause. Direct gate workers reserve here, before
     # their gate re-check and the deadline, push-time and merger-window checks, so no slow request sits between those
     # checks and the push; every other lane keeps its reservation right before the push, after those checks.)

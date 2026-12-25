@@ -2,41 +2,59 @@
 
 Status: OFF by default (`SITE_ACCEPT_MIRROR` unset or not `1`). Go-live order: `docs/accept-live-runbook.md` (on `claude/accept-live-r1`).
 
-With credit at hz1 acceptance, the site credits a file once the checking server accepts it with a signed receipt. The
-file then waits in the site's queue as state `accepted`, `mirror_state = 'pending'`. The mirror puts these files on main
-in a few large commits, up to `ACCEPT_MIRROR_MAX` (2000) files each, instead of one push per claim. It reports each file
-back with the queue's `mirrored` action (the site then sets `mirror_state = 'done'`).
+The mirror puts accepted files on LIVE in commits of at most `ACCEPT_MIRROR_MAX` (2000) files and
+reports the exact acceptance identity and landing SHA. Acceptance credit uses two independent Worker
+switches, both default OFF; `"1"` enables them using the existing switch parsing:
 
-Mirroring never changes credit or points and never rewrites the receipt chain. It copies bytes the site has already
-decided on and reports where they are.
+| `OMA_ACCEPT_CREDIT` | `OMA_ACCEPT_CREDIT_FINAL` | Acceptance credit policy |
+|---|---|---|
+| unset or not `"1"` | any value | Disabled; FINAL alone has no effect. Every read, payment and view is main's (draining included). |
+| `"1"` | unset or not `"1"` | At acceptance, exactly as on main: credit is owed immediately and may be swept/paid before mirroring. |
+| `"1"` | `"1"` | Deferred: acceptance is provisional; new points wait for verified mirroring or real landing. |
+
+With both switches on, acceptance means **checked, waiting to land**. The receipt remains `accepted`,
+`mirror_state = 'pending'`, without credit or a landing timestamp. Only `mirrored` latches mirror finality
+and makes provisional credit owed. At-acceptance credit keeps its original score time and is never
+re-awarded by mirroring. The latch is idempotent, survives later main edits and switch changes, and
+never reopens settled credit. Existing mirror identity validation applies in both credit modes.
+For provisional duplicates in FINAL mode, the first real landing owns payment (lowest receipt seq for
+duplicates in one mirror report). Only real landings count, never shadow `would_credit` decisions.
+The decision is latched at mirroring; later landings cannot block the owner's sweep or delayed `ok`.
+Ordinary shorter-proof landings retain main's rule: record the shorter proof and keep the first solve.
 
 ## Already-proved requeue and credit
 
-An exact-parent recheck hit is never landed. The mirror calls `mirror_requeue` with
-`already_proved:<detail>`; the site returns the matching acceptance to state `queued`, clears its
-pending mirror state and accept reservation, restores one attempt (minimum zero), and stores the
-queue reason `already proved: <detail>`. A live-lane skip mark sends it to the normal GitHub lanes
-instead of immediately repeating the same acceptance.
+An exact-parent recheck hit is never landed. For provisional acceptances, the mirror calls `mirror_requeue` with
+`already_proved:<detail>`; the site returns the matching acceptance to `queued`, clears its pending
+mirror state, credit and accept reservation, restores one attempt (minimum zero), and stores the
+reason `already proved: <detail>`. A provisional requeued row gets **no new credit**; recorded
+at-acceptance and settled credit are preserved. Definitive basis skips, path
+conflicts and duplicates also return to the queue with their reason. Inconclusive HOLDs stay pending.
+A live-lane skip mark directs requeues to the normal GitHub lanes for a fresh check.
 
-The report echoes the acceptance identity from `mirror_pending` (claim, signed hz1 key/counter and
-acceptance time). All comparisons and writes share one D1 transaction. A duplicate report, a report
-for an older acceptance of the same seq, or a report after a completed mirror changes nothing.
-The reason and identity are saved in `$BC/mirror.already-proved.jsonl`. Reports use `queue_api`'s three
+Both mutation reports echo the acceptance identity from `mirror_pending` (claim, signed hz1
+key/counter and acceptance time). All comparisons and writes share one D1 transaction. Duplicate
+reports, reports for an older acceptance of the same seq, and requeues after a completed mirror
+change nothing. The job's skip cache also includes this identity, so a newer acceptance is checked anew.
+Reasons and identities are saved in `$BC/mirror.already-proved.jsonl`. Reports use `queue_api`'s three
 attempts with 5/10-second backoff. Failure keeps the row out of the landing, resets the cursor and
-exits 5; the next pass retries the saved report for that exact identity, even if main changed again.
-A newer acceptance must receive its own recheck. A successful report removes the row from mirror pending.
+exits 5; the next pass retries the exact saved identity. A successful requeue removes mirror pending.
 
-**Credit on this main stays governed by acceptance, not mirroring.** `acceptCreditStmts` sets
-`credit = 'owed'` and `landed_at` at acceptance, before bytes land. There is no automatic revocation
-policy (`lib/acceptshadow.ts` explicitly forbids one). On this branch a requeued row keeps its points,
-including while it waits to be checked again. Requeue preserves `credit`, `would_credit`, `would_credit_sans_ledger`, `credit_due`,
-`landed_at`, `landed_sha`, the credit audit (`sub_accept_double`) and any points already granted.
-`owed()` selects only `accepted`/`landed`, and the verdict gate refuses uncredited queued rows:
-after requeue an unpaid credit label remains stored but is no longer swept while queued.
-`credit()` still records an in-flight award's late `ok` against a retained credit label. Already-granted
-credit is not clawed back or awarded again on a later acceptance/landing of the same receipt.
-The other team must decide whether a different policy is wanted; this port adds none of the
-credit-final-at-mirror changes.
+A completed mirror cannot be un-finalized or requeued. Already recorded acceptance credit is
+preserved: at-acceptance rows with credit and their original `landed_at` retain `credit`, `credit_due`,
+`landed_at`, `landed_sha`, `would_credit`, `would_credit_sans_ledger` and their audit across requeue.
+Reacceptance and landing never re-award or rescore them; `/api/verdict` acknowledges `credit = 'ok'`
+without ledger work. In FINAL mode, settled `ok`/`refused` rows without a legacy timestamp also remain untouched by requeue.
+Provisional rows have no recorded score time: requeue clears their credit labels, hypothetical flags
+and audit, so they still show no points. With FINAL on or acceptance off, ledger status counts final mirrors and durable legacy credit,
+including after rechecks replace the hypothetical flags, but never counts a pending provisional row as credited.
+
+`OMA_ACCEPT_CREDIT` remains the live-acceptance switch: OFF stops new live acceptances but permits existing rows to drain through
+mirror mutations. `OMA_ACCEPT_CREDIT_FINAL` selects deferred credit only when CREDIT is also `1`.
+Leaving FINAL off preserves at-acceptance credit on upgrade. Shadow calls and ordinary landings retain
+existing credit; switch changes never revoke recorded points or reopen settled credit. Turning acceptance
+off keeps recorded acceptance credit and completed mirrors payable through the ordinary sweep.
+A delayed sweep `credit: "ok"` is recorded even after requeue, so an in-flight award is never paid twice.
 
 ## Turning it off
 
@@ -47,7 +65,10 @@ credit-final-at-mirror changes.
    are `parked`). Continue the mirror lane,
    or trigger it with `gh workflow run batch-pr.yml --ref main -f lane=mirror`. With acceptance credit off,
    `mirror_pending`, `mirror_body_unreadable`, `mirrored` and `mirror_requeue` still work, even with `OMA_ACCEPT_SHADOW=0`.
-   Existing accepted rows remain payable through `owed` and `/api/verdict`, including after mirroring.
+   Existing at-acceptance credit remains payable through `owed` and `/api/verdict`, including after mirroring.
+   Rows still provisional when CREDIT is turned off remain unpaid until `mirrored` records their exact landing;
+   that report makes credit owed at the landing time, and `owed` plus `/api/verdict` settle it with CREDIT off
+   regardless of FINAL. Keep the credit sweep running until this payable backlog is empty too.
 3. Once the pending count is zero (and any parked rows have been inspected/resolved), set `SITE_ACCEPT_MIRROR=0` (for example,
    `gh variable set SITE_ACCEPT_MIRROR --body 0`).
 
@@ -180,6 +201,11 @@ are satisfied. Accepted rows are not claimable by lanes until requeued; disablin
   WHERE state = 'accepted' AND credit IN ('owed', 'held', 'withheld');
   ```
 
+  If FINAL was on, provisional rows have no promised acceptance credit and cannot be paid by this sweep.
+  Recover any real landings first, as above. Still-unlanded provisional rows may then be requeued; their
+  provisional labels, hypothetical flags and audit are cleared, and normal lanes must land them before
+  points become due. Keep CREDIT off throughout: ordinary landing credit needs no re-enable of acceptance.
+
 Only then run this in the authenticated shell, using the helper above. It echoes the exact acceptance identities
 and restarts at `after:0` after each batch. Reports are idempotent and cannot requeue a mirror already acknowledged
 as complete, but they do not detect an unacknowledged push themselves:
@@ -200,11 +226,19 @@ done
 
 Confirm the `mirror_pending` SQL count is zero and leave `SITE_ACCEPT_MIRROR=0`. Requeued rows become claimable by normal GitHub lanes;
 their retained unpaid credit is not swept while queued or rejected, but is payable on a later acceptance/landing.
+Provisional rows from FINAL mode remain unpaid after requeue and become payable only after a real landing.
 Already-granted points never drop: disabling, mirroring, requeueing and later rejection do not revoke them.
 As a follow-up, `mirror_requeue` could refuse rows whose bytes are already on main (and recover proven prior
 landings) to guard against operator mistakes. That guard is not implemented; the prerequisites above are required.
 
 ## Known issues
+
+- (fixed in r5) The FINAL owner check now dates an ordinary landing by its commit time (`committedAt` in the landed
+  report from `tools/site_batch.sh`, kept in `sub_landed_commit`), not by when its report reached the site; reports
+  without it fall back to `landed_at` as before.
+- (fixed in r5) With final credit off (either switch), the mail, `/account/work`, counts, `/r/<seq>` and
+  `/api/desk/taken` read as main does; a row an earlier FINAL deployment left provisional (`sub_accept.credited_at`
+  NULL) stays waiting and unpaid by its own record.
 
 From the round-4 reviews (Codex and Neon):
 - A same-path credit edge case under at-acceptance credit is tracked separately.
@@ -213,8 +247,6 @@ From the ON-fix r2 reviews (fresh Codex LGTM, Neon LGTM; no content, wrong-skip 
 - (liveness, Codex) the merger-cadence hold's start time is per LIVE, so a main that keeps moving can prolong it.
   Fix: persist the first cadence-only hold time across LIVE changes and passes, and expire it after a bounded
   interval; lost-push recovery stays fail-closed.
-- (P2, Codex) `credit_owed` in the summary (lib/submitstore.ts ~2978) still counts requeued/rejected rows whose
-  preserved `credit='owed'` label `owed()` excludes; separate those labels from the payable backlog.
 
 ## Fixed after round 2
 
@@ -311,14 +343,28 @@ increments by 1, and once it reaches `park_after` the site sets `sub_accept.mirr
 `sub_accept.mirror_park_reason = 'body_unreadable'`. It never touches `sub_queue` or any credit field. Authentication
 and kill-switch gating are identical to `mirrored` and `mirror_requeue`.
 
-`mirrored {seqs, mirror_sha, already?, lagSeconds}` returns `{ok, updated}`. It records that the bytes of those
-receipts are on main in `mirror_sha` (40 hex) and sets `mirror_state = 'done'` and `mirror_at`. `seqs` holds 1 to 2000
-receipt numbers, so `ACCEPT_MIRROR_MAX` is capped at 2000. It is idempotent (only rows still `pending` in state
-`accepted` change; `updated` counts them) and never credits.
+`mirrored {seqs, acceptances, mirror_sha, mergedAt?, already?, lagSeconds}` returns `{ok, updated}`. Echo the
+persisted `acceptance` objects in seqs order. A matching pending row latches `mirror_state = 'done'`,
+records the actual landing SHA/time and makes provisional credit creditable. Recorded at-acceptance
+credit keeps its original score time and is never re-awarded. `seqs` holds 1–2000 receipt numbers.
+Duplicate or stale-identity reports do nothing. Already settled `ok`/`refused` credit is never reopened.
 
-- `already: true` means the files were on main before the mirror ran. `mirror_sha` is then main's tip at the time it
-  looked.
-- `lagSeconds` is `{min, median, max, n}`: the time in seconds from `accepted_at` until the file was on main.
+- `mergedAt` is the authenticated mirror commit's committer timestamp (ISO), not the report time. It must be
+  no later than the report and no earlier than any echoed `acceptedAt`. For provisional credit, the store
+  persists it as `landed_at` for scoring, so a delayed report after catalogue reclassification keeps the score
+  earned when it landed. Recorded at-acceptance credit retains its original `landed_at`.
+  `mirror_at` and `updated_at` still record when the site received the report.
+  Older clients may omit `mergedAt`: the landing time is then unknown, so `landed_at` uses report time
+  as a safe upper bound (still no earlier than `acceptedAt`). Such reports cannot recover historical
+  scoring across catalogue changes; send the actual commit time when available. An explicitly invalid,
+  null, future, or pre-acceptance timestamp is rejected rather than replaced by this fallback.
+
+- `already: true` means a first-parent bot mirror commit with the exact `Mirrored:` line was recovered.
+  Its tree must contain the signed blob and its parent must not already contain that entry. `mirror_sha`
+  is that original commit, even when LIVE now has a shorter replacement or a changed checking basis.
+- A bare identical blob on main is not evidence that this row landed and grants no new credit.
+  Recorded at-acceptance credit remains preserved.
+- `lagSeconds` is `{min, median, max, n}` from `accepted_at` to the observed report.
 
 `mirror_requeue {seqs, acceptances, reason}` returns `{ok, updated}`. Echo each `acceptance` object
 in `seqs` order (1–2000 rows); do not reconstruct identities from current rows. `reason` is a nonempty
@@ -354,7 +400,7 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    (2000 at most, the most `mirrored` takes) and `ACCEPT_MIRROR_MB` (64) MB of content. A first row over the byte cap is
    taken alone.
    - The cursor (`$BC/mirror.cursor`, kept for the whole job) moves past every row read, stuck ones included, so rows
-     that stay pending (mismatches, conflicts) never starve the later ones. It goes back to 0 at the end of the queue,
+     that stay pending (inconclusive holds) never starve the later ones. It goes back to 0 at the end of the queue,
      so stuck rows are looked at again once per pass. A run goes back to 0 at most once, and only when it started past
      the first row, so rows stuck at the head of the queue are read once a run, not every other round.
    - The cursor is saved only once the round is done. A round that the run's deadline (`ACCEPT_MIRROR_DEADLINE`)
@@ -375,17 +421,20 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      hex. Otherwise the row is skipped, so no commitless `Land-audit:` line can trip a false land-audit stop.
    - The fields are read with a `\x1f` separator and a closing `END` field: an empty or missing field (a null record,
      an empty path) never shifts the others.
-   - Any mismatch is logged and the file stays pending. It is never mirrored.
+   - A definitive mismatch with a persisted identity is requeued only after landing recovery rules out an
+     earlier landing. Unknown/rotated keys and local `hash-object` failures stay pending; local failures
+     never create saved requeue evidence. Unreadable rows without usable identity/binding stay pending.
 3. **Compare with main.** It fetches only main's tip and trees into a blob-less clone (`--depth=1 --filter=blob:none`
    on every fetch).
    No checkout is made. The already-proved recheck reads its four rule/data files from the exact parent, and incumbent proof blobs only when a length comparison is needed. The comparison and the commit are made once per commit of
    main: the waits for the merger's turn and the push gap fetch again and reuse them while main has not moved.
-   - **Recover completed landings first:** bounded first-parent history, a bot mirror commit's exact
-     `Mirrored:` trailer and its changed-to-signed-blob tree entry recover the original landing SHA,
-     even after later deletion, replacement, rule edits or expiry. Incomplete history/trees hold any
-     proposed requeue inconclusively. This also precedes saved requeue retries.
-   - **Check the accepted basis (`basis_on_live`):** before adding a file or reporting previously unconfirmed identical bytes on
-     main, the signed record's `env_commit` must be a proven ancestor of fetched main (`LIVE`) according to GitHub compare (see Running). Compare watched trees with
+   - **Recover completed landings first:** bounded first-parent history, a single-parent bot mirror commit's
+     exact `Mirrored: <seq> <path> <sha256>` trailer and its changed-to-signed-blob tree entry recover the original
+     landing SHA, even after later deletion, replacement, rule edits or expiry. Verify the landing and parent
+     trees. Recovered rows bypass later receipt/basis/recheck/conflict decisions and saved requeue retries;
+     incomplete history or trees hold any proposed requeue inconclusively.
+   - **Check the accepted basis (`basis_on_live`):** before adding an unlanded file, the signed record's
+     `env_commit` must be a proven ancestor of fetched main (`LIVE`) according to GitHub compare (see Running). Compare watched trees with
      one `diff-tree -r --no-renames --name-only` per distinct env and LIVE, using NUL-separated paths,
      with `GIT_NO_LAZY_FETCH=1`, then match each row's paths in Bash:
      - the root's `content/proposals/<root>.json` and `content/physics/problems/<root>.json`;
@@ -419,11 +468,11 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      `tools/landing_recheck.py`, `tools/prooflen.py` and the existing `data/twins.json` from the exact
      `LIVE` parent. Reuse lint's twin and reduction/step ancestry rules and prooflen's 5% plus
      20-character shortening rule. Exact-path tree queries identify incumbents; only length checks
-     fetch incumbent bytes. Missing/unreadable inputs hold. Identical already-present bytes keep
-     the existing recovery/report path; shorter replacements keep the existing conflict policy.
+     fetch incumbent bytes. Missing/unreadable inputs hold. Identical already-present bytes without a
+     verified mirror landing are duplicates, with no new provisional credit; shorter replacements keep the
+     conflict policy.
      A changed LIVE rebuilds the plan and reruns the check. Hits use the identity-bound requeue above.
-   - **Batch additions:** compare every candidate's watched paths/modules with the **whole batch's additions**,
-     including when the candidate's own bytes are already on main. Hold affected dependents and rebuild the
+   - **Batch additions:** compare every unlanded candidate's watched paths/modules with the **whole batch's additions**. Hold affected dependents and rebuild the
      add/report lists before writing the commit. For example, a proof of `demo-id` cannot land or be reported
      alongside a new `statements/demo_id.lean`. These provisional batch holds are retryable, not skip-listed;
      if the collider lands, the next pass checks its actual env→LIVE change.
@@ -441,17 +490,22 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
      Ages come from the row's `acceptedAt`, not first observation. The count uses ages strictly over 24 hours;
      oldest age is rounded down to whole hours (0 with no known age). Invalid/missing/future dates contribute
      no age. LtS can alert on these metrics without changing retry eligibility.
-   - **Same blob already on main:** reported with `already: true`, and no commit is made for it.
-   - **Other bytes on main:** this is a `mirror_conflict`. The tool logs it, adds a warning annotation with provenance when available (usually unknown in a depth-1 workspace), and leaves the file pending. It is not looked at again in this job (`$BC/mirror.skip`). The
-     other files still go ahead. Looking up that commit shares one budget for the whole run, `ACCEPT_MIRROR_ORIGIN_S`
+   - **Same blob already on main:** without this row's verified mirror landing, requeue without new provisional
+     credit; recorded at-acceptance credit is preserved. If history is incomplete, hold instead.
+   - **Other bytes on main:** this is a `mirror_conflict`. The tool logs it, adds a warning annotation with
+     provenance when available (usually unknown in a depth-1 workspace), and requeues without new provisional
+     credit; recorded at-acceptance credit is preserved. It is not looked at again for this acceptance in this
+     job (`$BC/mirror.skip`). The other files still go ahead. Looking up that commit shares one budget for the whole run, `ACCEPT_MIRROR_ORIGIN_S`
      (120 s; each look at most 60 s, never past the deadline); once it is spent, the conflicts left are still noted and
      warned about, with "not looked up".
    - **Main's bytes came from a merged pull request** (for example a shorter proof accepted over a PR-merged one): a
      `mirror_conflict_pr_merged`, with the pull request's number. The site's path barrier should have refused that
      accept. That barrier (merged PRs stay a path barrier until main_sync passes the merge) is live P1-2 of the
      shadow-accept review, fixed site-side on `claude/shadow-accept-r2`. Until then, these rows need the site's
-     decision; the mirror never retries them in the job.
-   - **Two pending receipts for one path with different bytes:** only the lower `seq` is mirrored.
+     recheck; the mirror requeues them without new provisional credit; recorded at-acceptance credit is preserved.
+   - **Two pending receipts for one path, even identical bytes:** only the lower `seq` is mirrored;
+     the duplicate is requeued without new provisional credit; recorded at-acceptance credit is preserved.
+     Other provisional batch conflicts remain held until a later check.
 4. **Commit.** It builds one commit on main as fetched, using a temporary index (read-tree, update-index,
    `write-tree --missing-ok`, every step with `GIT_NO_LAZY_FETCH=1`, as `tools/batch_lib.sh`). Without `--missing-ok`,
    write-tree fetched each of main's ~156k existing blobs one at a time. The commit has:
@@ -471,12 +525,16 @@ It asks `mirror_pending` again right before every push, so a switch thrown durin
    - `--force-with-lease` on main as fetched.
 
    If main moved or the server failed, it fetches main again, rebuilds the commit and retries with backoff, up to
-   `ACCEPT_MIRROR_TRIES` (6) times. A push whose answer was lost counts as done when its SHA is main's tip (`ls-remote`), or the bounded first-parent history contains this mirror's commit and its exact message/trailers, with the receipt blobs still present in both that commit and LIVE. Missing history, a page boundary before the landing, malformed metadata, or blob mismatches hold without another push. The same history detects merger turns beneath site landings. A
-   refusal a retry cannot change (a protected branch, a declined push or a missing permission) stops the run. Nothing
-   of a round (its files, a lost push) is carried into the next round.
+   `ACCEPT_MIRROR_TRIES` (6) times. A push whose answer was lost counts as done when its SHA is main's tip (`ls-remote`), or the bounded first-parent history contains this mirror's commit and its exact message/trailers, with the receipt blobs at that landing. Later LIVE replacements cannot erase a completed landing. Missing history, a page boundary before the landing, malformed metadata, or blob mismatches hold without another push. The same history detects merger turns beneath site landings. A
+   refusal a retry cannot change (a protected branch, a declined push or a missing permission) stops the run.
+   Unlanded plans are rebuilt each round. Before pushing, `$BC/mirror.push-pending.json` saves the commit and exact
+   receipt identities. An inconclusive lost-push recovery preserves that evidence across passes, and the
+   next pass checks it against first-parent main before reporting or reading new rows.
 6. **Report.** It sends `mirrored` and logs the mirror lag (min, median and max). If a report fails, the files are on
-   main: the tool adds a warning, sets the cursor back to 0, runs no more rounds and exits 5. The next pass finds them
-   on main and reports them with `already: true`.
+   main: the tool saves the exact report before sending, adds a warning, sets the cursor back to 0, runs no more
+   rounds and exits 5. The next pass finds the report in `$BC/mirror.report-pending.json` and retries that exact report before reading more rows. At workflow end,
+   `ACCEPT_MIRROR_REPORT_ONLY=1` drains a saved report without reading or pushing rows. Across fresh jobs, the
+   first-parent `Mirrored:` recovery above restores the original landing report before checking today's basis.
 
 The tool pushes nothing while `.github/publisher-lanes` is `use` on main, or while `.github/land-audit-stop` is on main.
 In both cases it exits 3. It reads both right after each fetch of main, and first at the start of each round: while one
@@ -534,10 +592,14 @@ checkout) is fetched once; if that fails, the tool pushes nothing (fail closed).
   Recovery starts with `GET /repos/{owner}/{repo}/commits?sha=LIVE&per_page=100`, then requests the missing
   first parent as `sha` until every pending signed env is covered or the chain reaches a root.
   Each call takes at most 10 pages within the existing API budget; a later call resumes from the cached tail,
-  including after a budget stop or API failure. `mirror_history.py` follows explicit first-parent links,
-  excluding merged side branches regardless of API list order; `complete` is true only at a root.
-  Incomplete history is positive evidence only. An absent lost landing is treated as unlanded only if the
-  first-parent chain reaches its attempted parent, or LIVE still equals that parent; otherwise hold. A branch-heavy
+  including after a budget stop or API failure. Lost-push recovery stops when the attempted push or its parent
+  is reached. `mirror_history.py` follows explicit first-parent links, excluding merged side branches regardless
+  of API list order; `complete` is true only at a root.
+  Incomplete history is positive evidence only. A would-be basis skip, already-proved hit or path conflict
+  with an unknown earlier landing remains pending, without new provisional credit. If the path is absent and all
+  current basis, review, expiry and exact-parent checks pass, this row may receive a new actual landing and finalize once.
+  An absent lost landing is treated as unlanded only if the first-parent chain reaches its attempted parent,
+  or LIVE still equals that parent; otherwise hold. A branch-heavy
   page that truncates early without finding a merger also holds.
 
   Env trees already present in the workspace are reused with lazy fetch disabled; otherwise fetch only that env:

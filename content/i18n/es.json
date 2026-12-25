@@ -2532,6 +2532,8 @@
  "Your last {n} merged files took {dur} from sending to merge (half of them less).": "Sus últimos {n} archivos fusionados tardaron {dur} del envío a la fusión (la mitad de ellos, menos).",
  "of {n} by date received": "de {n} por fecha de recepción",
  "Place unavailable": "Puesto no disponible",
+ "Checked, waiting to land": "Comprobado, en espera de incorporación",
+ "Waiting for the mirror": "En espera del espejo",
  "Not in this list just now:": "Faltan en esta lista por ahora:",
  "pull requests": "pull requests",
  "merged pull requests": "pull requests fusionadas",

@@ -1104,8 +1104,8 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
                     x = got.get(f["seq"])
                     if x and x.get("wouldCredit") is True:
                         would += 1
-                    if x and x.get("credited") is True:
-                        credited.add(f["seq"])
+                    if x and (x.get("accepted") is True or x.get("credited") is True):
+                        credited.add(f["seq"])  # (final credit: the site answers "accepted"; it is mirrored to main later)
                     else:
                         why = ",".join(x.get("refuse") or [])[:150] if x else f"HTTP {st}"
                         out[f["seq"]] = defer(f["seq"], ("shadow: not credited at acceptance" if shadow else "not credited at acceptance")

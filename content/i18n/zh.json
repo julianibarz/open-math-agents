@@ -2445,6 +2445,8 @@
  "Your last {n} merged files took {dur} from sending to merge (half of them less).": "您最近合并的 {n} 个文件从发送到合并用时 {dur}（其中一半用时更短）。",
  "of {n} by date received": "按接收日期，共 {n} 个",
  "Place unavailable": "位置不可用",
+ "Checked, waiting to land": "已检查，等待入库",
+ "Waiting for the mirror": "等待镜像同步",
  "Not in this list just now:": "目前不在此列表中：",
  "pull requests": "pull request",
  "merged pull requests": "已合并的 pull request",

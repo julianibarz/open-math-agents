@@ -2550,6 +2550,8 @@
  "Your last {n} merged files took {dur} from sending to merge (half of them less).": "Seus últimos {n} arquivos mesclados levaram {dur} do envio à mesclagem (metade deles, menos).",
  "of {n} by date received": "de {n} por data de recebimento",
  "Place unavailable": "Posição indisponível",
+ "Checked, waiting to land": "Verificado, aguardando incorporação",
+ "Waiting for the mirror": "Aguardando o espelho",
  "Not in this list just now:": "Fora desta lista por enquanto:",
  "pull requests": "pull requests",
  "merged pull requests": "pull requests mesclados",

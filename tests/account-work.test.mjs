@@ -9,11 +9,11 @@ import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
-const T = globalThis.__work = { calls: [], session: null, down: new Set(), db: null, bio: null, board: null, desk: null, kv: null, colo: null, take: () => 0 };
+const T = globalThis.__work = { calls: [], session: null, down: new Set(), db: null, bio: null, board: null, desk: null, kv: null, colo: null, env: {}, take: () => 0 };
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const STUBS = {
   "server-only": "export {};",
-  "cloudflare:workers": "export const env = { get SUBMISSIONS() { return globalThis.__work.db; }, get BIO_DESK_DB() { return globalThis.__work.bio; }, get DESK_KV() { return globalThis.__work.kv; } };",
+  "cloudflare:workers": "export const env = { get SUBMISSIONS() { return globalThis.__work.db; }, get BIO_DESK_DB() { return globalThis.__work.bio; }, get DESK_KV() { return globalThis.__work.kv; }, get OMA_ACCEPT_CREDIT() { return globalThis.__work.env?.OMA_ACCEPT_CREDIT; }, get OMA_ACCEPT_CREDIT_FINAL() { return globalThis.__work.env?.OMA_ACCEPT_CREDIT_FINAL; } };",
   // (joinFlight is the real one)
   "@/lib/edgecache": "export { joinFlight } from '" + new URL("../lib/edgecache.ts", import.meta.url).href + "'; export const cachedJSON = (k, ttl, f) => { globalThis.__work.calls.push(['cache', k]); return f(); }; export const inBackground = () => {}; export const edgeCache = () => globalThis.__work.colo; export const jsonCacheRequest = (k) => new Request('https://lefttosolve.com/__json_cache/' + encodeURIComponent(k));",
   "@/lib/db": `const T = globalThis.__work;
@@ -495,7 +495,7 @@ T.items = [S({ state: "verdict", place: 60, queueSize: 90 })];
 const tries = () => { const n = new Map(); return (limits) => { const l = limits[0], c = n.get(l.k) ?? 0; if (c >= l.max) return 60; n.set(l.k, c + 1); return 0; }; };
 const linked = { account: "a", identities: [{ provider: "github", handle: "ann", name: null, verified_at: now }] };
 const get = (q = "", c = jar) => GET(new Request(`https://lefttosolve.com/account/export${q}`, { headers: c ? { cookie: c } : {} }));
-const reset = (session = linked) => { T.calls = []; T.down = new Set(); T.session = session; T.board = null; T.kv = null; T.colo = null; T.take = tries(); W.namePause.until = 0; W.rawPause.until = 0; T.desk = DESK(); T.bio = { prepare: bio(Date.now()).bind }; site(); };
+const reset = (session = linked) => { T.env = {}; T.calls = []; T.down = new Set(); T.session = session; T.board = null; T.kv = null; T.colo = null; T.take = tries(); W.namePause.until = 0; W.rawPause.until = 0; T.desk = DESK(); T.bio = { prepare: bio(Date.now()).bind }; site(); };
 
 test("the export: the linked handle only, never stored, no parameter names a person", async () => {
   reset();
@@ -846,3 +846,114 @@ test("both addresses are outside the page cache, and the page checks the setting
   assert.equal(page.match(/await searchParams/g).length, 1);
   assert.match(page, /<WorkView w=\{await readWork\(handle, account\.account\)\} q=\{await query\} \/>/);
 });
+
+// --- final credit at the mirror (OMA_ACCEPT_CREDIT_FINAL=1): the same flows with the switch on ----------------------
+test("accepted site files wait without credit until the durable mirror latch (final credit on); with it off they read as on main", async () => {
+  reset();
+  T.env = { OMA_ACCEPT_CREDIT: "1", OMA_ACCEPT_CREDIT_FINAL: "1" };
+  const d = site();
+  const at = "2026-12-21T00:00:00.000Z";
+  for (const seq of [600, 601, 602]) {
+    d.prepare("INSERT INTO sub_submissions VALUES (?, 'ann', '2026-12-20T00:00:00Z')").run(`mirror${seq}`);
+    d.prepare("INSERT INTO sub_queue VALUES (?, ?, 'accepted', 'held', 'old reason', ?, ?)").run(seq, `mirror${seq}`, at, at);
+    d.prepare("INSERT INTO sub_receipts(seq, path) VALUES (?, ?)").run(seq, `proofs/mirror${seq}.lean`);
+  }
+  // Off-mode schema: no table, no migration, and even a legacy pending row with timestamps/credit stays waiting.
+  const absent = await W.readWork("ann", "mirror-absent");
+  assert.equal(absent.mine.ok, true);
+  assert.equal(absent.mine.value.counts.waiting, 5);
+  assert.equal(absent.mine.value.counts.held, 1);
+  assert.deepEqual(absent.mine.value.waiting.filter((f) => f.seq >= 600).map((f) => [f.seq, f.mirrorPending, f.reason]),
+    [[600, true, null], [601, true, null], [602, true, null]]);
+  assert.equal(d.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'sub_accept'").get().n, 0);
+
+  d.exec("CREATE TABLE sub_accept(seq INTEGER PRIMARY KEY, mirror_state TEXT, mirror_sha TEXT)");
+  d.prepare("INSERT INTO sub_accept VALUES (?, ?, ?)").run(600, "pending", null);
+  d.prepare("INSERT INTO sub_accept VALUES (?, ?, ?)").run(601, "done", "a".repeat(40));
+  d.prepare("INSERT INTO sub_accept VALUES (?, ?, ?)").run(602, "done", null); // incomplete latch is not final
+  const m = W.siteMine(d.prepare(W.MINE_MIRROR_SQL).all("ann"));
+  assert.deepEqual([m.counts.waiting, m.counts.landed, m.counts.held], [4, 4, 2]);
+  assert.deepEqual(m.waiting.filter((f) => f.seq >= 600).map((f) => f.seq), [600, 602]);
+  assert.equal(m.landed.find((f) => f.seq === 601).credit, "held");
+  const rows = C.proofRows({ solutions: [], merged: [], waiting: [], site: m,
+    line: { buckets: [[0, 100]], total: 100 }, listed: at, now: Date.now(), known: true });
+  const pending = rows.find((r) => r.key === "s600");
+  assert.deepEqual([pending.show, pending.state, pending.note, pending.points, pending.place, pending.of],
+    ["waiting", "Checked, waiting to land", null, null, null, null]);
+  assert.doesNotMatch(JSON.stringify(pending), /[Cc]redit|[Mm]erged|[Ff]inal/);
+  const c = C.waitCtx(absent), f = m.waiting.find((f) => f.seq === 600);
+  assert.deepEqual(K.saysFile({ ...f, busy: true, reason: "old reason" }, c),
+    { why: ["Checked, waiting to land."], time: "Waiting for the mirror", range: null });
+  const withContext = C.proofRows({ solutions: [], merged: [], waiting: [], site: m,
+    line: c.line, ctx: c, listed: at, now: absent.at, known: true }).find((r) => r.key === "s600");
+  assert.deepEqual([withContext.note, withContext.wait, withContext.place, withContext.of],
+    [null, "Waiting for the mirror", null, null]);
+  assert.equal(rows.find((r) => r.key === "s601").show, "merged");
+  const final = await W.readWork("ann", "mirror-present");
+  assert.equal(final.mine.value.counts.landed, 4);
+  const exported = C.exportOf(final), exportedPending = exported.siteFiles.waiting.find((f) => f.seq === 600);
+  assert.deepEqual([exportedPending.why, exportedPending.wait], ["Checked, waiting to land.", "Waiting for the mirror"]);
+  assert.match(C.exportCsv(exported), /"Checked, waiting to land"/);
+  assert.deepEqual(d.prepare(W.HOURS_WAIT_SQL).all("2026-12-21").map((r) => [r.k, r.n]), [["r", 2]]);
+  assert.deepEqual(d.prepare(W.HOURS_MIRROR_SQL).all("2026-12-21").map((r) => [r.k, r.n]), [["l", 1], ["r", 2]]);
+  d.exec("CREATE INDEX sub_queue_landed_at ON sub_queue(landed_at) WHERE state IN ('landed', 'accepted')");
+  for (const sql of [W.HOURS_SQL, W.HOURS_WAIT_SQL, W.HOURS_MIRROR_SQL]) {
+    const hoursPlan = d.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("2026-12-21").map(r => r.detail).join("\n");
+    assert.match(hoursPlan, /SEARCH (q|sub_queue) USING INDEX sub_queue_landed_at \(landed_at>\?\)/);
+  }
+  const plan = d.prepare(`EXPLAIN QUERY PLAN ${W.MINE_MIRROR_SQL}`).all("ann").map((r) => r.detail).join("\n");
+  assert.match(plan, /SEARCH a USING INTEGER PRIMARY KEY/);
+  assert.doesNotMatch(plan, /SCAN (s|q|r|a)\b/);
+  // Requeue clears acceptance: even stale credit and a stale done latch cannot make a queued row credited.
+  d.prepare("UPDATE sub_queue SET state = 'queued', reason = 'mirror requeued' WHERE seq = 601").run();
+  const requeued = W.siteMine(d.prepare(W.MINE_MIRROR_SQL).all("ann"));
+  assert.deepEqual([requeued.counts.waiting, requeued.counts.landed, requeued.counts.held], [5, 3, 1]);
+  const queued = requeued.waiting.find((f) => f.seq === 601);
+  assert.equal(queued.mirrorPending, undefined);
+  assert.equal(queued.credit, undefined);
+  assert.equal(queued.reason, "mirror requeued");
+  assert.match(read("components/WorkView.tsx"), /f\.mirrorPending \? <span className="queue-note" \{\.\.\.tx\("Checked, waiting to land"\)\}/);
+  // every switch off: main's reads (these rows carry landed_at, as main's acceptances do): landed, none waiting for the mirror
+  T.env = {};
+  const off = await W.readWork("ann", "mirror-off");
+  assert.deepEqual(off.mine.value.landed.filter((f) => f.seq >= 600).map((f) => f.seq).sort(), [600, 602]);
+  assert.equal(off.mine.value.waiting.filter((f) => f.mirrorPending).length, 0);
+});
+
+test("FINAL-off (OMA_ACCEPT_CREDIT=1, OMA_ACCEPT_CREDIT_FINAL=0) shows unmirrored at-acceptance credits as landed while keeping provisional rows waiting", async () => {
+  reset();
+  const d = site();
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  // Seq 700: unmirrored at-acceptance credit (credit='ok', landed_at set) -> landed
+  d.prepare("INSERT INTO sub_submissions VALUES ('acc700', 'ann', '2026-12-20T00:00:00Z')").run();
+  d.prepare("INSERT INTO sub_queue VALUES (700, 'acc700', 'accepted', 'ok', NULL, ?, ?)").run(at, at);
+  d.prepare("INSERT INTO sub_receipts(seq, path) VALUES (700, 'proofs/acc700.lean')").run();
+  // Seq 701: unmirrored at-acceptance credit (credit='held', landed_at set) -> landed + counts.held
+  d.prepare("INSERT INTO sub_submissions VALUES ('acc701', 'ann', '2026-12-20T00:00:00Z')").run();
+  d.prepare("INSERT INTO sub_queue VALUES (701, 'acc701', 'accepted', 'held', NULL, ?, ?)").run(at, at);
+  d.prepare("INSERT INTO sub_receipts(seq, path) VALUES (701, 'proofs/acc701.lean')").run();
+  // Seq 702: surviving provisional row (credit=NULL, landed_at=NULL) -> stays waiting with mirrorPending: true
+  d.prepare("INSERT INTO sub_submissions VALUES ('acc702', 'ann', '2026-12-20T00:00:00Z')").run();
+  d.prepare("INSERT INTO sub_queue VALUES (702, 'acc702', 'accepted', NULL, NULL, NULL, ?)").run(at);
+  d.prepare("INSERT INTO sub_receipts(seq, path) VALUES (702, 'proofs/acc702.lean')").run();
+  d.exec("CREATE TABLE sub_accept(seq INTEGER PRIMARY KEY, mirror_state TEXT, mirror_sha TEXT)");
+  for (const seq of [700, 701, 702]) d.prepare("INSERT INTO sub_accept VALUES (?, 'pending', NULL)").run(seq);
+  T.env = { OMA_ACCEPT_CREDIT: "1", OMA_ACCEPT_CREDIT_FINAL: "0" };
+  try {
+    const w = await W.readWork("ann", "accept-off");
+    assert.equal(w.mine.ok, true);
+    assert.deepEqual([w.mine.value.counts.landed, w.mine.value.counts.waiting, w.mine.value.counts.held], [5, 3, 2]);
+    assert.deepEqual(w.mine.value.landed.filter((f) => f.seq >= 700).map((f) => [f.seq, f.credit]), [[701, "held"], [700, "ok"]]);
+    assert.deepEqual(w.mine.value.waiting.filter((f) => f.seq >= 700).map((f) => [f.seq, f.mirrorPending]), [[702, true]]);
+    assert.equal(w.hours.ok, true);
+    assert.equal(w.hours.value.reduce((n, h) => n + h.landed, 0), 2);
+    d.exec("CREATE INDEX sub_queue_landed_at ON sub_queue(landed_at) WHERE state IN ('landed', 'accepted')");
+    const hoursPlan = d.prepare(`EXPLAIN QUERY PLAN ${W.HOURS_ACCEPT_SQL}`).all("2026-12-21").map((r) => r.detail).join("\n");
+    assert.match(hoursPlan, /SEARCH (q|sub_queue) USING INDEX sub_queue_landed_at \(landed_at>\?\)/);
+    const minePlan = d.prepare(`EXPLAIN QUERY PLAN ${W.MINE_ACCEPT_SQL}`).all("ann").map((r) => r.detail).join("\n");
+    assert.doesNotMatch(minePlan, /SCAN (s|q|r)\b/);
+  } finally {
+    T.env = {};
+  }
+});
+

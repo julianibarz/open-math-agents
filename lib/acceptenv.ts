@@ -11,7 +11,8 @@ import type { D1Like } from "@/lib/submitstore";
  * only where an accept setting is needed (app/api/queue, app/api/verdict: lib/acceptshadow.ts acceptEnv), so nothing
  * else changes while every switch is off:
  *   OMA_ACCEPT_SHADOW "1"     the 'accept' action records sub_accept (shadow; declared "0" in cloudflare.config.ts)
- *   OMA_ACCEPT_CREDIT "1"     LIVE: also credited at acceptance (declared "0"; the owner's and Julian's go)
+ *   OMA_ACCEPT_CREDIT "1"     LIVE: also accepted for mirroring (declared "0"; the owner's and Julian's go)
+ *   OMA_ACCEPT_CREDIT_FINAL "1" defer live credit until mirrored (declared "0"; needs OMA_ACCEPT_CREDIT too)
  *   OMA_ACCEPT_KILL "1"       the kill switch: no accept write at all, the mirror's actions refused (declared "0"); the
  *                             same as the D1 row sub_meta 'accept_kill' (written by a runner re-check mismatch)
  *   OMA_HZ1_RECEIPT_KEYS      JSON key_id -> base64 raw Ed25519 public key (declared "{}"; a production key's id must be
@@ -26,6 +27,16 @@ import type { D1Like } from "@/lib/submitstore";
 export function acceptCreditLive(): boolean {
   return acceptCreditOn((env as unknown as { OMA_ACCEPT_CREDIT?: unknown }).OMA_ACCEPT_CREDIT);
 }
+/** Deferred credit is opt-in, and cannot enable acceptance credit on its own. */
+export function acceptCreditFinal(): boolean {
+  return acceptCreditLive() && acceptCreditOn((env as unknown as { OMA_ACCEPT_CREDIT_FINAL?: unknown }).OMA_ACCEPT_CREDIT_FINAL);
+}
+/** Main's behaviour (credit at acceptance, and every read as main makes it) unless final credit is effectively on
+ *  (OMA_ACCEPT_CREDIT and OMA_ACCEPT_CREDIT_FINAL both "1"): with every switch off too, as main does. A row left
+ *  provisional by an earlier FINAL deployment (sub_accept.credited_at NULL) keeps its landing gates by its own record. */
+export function acceptCreditAtAcceptance(): boolean {
+  return !acceptCreditFinal();
+}
 export function acceptKillEnv(): boolean {
   return acceptShadowOn((env as unknown as { OMA_ACCEPT_KILL?: unknown }).OMA_ACCEPT_KILL);
 }
@@ -38,17 +49,17 @@ function maxAgeMs(): number {
 }
 let receiptKeys: { src: string; keys: Promise<Map<string, Uint8Array>> } | null = null;
 export type AcceptEnv = {
-  db: D1Like; maxAgeMs: number; credit: boolean; kill: boolean;
+  db: D1Like; maxAgeMs: number; credit: boolean; creditFinal: boolean; kill: boolean;
   verify: (rc: unknown, expect: ReceiptExpect, now: Date) => Promise<ReceiptCheck>;
 };
 /**
- * The holds of receipts credited at acceptance (lib/acceptholds.ts): the D1 binding and the two switches, whatever
+ * The holds of receipts accepted for mirroring (lib/acceptholds.ts): the D1 binding and the two switches, whatever
  * OMA_ACCEPT_SHADOW says (review P1-3: the documented rollback, CREDIT 0, KILL 1, SHADOW 0, made acceptShadowEnv null
  * and dropped every hold of an accepted file not mirrored yet). Null only without the binding.
  */
-export function acceptHoldsEnv(): { db: D1Like; credit: boolean; kill: boolean } | null {
+export function acceptHoldsEnv(): { db: D1Like; credit: boolean; creditFinal?: boolean; kill: boolean } | null {
   const e = env as unknown as { SUBMISSIONS?: D1Like };
-  return e.SUBMISSIONS ? { db: e.SUBMISSIONS, credit: acceptCreditLive(), kill: acceptKillEnv() } : null;
+  return e.SUBMISSIONS ? { db: e.SUBMISSIONS, credit: acceptCreditLive(), creditFinal: acceptCreditFinal(), kill: acceptKillEnv() } : null;
 }
 /** On while OMA_ACCEPT_SHADOW or OMA_ACCEPT_CREDIT is "1" and the D1 binding exists; else null (the action: 404). */
 export function acceptShadowEnv(): AcceptEnv | null {
@@ -59,7 +70,7 @@ export function acceptShadowEnv(): AcceptEnv | null {
   const src = `${allowTest ? 1 : 0}|${typeof e.OMA_HZ1_RECEIPT_KEYS === "string" ? e.OMA_HZ1_RECEIPT_KEYS : ""}`;
   if (!receiptKeys || receiptKeys.src !== src) receiptKeys = { src, keys: parseReceiptKeys(e.OMA_HZ1_RECEIPT_KEYS ?? "{}", { allowTest }) };
   const keys = receiptKeys.keys;
-  return { db: e.SUBMISSIONS, maxAgeMs: maxAgeMs(), credit, kill: acceptKillEnv(),
+  return { db: e.SUBMISSIONS, maxAgeMs: maxAgeMs(), credit, creditFinal: acceptCreditFinal(), kill: acceptKillEnv(),
     verify: async (rc, expect, now) => verifyReceipt(rc, await keys, expect, now) };
 }
 

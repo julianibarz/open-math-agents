@@ -2466,6 +2466,8 @@
  "Your last {n} merged files took {dur} from sending to merge (half of them less).": "आपकी पिछली {n} मर्ज हुई फ़ाइलों को भेजने से मर्ज तक {dur} लगे (आधी को इससे कम)।",
  "of {n} by date received": "{n} में से, मिलने की तारीख़ के अनुसार",
  "Place unavailable": "स्थान उपलब्ध नहीं",
+ "Checked, waiting to land": "जाँचा गया, दर्ज होने की प्रतीक्षा में",
+ "Waiting for the mirror": "मिरर की प्रतीक्षा में",
  "Not in this list just now:": "अभी इस सूची में नहीं:",
  "pull requests": "pull request",
  "merged pull requests": "मर्ज हुए pull request",

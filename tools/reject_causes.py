@@ -71,7 +71,7 @@ CAUSE_CASE = """CASE
     OR rr LIKE 'an earlier receipt%' OR rr LIKE 'an earlier submission%' OR rr LIKE 'an earlier open%'
     OR rr LIKE 'an open batch from another author%' OR rr LIKE 'identical_to_%' THEN 'duplicate'
   WHEN rr LIKE 'filed early%' OR rr LIKE 'its prerequisite%' OR rr LIKE 'a prerequisite of it%' OR rr LIKE 'its % waits%'
-    OR rr LIKE 'its % was credited at the checking server%' OR rr LIKE 'a step needs its reduction merged first%'
+    OR rr LIKE 'its % was credited at the checking server%' OR rr LIKE 'its % is checked, waiting to land through the mirror%' OR rr LIKE 'a step needs its reduction merged first%'
     OR rr LIKE '% (waited a week)'
     OR (rr LIKE 'lint%' AND (rr LIKE '% is not a problem waiting for a statement%' OR rr LIKE '% has no Lean statement yet%'
       OR rr LIKE '%reductions/% does not declare H%' OR rr LIKE '%a step needs its reduction merged first%'

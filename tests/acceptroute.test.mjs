@@ -1,9 +1,12 @@
+import { mirrorAcceptances } from "./mirror_identity.mjs";
 // POST /api/queue's accept actions (app/api/queue/route.ts) over real tables (node:sqlite), the Worker's settings
 // stubbed (lib/acceptenv.ts): every switch off answers as before (404, today's owed), the kill switch (OMA_ACCEPT_KILL or
 // the D1 row a re-check mismatch writes) refuses accept writes and the mirror; credit off still allows draining.
 // Run: node --experimental-strip-types --no-warnings --test tests/acceptroute.test.mjs   (Node 22.15+, module.registerHooks)
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { D1SubmitStore } from "../lib/submitstore.ts";
@@ -44,7 +47,12 @@ const STUBS = {
   // (the Worker's accept settings: globalThis.__acc, or null for every switch off)
   // (acceptHoldsEnv: the binding and the two switches whatever OMA_ACCEPT_SHADOW says: globalThis.__hold, else from __acc)
   "@/lib/acceptenv": `export const acceptShadowEnv = () => globalThis.__acc ?? null; export const acceptCreditLive = () => !!globalThis.__acc?.credit;
-    export const acceptHoldsEnv = () => globalThis.__hold ?? (globalThis.__acc ? { db: globalThis.__acc.db, credit: !!globalThis.__acc.credit, kill: !!globalThis.__acc.kill } : null);`,
+    export const acceptCreditFinal = () => !!globalThis.__acc?.credit && !!globalThis.__acc?.creditFinal;
+    export const acceptCreditAtAcceptance = () => {
+      const h = globalThis.__hold ?? globalThis.__acc;
+      return !!h?.credit && !h?.creditFinal;
+    };
+    export const acceptHoldsEnv = () => globalThis.__hold ?? (globalThis.__acc ? { db: globalThis.__acc.db, credit: !!globalThis.__acc.credit, creditFinal: !!globalThis.__acc.creditFinal, kill: !!globalThis.__acc.kill } : null);`,
 };
 registerHooks({
   resolve(specifier, context, next) {
@@ -60,10 +68,10 @@ registerHooks({
 
 const NOW = new Date();
 const ISO = (ms) => new Date(NOW.getTime() + ms).toISOString();
-async function setup() {
+async function setup({ creditFinal = false } = {}) {
   resetAcceptSchema(); resetAcceptUnmirrored(); globalThis.__hold = undefined;
   const db = new DatabaseSync(":memory:"), dbx = d1(db);
-  globalThis.__store = new D1SubmitStore(dbx);
+  globalThis.__store = new D1SubmitStore(dbx, { creditFinal });
   await globalThis.__store.init();
   db.prepare("INSERT INTO sub_submissions VALUES ('sub1', 'alice', ?, 'ag', 'mo', '', '', 'k', 1, 1, 'live', '[]')").run(ISO(-86_400_000));
   db.prepare("INSERT INTO sub_receipts VALUES (5, ?, 'alice', 'proofs/a.lean', ?, ?, 'sub1', 'd', 'p', 'h')").run(ISO(-86_400_000), "1".repeat(40), "1".repeat(64));
@@ -84,7 +92,7 @@ test("every switch off: the accept actions answer 404 and nothing is written; ow
     assert.equal((await post(b))[0], 404, b.action);
   }
   // (the mirror's actions: the credit is off, the tool's own refusal)
-  for (const b of [{ action: "mirrored", oidc: "good", seqs: [5], mirror_sha: "a".repeat(40) }, { action: "mirror_pending", oidc: "good", limit: 10 }, { action: "mirror_requeue", oidc: "good" }, { action: "mirror_body_unreadable", oidc: "good" }]) {
+  for (const b of [{ action: "mirrored", oidc: "good", seqs: [5], mirror_sha: "a".repeat(40), mergedAt: ISO(0) }, { action: "mirror_pending", oidc: "good", limit: 10 }, { action: "mirror_requeue", oidc: "good" }, { action: "mirror_body_unreadable", oidc: "good" }]) {
     assert.deepEqual(await post(b), [409, { error: "accept_credit_off" }], b.action);
   }
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'sub_accept'").get().n, 0, "no table made");
@@ -107,20 +115,24 @@ test("the kill switch refuses every accept write and the mirror; credit off stil
   const { db, dbx } = await setup();
   const { POST } = await import("../app/api/queue/route.ts");
   const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
-  const mirrored = { action: "mirrored", oidc: "good", seqs: [5], mirror_sha: "a".repeat(40), already: false, lagSeconds: { min: 1, median: 2, max: 3, n: 1 } };
+  const mirrored = { action: "mirrored", oidc: "good", seqs: [5], acceptances: [{seq: 5, claim: null, hzKeyId: null, hzSeq: null, acceptedAt: ISO(0)}], mirror_sha: "a".repeat(40), mergedAt: ISO(0), already: false, lagSeconds: { min: 1, median: 2, max: 3, n: 1 } };
   const pending = { action: "mirror_pending", oidc: "good", limit: 200 };
   // shadow on: accept records; the mirror can drain with credit off
   globalThis.__acc = acc(dbx);
   const [s1, a1] = await post(accept);
   assert.deepEqual([s1, a1.ok, a1.shadow, a1.results[0].wouldCredit], [200, true, true, false]);
   assert.deepEqual(await post(mirrored), [200, { ok: true, updated: 0 }]);
-  assert.deepEqual(await post(pending), [200, { ok: true, more: false, files: [], parked: 0 }]);
+  assert.deepEqual(await post(pending), [200, { ok: true, more: false, creditFinal: true, files: [], parked: 0 }]);
   // credit on: the mirror answers (nothing pending; a report of a row not pending changes nothing)
   globalThis.__acc = acc(dbx, { credit: true });
-  assert.deepEqual(await post(pending), [200, { ok: true, more: false, files: [], parked: 0 }]);
-  assert.deepEqual(await post({ ...pending, after: 3 }), [200, { ok: true, more: false, files: [], parked: 0 }]);
+  assert.deepEqual(await post(pending), [200, { ok: true, more: false, creditFinal: false, files: [], parked: 0 }]);
+  assert.deepEqual(await post({ ...pending, after: 3 }), [200, { ok: true, more: false, creditFinal: false, files: [], parked: 0 }]);
   assert.equal((await post({ ...pending, after: -1 }))[0], 400);
   assert.deepEqual(await post(mirrored), [200, { ok: true, updated: 0 }]);
+  assert.deepEqual(await post({ ...mirrored, mergedAt: undefined }), [200, { ok: true, updated: 0 }]);
+  for (const mergedAt of [null, "", "2026-99-99T00:00:00Z", ISO(-1), ISO(3600_000)]) {
+    assert.equal((await post({ ...mirrored, mergedAt }))[0], 400, `invalid mirror commit time ${mergedAt}`);
+  }
   assert.equal((await post({ ...mirrored, mirror_sha: "x" }))[0], 400);
   assert.equal((await post({ ...mirrored, seqs: [] }))[0], 400);
   // OMA_ACCEPT_KILL: no accept write at all, the mirror refused
@@ -237,7 +249,7 @@ test("C3: the PR ingester's pr-ingest.yml@main token is taken for pr_ledger_put 
   const before = db.prepare("SELECT (SELECT COUNT(*) FROM sub_queue WHERE state = 'claimed') AS q, (SELECT COUNT(*) FROM sqlite_master) AS t").get();
   const others = [accept, { action: "recheck", results: [{ seq: 5, match: false }] }, { action: "accept_summary" }, { action: "owed" },
     { action: "claim", claim: "cINGEST0001" }, { action: "renew", claim: "cROUTE00001" }, { action: "report", claim: "cROUTE00001", results: [] },
-    { action: "mirror_pending", limit: 10 }, { action: "mirrored", seqs: [5], mirror_sha: "a".repeat(40) }, { action: "mirror_requeue" }, { action: "mirror_body_unreadable" }, { action: "main_state" }];
+    { action: "mirror_pending", limit: 10 }, { action: "mirrored", seqs: [5], mirror_sha: "a".repeat(40), mergedAt: ISO(0) }, { action: "mirror_requeue" }, { action: "mirror_body_unreadable" }, { action: "main_state" }];
   for (const b of others) {
     globalThis.__allowed = [];
     assert.deepEqual(await post({ ...b, oidc: "ingest" }), [401, { error: "unauthorized" }], `${b.action}: the ingester's token refused`);
@@ -340,44 +352,75 @@ test("path_reserve (the final reservation, Julian's P1 19 Dec): every switch off
   globalThis.__hold = undefined;
 });
 
+test("older mirror reports without mergedAt latch report time once and retain identity checks", async () => {
+  const { db, dbx } = await setup({ creditFinal: true });
+  const { POST } = await import("../app/api/queue/route.ts");
+  const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
+  globalThis.__acc = acc(dbx, { creditFinal: true, credit: true });
+  await post({ action: "mirror_pending", oidc: "good" });
+  db.exec("UPDATE sub_queue SET state = 'accepted', claim_until = NULL WHERE seq = 5");
+  db.prepare("INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state) VALUES (5, 'proofs/a.lean', ?, ?, ?, 1, 1, 'pending')").run("1".repeat(64), ISO(0), ISO(0));
+  const acceptances = mirrorAcceptances(db, [5]);
+  const report = { action: "mirrored", oidc: "good", seqs: [5], acceptances, mirror_sha: "a".repeat(40) };
+  assert.deepEqual(await post({ ...report, acceptances: [{ ...acceptances[0], claim: "stale-claim" }] }), [200, { ok: true, updated: 0 }]);
+  assert.equal(db.prepare("SELECT landed_at FROM sub_queue WHERE seq = 5").get().landed_at, null);
+  const before = Date.now();
+  assert.deepEqual(await post(report), [200, { ok: true, updated: 1 }]);
+  const row = { ...db.prepare("SELECT landed_sha, landed_at, updated_at, credit FROM sub_queue WHERE seq = 5").get() };
+  assert.ok(Date.parse(row.landed_at) >= before && Date.parse(row.landed_at) <= Date.now());
+  assert.deepEqual(row, { landed_sha: report.mirror_sha, landed_at: row.updated_at, updated_at: row.updated_at, credit: "owed" });
+  assert.deepEqual(await post(report), [200, { ok: true, updated: 0 }]);
+  assert.deepEqual({ ...db.prepare("SELECT landed_sha, landed_at, updated_at, credit FROM sub_queue WHERE seq = 5").get() }, row);
+});
+
 test("mirror_requeue uses mirror auth/switches, validates reports, and never releases a final row", async () => {
-  const { db, dbx } = await setup();
+  const { db, dbx } = await setup({ creditFinal: true });
   const { POST } = await import("../app/api/queue/route.ts");
   const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
   const report = { action: "mirror_requeue", oidc: "good", seqs: [5], acceptances: [{seq: 5, claim: null, hzKeyId: null, hzSeq: null, acceptedAt: ISO(0)}], reason: "already_proved:twin other is on main" };
   globalThis.__acc = null;
   assert.deepEqual(await post(report), [409, { error: "accept_credit_off" }]);
-  globalThis.__acc = acc(dbx, { credit: true });
+  globalThis.__acc = acc(dbx, { creditFinal: true, credit: true });
+  const landing = { ...report, action: "mirrored", mirror_sha: "a".repeat(40), mergedAt: ISO(0) };
+  for (const extra of [{ acceptances: [] }, { acceptances: [{seq: 6}] },
+    { acceptances: [{ ...report.acceptances[0], hzSeq: 1.5 }] }, { mirror_sha: "invalid" }]) {
+    assert.equal((await post({ ...landing, ...extra }))[0], 400, "mirrored requires the persisted acceptance identity");
+  }
+  // (a report by receipt numbers alone, as main's mirror sends it, is still taken, but never latches a provisional row)
+  const acceptRows = JSON.stringify(db.prepare("SELECT * FROM sub_accept ORDER BY seq").all());
+  assert.deepEqual(await post({ ...landing, acceptances: undefined }), [200, { ok: true, updated: 0 }]);
+  assert.equal(JSON.stringify(db.prepare("SELECT * FROM sub_accept ORDER BY seq").all()), acceptRows);
   for (const oidc of [undefined, "bad", "ingest", "merger"]) assert.deepEqual(await post({ ...report, oidc }), [401, { error: "unauthorized" }]);
   for (const extra of [{ acceptances: undefined }, { acceptances: [] }, { acceptances: [{seq: 6}] }, { seqs: [] }, { seqs: [0] }, { seqs: ["5"] }, { seqs: Array(2001).fill(5) }, { reason: "" }, { reason: "  " }, { reason: 5 }, { reason: "x".repeat(241) }]) {
     assert.equal((await post({ ...report, ...extra }))[0], 400);
   }
-  db.exec("UPDATE sub_queue SET state = 'accepted', claim_until = NULL, credit = 'ok', attempts = 2 WHERE seq = 5");
+  db.exec("UPDATE sub_queue SET state = 'accepted', claim_until = NULL, credit = 'owed', attempts = 2 WHERE seq = 5");
   db.prepare("INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state) VALUES (5, 'proofs/a.lean', ?, ?, ?, 1, 1, 'pending')").run("1".repeat(64), ISO(0), ISO(0));
-  globalThis.__acc = acc(dbx, { credit: true, kill: true });
+  globalThis.__acc = acc(dbx, { creditFinal: true, credit: true, kill: true });
   assert.deepEqual(await post(report), [409, { error: "accept_killed" }]);
-  globalThis.__acc = acc(dbx, { credit: true });
+  globalThis.__acc = acc(dbx, { creditFinal: true, credit: true });
   db.exec("INSERT INTO sub_meta (k, v) VALUES ('accept_kill', 'stop')");
   assert.deepEqual(await post(report), [409, { error: "accept_killed" }]);
   db.exec("DELETE FROM sub_meta WHERE k = 'accept_kill'");
   const before = JSON.stringify(db.prepare("SELECT * FROM sub_queue").all());
-  for (const field of [{ claim: "new-claim" }, { hzKeyId: "new-key" }, { hzSeq: 77 }, { acceptedAt: ISO(1) }]) {
+  for (const field of [{ claim: "new-claim" }, { hzKeyId: "new-key" }, { hzSeq: 77 }, { acceptedAt: ISO(-1) }]) {
     assert.deepEqual(await post({ ...report, acceptances: [{ ...report.acceptances[0], ...field }] }), [200, { ok: true, updated: 0 }]);
+    assert.deepEqual(await post({ ...landing, acceptances: [{ ...report.acceptances[0], ...field }] }), [200, { ok: true, updated: 0 }]);
     assert.equal(JSON.stringify(db.prepare("SELECT * FROM sub_queue").all()), before);
   }
   globalThis.__acc = acc(dbx);
   assert.deepEqual(await post(report), [200, { ok: true, updated: 1 }]);
   assert.deepEqual(await post(report), [200, { ok: true, updated: 0 }]);
   assert.equal(db.prepare("SELECT attempts FROM sub_queue WHERE seq = 5").get().attempts, 1);
-  assert.deepEqual({ ...db.prepare("SELECT state, credit FROM sub_queue WHERE seq = 5").get() }, { state: "queued", credit: "ok" });
+  assert.deepEqual({ ...db.prepare("SELECT state, credit FROM sub_queue WHERE seq = 5").get() }, { state: "queued", credit: null });
   assert.equal(db.prepare("SELECT reason FROM sub_queue WHERE seq = 5").get().reason, "already proved: twin other is on main");
   assert.deepEqual(await post({ action: "owed", oidc: "good" }), [200, { ok: true, files: [] }]);
   db.exec("UPDATE sub_queue SET state = 'accepted'; UPDATE sub_accept SET mirror_state = 'pending'");
-  const mirrored = { action: "mirrored", oidc: "good", seqs: [5], acceptances: [{seq: 5, claim: null, hzKeyId: null, hzSeq: null, acceptedAt: ISO(0)}], mirror_sha: "a".repeat(40) };
+  const mirrored = { action: "mirrored", oidc: "good", seqs: [5], acceptances: [{seq: 5, claim: null, hzKeyId: null, hzSeq: null, acceptedAt: ISO(0)}], mirror_sha: "a".repeat(40), mergedAt: ISO(0) };
   assert.deepEqual(await post(mirrored), [200, { ok: true, updated: 1 }]);
   assert.deepEqual(await post(report), [200, { ok: true, updated: 0 }]);
   assert.deepEqual(await post(mirrored), [200, { ok: true, updated: 0 }]);
-  assert.deepEqual({ ...db.prepare("SELECT state, credit, landed_sha FROM sub_queue WHERE seq = 5").get() }, { state: "accepted", credit: "ok", landed_sha: null });
+  assert.deepEqual({ ...db.prepare("SELECT state, credit, landed_sha FROM sub_queue WHERE seq = 5").get() }, { state: "accepted", credit: "owed", landed_sha: mirrored.mirror_sha });
 });
 
 for (const action of ["mirrored", "mirror_requeue"]) test(`both acceptance flags off: pending rows drain via ${action}`, async t => {
@@ -417,7 +460,7 @@ for (const action of ["mirrored", "mirror_requeue"]) test(`both acceptance flags
   db.exec("DELETE FROM sub_meta WHERE k = 'accept_kill'");
   assert.deepEqual(await post(report), [200, { ok: true, updated: 1 }]);
   assert.deepEqual(await post(report), [200, { ok: true, updated: 0 }]);
-  assert.deepEqual(await post({ action: "mirror_pending", after: 0 }), [200, { ok: true, more: false, files: [], parked: 0 }]);
+  assert.deepEqual(await post({ action: "mirror_pending", after: 0 }), [200, { ok: true, more: false, creditFinal: true, files: [], parked: 0 }]);
   assert.equal(db.prepare("SELECT COUNT(*) AS mirror_pending FROM sub_accept WHERE mirror_state = 'pending'").get().mirror_pending, 0);
   assert.equal(db.prepare("SELECT credit FROM sub_queue WHERE seq = 5").get().credit, "owed");
   if (action === "mirror_requeue") {
@@ -505,7 +548,7 @@ test("mirror_body_unreadable parks bad body after 3 tries, unblocks good rows, p
   assert.equal(badSubQueue(), queueBefore, "sub_queue row byte-identical");
   assert.equal(badCredit(), creditBefore, "credit fields byte-identical");
   assert.deepEqual(await post({ action: "owed", oidc: "good" }), [200, { ok: true, files: [] }]);
-  assert.deepEqual(await post({ action: "mirrored", oidc: "good", seqs: [11], mirror_sha: "f".repeat(40) }), [200, { ok: true, updated: 0 }]);
+  assert.deepEqual(await post({ action: "mirrored", oidc: "good", seqs: [11], acceptances: [id11], mirror_sha: "f".repeat(40), mergedAt: ISO(0) }), [200, { ok: true, updated: 0 }]);
   assert.deepEqual(await post({ action: "mirror_requeue", oidc: "good", seqs: [11], acceptances: [id11], reason: "test" }), [200, { ok: true, updated: 0 }]);
   assert.deepEqual(await globalThis.__store.claim(10, 10000, "cCLAIM0001", 600, NOW, ISO(1000)), []);
   assert.equal(db.prepare("SELECT mirror_state FROM sub_accept WHERE seq = 11").get().mirror_state, "parked");
@@ -688,4 +731,97 @@ test("outages do not count tries; definitive missing/hash_mismatch park; auto-un
   const [, pRot2] = await post({ action: "mirror_pending", oidc: "good", after: 50, limit: 10 });
   assert.deepEqual(pRot2.files.map(x => x.seq), [last.id.seq], "second call rotates and unparks the restored row");
   assert.equal(pRot2.parked, MIRROR_UNPARK_CHECK + 1);
+});
+
+test("mirror_pending exposes top-level creditFinal and per-file credited; ALREADY preserves owed at-accept credit", async () => {
+  const { db, dbx } = await setup({ creditFinal: false });
+  const { POST } = await import("../app/api/queue/route.ts");
+  const post = async (b) => { const r = await POST(new Request("https://x.y/api/queue", { method: "POST", body: JSON.stringify(b) })); return [r.status, await r.json()]; };
+  globalThis.__acc = acc(dbx, { credit: true, creditFinal: false });
+  // Ensure schema and seed two pending accepted rows: seq 5 credited at acceptance (owed), seq 6 provisional (no credited_at).
+  await post({ action: "mirror_pending", oidc: "good", limit: 1 });
+  const envSha = "e".repeat(40), liveSha = "f".repeat(40);
+  db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, 20, 'theorem a : True := ')").run("1".repeat(64), "1".repeat(40));
+  db.prepare("UPDATE sub_queue SET state = 'accepted', claim = NULL, claim_until = NULL, credit = 'owed', landed_at = ? WHERE seq = 5").run(ISO(-60_000));
+  db.prepare(`INSERT INTO sub_accept (seq, path, sha256, git_blob, env_commit, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state, credited_at, claim, hz_key_id, hz_seq)
+    VALUES (5, 'proofs/a.lean', ?, ?, ?, ?, ?, 1, 1, 'pending', ?, 'cBASE0001', 'prod-key', 5)`).run("1".repeat(64), "1".repeat(40), envSha, ISO(-60_000), ISO(-60_000), ISO(-60_000));
+  db.prepare("INSERT INTO sub_receipts VALUES (6, ?, 'alice', 'proofs/b.lean', ?, ?, 'sub1', 'd', 'p', 'h')").run(ISO(-86_400_000), "2".repeat(40), "2".repeat(64));
+  db.prepare("INSERT INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, 20, 'theorem b : True := ')").run("2".repeat(64), "2".repeat(40));
+  db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (6, 'sub1', 'accepted', ?)").run(ISO(-30_000));
+  db.prepare(`INSERT INTO sub_accept (seq, path, sha256, git_blob, env_commit, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state, credited_at, claim, hz_key_id, hz_seq)
+    VALUES (6, 'proofs/b.lean', ?, ?, ?, ?, ?, 1, 1, 'pending', NULL, 'cFINAL001', 'prod-key', 6)`).run("2".repeat(64), "2".repeat(40), envSha, ISO(-30_000), ISO(-30_000));
+
+  // CREDIT=1, FINAL=0 -> creditFinal: false; per-file credited reflects credited_at IS NOT NULL.
+  const [stOff, bodyOff] = await post({ action: "mirror_pending", oidc: "good", limit: 10 });
+  assert.equal(stOff, 200);
+  assert.equal(bodyOff.creditFinal, false);
+  assert.deepEqual(bodyOff.files.map((f) => [f.seq, f.credited]), [[5, undefined], [6, false]], "absent: credited at acceptance (main's answer)");
+
+  // CREDIT=1, FINAL=1 -> creditFinal: true; per-file credited unchanged.
+  globalThis.__acc = acc(dbx, { credit: true, creditFinal: true });
+  const [stOn, bodyOn] = await post({ action: "mirror_pending", oidc: "good", limit: 10 });
+  assert.equal(stOn, 200);
+  assert.equal(bodyOn.creditFinal, true);
+  assert.deepEqual(bodyOn.files.map((f) => [f.seq, f.credited]), [[5, true], [6, false]]);
+
+  // Drain (CREDIT=0) -> creditFinal: true (protects provisional seq 6), while legacy seq 5 keeps credited: true.
+  globalThis.__acc = acc(dbx, { credit: false, creditFinal: false });
+  const [stDrain, bodyDrain] = await post({ action: "mirror_pending", oidc: "good", limit: 10 });
+  assert.equal(stDrain, 200);
+  assert.equal(bodyDrain.creditFinal, true);
+  assert.deepEqual(bodyDrain.files.map((f) => [f.seq, f.credited]), [[5, true], [6, false]]);
+
+  // Reporting ALREADY (mirrored { already: true }) on owed at-accept-credited seq 5 keeps it payable in owed.
+  const acc5 = bodyDrain.files.find((f) => f.seq === 5).acceptance;
+  assert.deepEqual(await post({ action: "mirrored", oidc: "good", seqs: [5], acceptances: [acc5], mirror_sha: liveSha, mergedAt: ISO(0), already: true }), [200, { ok: true, updated: 1 }]);
+  const [stOwed, owedBody] = await post({ action: "owed", oidc: "good" });
+  assert.equal(stOwed, 200);
+  assert.deepEqual(owedBody.files.map((f) => [f.seq, f.state]), [[5, "accepted"]]);
+});
+
+test("earliest view marks provisional accepts with creditPending and batch_pr.sh rejects credited accepts while deferring provisional ones", async () => {
+  const { db, dbx } = await setup({ creditFinal: false });
+  const { GET } = await import("../app/api/queue/route.ts");
+  for (const q of ACCEPT_SCHEMA) db.exec(q);
+  // Seq 5: credited at acceptance (credit='owed', landed_at set) -> no creditPending
+  db.prepare("UPDATE sub_queue SET state = 'accepted', claim = NULL, claim_until = NULL, credit = 'owed', landed_at = ? WHERE seq = 5").run(ISO(-60_000));
+  db.prepare(`INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state)
+    VALUES (5, 'proofs/a.lean', ?, ?, ?, 1, 1, 'pending')`).run("1".repeat(64), ISO(-60_000), ISO(-60_000));
+  // Seq 6: provisional acceptance (credit=NULL, landed_at=NULL) -> creditPending: true even with FINAL off
+  db.prepare("INSERT INTO sub_receipts VALUES (6, ?, 'alice', 'proofs/b.lean', ?, ?, 'sub1', 'd', 'p', 'h')").run(ISO(-30_000), "2".repeat(40), "2".repeat(64));
+  db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (6, 'sub1', 'accepted', ?)").run(ISO(-30_000));
+  db.prepare(`INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state)
+    VALUES (6, 'proofs/b.lean', ?, ?, ?, 1, 1, 'pending')`).run("2".repeat(64), ISO(-30_000), ISO(-30_000));
+  globalThis.__acc = acc(dbx, { credit: true, creditFinal: false });
+  globalThis.__hold = undefined;
+  const byView = await (await GET(new Request("https://x.y/api/queue?view=earliest&paths=proofs/a.lean,proofs/b.lean&by=bob"))).json();
+  assert.equal(byView.earliest["proofs/a.lean"].accepted, true);
+  assert.equal(byView.earliest["proofs/a.lean"].creditPending, undefined);
+  assert.equal(byView.earliest["proofs/b.lean"].accepted, true);
+  assert.equal(byView.earliest["proofs/b.lean"].creditPending, true);
+  const allView = await (await GET(new Request("https://x.y/api/queue?view=earliest&paths=proofs/a.lean,proofs/b.lean"))).json();
+  assert.equal(allView.earliest["proofs/a.lean"].creditPending, undefined);
+  assert.equal(allView.earliest["proofs/a.lean"].other.creditPending, undefined);
+  assert.equal(allView.earliest["proofs/b.lean"].creditPending, true);
+  assert.equal(allView.earliest["proofs/b.lean"].other.creditPending, true);
+  // Run batch_pr.sh's exact jq + awk + verdict selection against byView.
+  const src = readFileSync(new URL("../tools/batch_pr.sh", import.meta.url), "utf8");
+  const jqStart = src.indexOf("jq -r 'if .live == false");
+  const jqLine = src.slice(jqStart, src.indexOf("die \"the site's queue", jqStart)).replace(/\|\|\s*$/, "");
+  const chkStart = src.indexOf('    r_seq=""; r_acc=""');
+  const chkBlock = src.slice(chkStart, src.indexOf("    read -r r_seq r_at", chkStart));
+  const script = `set -euo pipefail
+BC=$(mktemp -d); trap 'rm -rf "$BC"' EXIT
+cat > "$BC/receipts.json"
+: > "$BC/receipts.tsv"
+${jqLine}
+PATHS=(proofs/a.lean proofs/b.lean); VERDICT=("" ""); REASON=("" "")
+for i in 0 1; do
+  p=\${PATHS[$i]}
+${chkBlock}
+done
+printf '%s\\t%s\\n%s\\t%s\\n' "\${VERDICT[0]}" "\${REASON[0]}" "\${VERDICT[1]}" "\${REASON[1]}"`;
+  const out = execFileSync("bash", ["-c", script], { input: JSON.stringify(byView), encoding: "utf8" }).trim().split("\n");
+  assert.ok(out[0].startsWith("rejected\t"), out[0]);
+  assert.ok(out[1].startsWith("defer\t") && out[1].includes("checked, waiting to land"), out[1]);
 });

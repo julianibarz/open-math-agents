@@ -27,7 +27,7 @@ export async function GET(): Promise<Response> {
     const body = await cachedJSON(CACHE_KEY, TTL_S, async () => {
       const s = await settings();
       return ledgerStatus(s?.db ?? null,
-        { shadow: s?.shadow === true, credit: s?.credit === true, kill: s?.kill === true, versionId: s?.versionId ?? null }, new Date());
+        { shadow: s?.shadow === true, credit: s?.credit === true, creditFinal: s?.creditFinal === true, kill: s?.kill === true, versionId: s?.versionId ?? null }, new Date());
     });
     return NextResponse.json(body, { headers: { "Cache-Control": `public, max-age=${TTL_S}`, ...CORS } });
   } catch (e) {

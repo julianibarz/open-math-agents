@@ -1,14 +1,54 @@
-# Credit at hz1 acceptance (lib/acceptshadow.ts)
+# Accept at hz1 and optional credit final at mirror (lib/acceptshadow.ts)
 
-Status: on a branch (`claude/shadow-accept-r3`). Every switch is OFF by default (cloudflare.config.ts declares them
-`"0"` / `"{}"`). Shadow only records; going live needs both the owner's and Julian's yes.
+Live acceptance credit uses `OMA_ACCEPT_CREDIT`; deferred credit additionally requires
+`OMA_ACCEPT_CREDIT_FINAL`. Both default to `"0"` in cloudflare.config.ts. Existing shadow collection
+and receipt-key settings are unchanged. Shadow only records; enabling live credit needs both the owner's
+and Julian's yes. `"1"` enables either switch using the existing switch parsing.
+
+| `OMA_ACCEPT_CREDIT` | `OMA_ACCEPT_CREDIT_FINAL` | Acceptance credit policy |
+|---|---|---|
+| unset or not `"1"` | any value | Disabled; FINAL alone has no effect. Shadow and ordinary landing credit keep their existing behavior. |
+| `"1"` | unset or not `"1"` | At acceptance, as in base `13a6166`: credit is owed immediately and may be swept/paid before mirroring. |
+| `"1"` | `"1"` | Deferred: acceptance is provisional; new points wait for a verified mirror or real landing. |
+
+In at-acceptance mode, requeue preserves acceptance credit and any points already granted. Reacceptance
+and later landing never re-award or rescore that credit. Mirror identity validation applies in both modes.
+
+## Final credit at the mirror
+
+This section applies with both `OMA_ACCEPT_CREDIT=1` and `OMA_ACCEPT_CREDIT_FINAL=1`.
+A successful provisional accept answers `accepted: true`,
+`credited: false`. Its queue row is `accepted`, its mirror is `pending`, and its credit is not owed yet.
+The taken view, receipt page and lane response describe it as **checked, waiting to land**; ledger counts,
+leaderboards and `owed()` exclude it.
+
+The mirror rechecks each file against the exact LIVE commit used as the push parent. Only after the push
+lands (or it recovers this row's verified first-parent `Mirrored:` landing) does it report `mirrored`.
+Identical bytes already on LIVE alone are not this row's landing and earn no credit. In one transaction,
+that report latches `mirror_state = 'done'`, the mirror commit and landing time, and makes the credit owed.
+Retries are idempotent. Later catalogue edits, history eviction or a full index reload cannot undo finality.
+`owed()` and `/api/verdict` require that latch and use the mirror commit, never the receipt's environment
+commit or an observation clock. There is no catalogue-history finalization gate.
+
+A definitive skip, changed-basis row, `already_proved:<detail>` or duplicate is reported with
+`mirror_requeue {seqs, acceptances, reason}` using the same workflow authentication as `mirrored`.
+It returns a provisional row to the normal queue, clears provisional credit state, restores its claim
+attempt and releases its accept reservation. Recorded at-acceptance credit and settled credit are preserved.
+A HOLD remains pending. Both mutations compare the acceptance identity atomically; a stale report cannot alter
+a newer acceptance. A finalized row cannot be requeued by this action.
+
+`laneAdmit` keeps its existing admission checks. The mirror's Git ordering supplies finality for both lane-key
+and OIDC accepts, including those with no matching `main_sync_hist` row. With credit off, shadow and ordinary
+landing behavior stay unchanged. Turning credit off or setting the kill switch pauses mirror mutations and
+settlement of mirrored credit still owed; the final latch remains intact.
 
 ## Switches (Worker variables)
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `OMA_ACCEPT_SHADOW` | `"0"` | `"1"`: the queue's `accept` action records in `sub_accept` what crediting would decide. Nothing else changes. |
-| `OMA_ACCEPT_CREDIT` | `"0"` | `"1"`: LIVE. A creditable file becomes `accepted` (final, credit owed, mirror pending). |
+| `OMA_ACCEPT_CREDIT` | `"0"` | `"1"`: LIVE. An admitted file becomes `accepted`; credit is owed at acceptance unless FINAL is also `"1"`. |
+| `OMA_ACCEPT_CREDIT_FINAL` | `"0"` | `"1"` with CREDIT also `"1"`: new acceptance credit stays provisional until verified mirroring or real landing. Alone it has no effect. |
 | `OMA_ACCEPT_KILL` | `"0"` | `"1"`: no accept write at all; the mirror's actions refuse (`accept_killed`). Same as the D1 row `sub_meta 'accept_kill'` a runner re-check mismatch writes. Credited rows stay credited. |
 | `OMA_HZ1_RECEIPT_KEYS` | `"{}"` | JSON `key_id -> base64 raw Ed25519 public key`. `{}` trusts no key. |
 | `OMA_HZ1_RECEIPT_TEST` | unset | `"1"`: test keys (`hz1-test*`) verify too. Shadow only, never credited, never declared. |
@@ -62,7 +102,7 @@ Round 2 (Julian's review of 08045ec, branch `claude/shadow-accept-r2`):
   (lib/acceptadmit.ts), else the file is deferred.
 - **Bounded outcome fill (S1).** Each accept call fills the real outcome of at most 200 open rows, from a cursor
   (`sub_accept_fill`), so rows open for long never stall the rest.
-- **Indexes (P1-8).** `sub_accept_mirror_pending` (rows credited, mirror pending); `accept_summary` counts every
+- **Indexes (P1-8).** `sub_accept_mirror_pending` (rows checked, mirror pending); `accept_summary` counts every
   pending row and its oldest through it, and the lag of the newest 5000 mirrored rows.
 - Migration `0005_sub_accept_fill.sql` (0004 is the hz-accept-lane branch's `0004_sub_lane_rate`).
 
@@ -221,13 +261,13 @@ main lacks it).
 
 ## The final reservation of a path (the cross-lane race, P1 of 19 Dec 13:36Z)
 
-The race: a pull request passed the accepted-hold check (the filing order, `?view=earliest`), the site then credited a
-receipt of the same path at acceptance, and the pull request still published: two credit identities for one path. The
+The race: a pull request passed the accepted-hold check (the filing order, `?view=earliest`), the site then accepted a
+receipt of the same path for mirroring, and the pull request still published: two credit identities for one path. The
 fix is one row per path, `sub_path_reserve` (migration `0014_sub_path_reserve.sql`, additive; `ACCEPT_SCHEMA` also
 creates it on first use), shared by the accept and every publisher:
 
 - **The accept** (live credit only) refuses `path_reserved` while another holder's publish lease on the path is live,
-  in the same statement that decides the credit; credited, it writes the path's row `kind = 'accept'` in the same D1
+  in the same statement that admits the row; accepted, it writes the path's row `kind = 'accept'` in the same D1
   batch (one transaction; batches are serialized).
 - **Every publisher**, right before its push (`tools/batch_pr.sh` single and group landings, `tools/verdict_one.sh`
   before `git_merge.sh` or the merge API, `tools/site_batch.sh` direct landings, `tools/writer_publish.py`'s
@@ -257,10 +297,10 @@ creates it on first use), shared by the accept and every publisher:
   (`double_at`, `double_why`: `path_on_main` or `main_other_bytes`) and counted by `accept_summary` as
   `wouldDoubleCredit` (the first 50 listed in `wouldDoubleCreditRows`). Go-live requires it 0, or each case explained.
   Conservative: another site receipt of the same path landing other bytes before the row's outcome counts too.
-- **After go-live a credit is never revoked automatically.** A row credited at acceptance whose path main then holds
-  with other bytes keeps its credit and stays on the normal landing path (the mirror sees a conflict), with a red
-  ALERT for a person to decide (r5: the RED ALERT below). Nothing in the accept, the mirror actions, the ledger or the summary changes a credit, a queue state
-  or points; the double-credit record is bookkeeping on shadow rows only (`mirror_state` NULL).
+- **Final credit is never revoked automatically.** Once the mirror reports `done`, later edits do not
+  un-finalize the row. Before that report, definitive conflicts return provisional rows to the queue without new
+  credit; at-acceptance and settled credit are preserved. Holds remain pending.
+  The double-credit record remains bookkeeping on shadow rows only (`mirror_state` NULL).
 
 ## Round 3 (Julian's review of claude/shadow-accept-r2 @ a29ee11)
 
@@ -269,9 +309,9 @@ creates it on first use), shared by the accept and every publisher:
   once: a durable row in `sub_accept_alert` (one per receipt and kind), the counters `redAlerts` and `redAlertDrills`
   (and the first 50 in `redAlertRows`) in `accept_summary`, and one log line `ACCEPT_RED_ALERT {json}` per alert in the
   Worker's logs (grep the fixed prefix). Kinds, checked in every accept call: `would_double_credit` (shadow: a
-  would-have-double-credited case recorded in that call, above), `credited_on_main` (live: a credited row whose mirror is
-  pending while the index's main holds its path with other bytes), `credited_twice` (live: a receipt credited while
-  another receipt of the same path is credited too). The drill: the queue's `accept_red_alert_drill {seq}` (the lanes'
+  would-have-double-credited case recorded in that call, above), `credited_on_main` (an accepted row whose mirror is
+  pending while the index's main holds its path with other bytes), `credited_twice` (a receipt accepted while
+  another receipt of the same path is accepted too; both names are kept whatever the credit mode). The drill: the queue's `accept_red_alert_drill {seq}` (the lanes'
   OIDC token, shadow or credit on) forces one `drill` alert (`forced`) for a shadow row, never a credited one, through
   the same row, counter and log line, and credits nothing.
 - P1-a pre-state: the lane sends `replacesBlob` (null: a new file, absent at its env_commit; else the blob it replaces,
@@ -282,7 +322,7 @@ creates it on first use), shared by the accept and every publisher:
   flags, new vs replacement) at the commit `main_state` answered, sent as `admitAt`; the accept refuses `admit_stale`
   unless it is `main_sync.commit_sha` in the same statement. No index commit: `admit` is `no_index_commit`.
 - `path_on_main` (found by the accept-mirror-r3 work): main (the site's index, `main_files` at the loaded generation)
-  has the path with other bytes: a replacement is never credited at acceptance and stays on the normal landing path
+  has the path with other bytes: a replacement is never accepted for mirroring and stays on the normal landing path
   (`path_landed` counts site receipts only, so a shorter proof over a PR-merged file was credited and the mirror saw a
   conflict forever). Since r5 (r3 review P1-b) the same blob is refused too: any occupant of the path at the index's
   load_gen; a null git_blob is. Not a ledger reason.
@@ -296,7 +336,7 @@ creates it on first use), shared by the accept and every publisher:
   no acceptance. Matches are sent AFTER the accept (their rows exist then).
 - P2: the outcome fill's cursor counts open rows only (`sub_accept_open`); `mirror_pending` reads through
   `sub_accept_mirror_pending`; `accept_summary {days}` reads a window (default 7, at most 90) through `sub_accept_at`;
-  the desk's taken view answers a receipt credited at acceptance whatever its age, author or cap (passed); the 60 s
+  the desk's taken view answers a receipt waiting for the mirror whatever its age, author or cap (passed); the 60 s
   "none" kept by the holds' check is never kept once `OMA_ACCEPT_CREDIT` has been seen on (D1 `sub_meta
   'accept_credit_on'`, written by the first accept call with it on), and that call and every one for the next 75 s stay
   a shadow, so no isolate's "none" outlives the switch.
@@ -314,8 +354,8 @@ creates it on first use), shared by the accept and every publisher:
   refused `not_admitted`.
   For a lane accept (bearer key) the site computes `admit` and `envOnMain` itself and ignores the lane's
   (`lib/acceptadmit.ts`; docs/accept-lane.md "Admission (r7)"); the shadow row carries `admit:<code>`.
-- P1-5: a proof whose statement was credited at acceptance waits for it (plan(): kept 15 min) instead of being
-  rejected; `site_split.sh split_progress` counts a credited file as progress.
+- P1-5: a proof waits for its statement to reach main through the mirror (plan(): kept 15 min) instead of being
+  rejected; `site_split.sh split_progress` counts a file handed to the mirror as progress.
 - P1-6 sampler: the checking server's result is kept aside (`v.<i>.hz.json`); a sampled file accepted here too is
   sent to the accept like any other; one the checker here rejects is a mismatch and keeps its place (never rejected
   for it); a timeout or runner fault here leaves the checking server's accept standing; landing-rule rejections
@@ -327,12 +367,18 @@ creates it on first use), shared by the accept and every publisher:
 ## Mirror actions (tools/accept_mirror.sh, docs/accept-mirror.md on `claude/accept-mirror-r1`)
 
 - `mirror_pending {limit, after?}` (read only): `{ok, more, files: [{seq, path, sha256, gitBlob, content, acceptedAt,
-  envCommit, receipt: {record, sig, key_id}}]}`, rows `accepted` with mirror pending, `seq > after`, ascending, at most
+  envCommit, receipt: {record, sig, key_id}, acceptance: {seq, claim, hzKeyId, hzSeq, acceptedAt}}]}`, rows `accepted` with mirror pending, `seq > after`, ascending, at most
   `limit` (default 200, max 2000) and about 8 MB of bodies. A body the files' bucket cannot serve ends the page there
   (`more: true`); a row is never skipped.
-- `mirrored {seqs, mirror_sha, already?, lagSeconds?}`: `{ok, updated}`. Sets `mirror_sha`, `mirror_state = 'done'`,
-  `mirror_at` on rows still pending. Idempotent; never a credit, a state or points. The lag is logged.
-- Both refuse with HTTP 409: `accept_killed` (kill switch: variable or D1 row) or `accept_credit_off`
+- `mirrored {seqs, acceptances, mirror_sha, already?, lagSeconds?}`: `{ok, updated}`. Sets `mirror_sha`, `mirror_state = 'done'`,
+  `mirror_at` on rows still pending. In FINAL mode, it makes provisional credit owed at that mirror commit;
+  at-acceptance credit keeps its original score time and is never re-awarded. This is the final mirror latch;
+  duplicate reports leave it unchanged and never reopen settled credit. Each acceptance identity is echoed
+  unchanged from `mirror_pending`. The lag is logged.
+- `mirror_requeue {seqs, acceptances, reason}`: `{ok, updated}`. Returns pending rows to the normal queue,
+  releasing the mirror work and accept reservation. Provisional credit state is cleared; recorded at-acceptance
+  and settled credit are preserved. Final mirror rows are untouched.
+- All three actions refuse with HTTP 409: `accept_killed` (kill switch: variable or D1 row) or `accept_credit_off`
   (`OMA_ACCEPT_CREDIT` off).
 
 ## Round 6 (Julian's P1s of 19 Dec 2026 13:36Z, branch `claude/accept-outbox-audit`)
@@ -352,12 +398,14 @@ creates it on first use), shared by the accept and every publisher:
   is the store's own). Test: `tests/acceptshadow.test.mjs` checks the plan, with and without `ANALYZE`.
 - **Exit criteria: the after-the-fact audit (`tools/accept_audit.py`, SELECTs in `tools/accept_audit.sql`).** The red
   alert alone is not a gate (Codex: no alert for a same-byte external landing, nor for a different-byte landing after the
-  outcome fill). The audit reads, per path of an accepted row (live: credited at acceptance; shadow: would have been),
+  outcome fill). The audit reads, per path of a final row (live: mirrored; shadow: would have been),
   the credits really recorded and the landings, and fails (exit 1) on any of: `multi_credit` (more than one credit
-  identity on the path: receipts credited at acceptance or landed with a credit, merged pull requests in the PR ledger),
+  identity on the path: final mirrored receipts or ordinary landings with a credit, merged pull requests in the PR ledger),
   `accepted_no_landing` (older than `--grace-hours`, default 24), `landing_other_bytes`, `external_same_bytes`. Read
   only (SELECTs only, a read-only connection), no network: run it on a SQLite copy of the D1 (`--sqlite`), or print the
   SELECTs (`--sql <check>`), run them with read-only D1 access and audit their JSON (`--d1-json`); the script's header
   says how. **Go-live exit criterion: the audit exits 0 over the trial's rows** (each violation explained by hand
   otherwise), in addition to `redAlerts` 0 and `wouldDoubleCredit` 0 or explained. Tests: `tests/acceptaudit.test.mjs`.
+  The mirror audit reports pending accepts separately as `waiting_to_land`, regardless of age, rather than
+  counting them as mirror credits. This audit classification does not revoke recorded at-acceptance points.
   Its PR side is the PR ledger (`pr_ledger_c9_rows`, one row per path), not the KV credit ledger (lib/ledger.ts).
