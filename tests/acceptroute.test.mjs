@@ -627,6 +627,16 @@ test("outages do not count tries; definitive missing/hash_mismatch park; auto-un
   assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [31], acceptances: [r31.id], park_after: 2, reason: "hash_mismatch" }), [200, { ok: true, tries: 1, parked: false }]);
   assert.deepEqual(await post({ action: "mirror_body_unreadable", oidc: "good", seqs: [31], acceptances: [r31.id], park_after: 2, reason: "hash_mismatch" }), [200, { ok: true, tries: 2, parked: true }]);
 
+  // 3b. A configured mirror (write on) whose binding is missing could still hold the body: a primary 404 is not definitive.
+  const r39 = addHf(39, "proofs/unbound.lean", -60_000);
+  primary.set(r39.sha, null);
+  const unbound = new D1SubmitStore(dbx, { blobStore: { mode: "hf", bucket: makeBucket(primary, "hf"), mirror: { write: true, bucket: null } } });
+  await unbound.init();
+  assert.deepEqual(await unbound.mirrorBodyUnreadable(r39.id, 1, new Date()), { tries: 0, parked: false, reason: "unavailable" });
+  assert.deepEqual({ ...db.prepare("SELECT mirror_state, mirror_body_tries FROM sub_accept WHERE seq = 39").get() }, { mirror_state: "pending", mirror_body_tries: 0 });
+  db.prepare("DELETE FROM sub_accept WHERE seq = 39").run(); db.prepare("DELETE FROM sub_queue WHERE seq = 39").run();
+  db.prepare("DELETE FROM sub_blobs WHERE sha256 = ?").run(r39.sha); db.prepare("DELETE FROM sub_receipts WHERE seq = 39").run();
+
   // 4. accept_summary reports parked count (2) and oldest parked age (~3600s).
   const [stSum, sum] = await post({ action: "accept_summary", oidc: "good" });
   assert.equal(stSum, 200);

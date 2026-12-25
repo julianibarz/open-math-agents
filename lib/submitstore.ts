@@ -1081,7 +1081,12 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (got.has(sha)) continue;
       missing.add(sha);
       const isHf = storeOf.get(sha) === "hf" || this.blobs.mode === "hf";
-      if (!bucket && !mirror) {
+      // a mirror that is configured (SUBMIT_BLOB_MIRROR=r2) but whose binding is missing now could still hold the body:
+      // never definitive, so never counted toward parking
+      const mirrorUnbound = !mirror && this.blobs.mirror?.write === true;
+      if (mirrorUnbound) {
+        reasons.set(sha, "unavailable");
+      } else if (!bucket && !mirror) {
         reasons.set(sha, isHf ? "unavailable" : "missing");
       } else if (!bucket) {
         // Primary bucket unbound while mirror was tried: if the body lives in HF, we could not check HF -> unavailable.

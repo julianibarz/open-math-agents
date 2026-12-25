@@ -248,9 +248,11 @@ Before enabling credit or the mirror:
      reconciliation cannot run under `KILL`.
   2. Stop new acceptances and mirror writers with the switches that still allow reconciliation: set
      `OMA_ACCEPT_CREDIT=0` and `SITE_ACCEPT_MIRROR=0`, and wait for every queued or in-progress
-     `batch-pr site lane mirror` run to finish (existing unmirrored rows keep holding their paths). If
-     `OMA_ACCEPT_KILL=1` was set for an emergency stop, clear it once both switches are `0` and no mirror run is
-     active so the mirror actions accept reconciliation requests again.
+     `batch-pr site lane mirror` run to finish (existing unmirrored rows keep holding their paths). Then lift the
+     kill switch, which reconciliation needs: if `OMA_ACCEPT_KILL=1` was set for an emergency stop, set it back to
+     `0`; and if a runner re-check wrote the D1 latch (`sub_meta 'accept_kill'`), first resolve what it records, then
+     remove it by hand (`DELETE FROM sub_meta WHERE k = 'accept_kill'`: only an operator removes it). Until both are
+     gone the mirror actions keep answering 409 `accept_killed`.
   3. Reconcile pending (and any parked) rows whose signed `env_commit` left `main`: inspect them with
      `mirror_pending`, acknowledge any prior landings on the rewritten `main` with `mirrored`, settle any owed
      payments if needed, and requeue invalidated rows with `mirror_requeue` (unparking any parked ones first if they
