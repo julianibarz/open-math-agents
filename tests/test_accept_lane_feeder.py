@@ -1704,6 +1704,7 @@ class FeederTests(unittest.TestCase):
                     send.assert_called_once()
                     payload = send.call_args.args[2]
                     self.assertEqual(payload["client_batch_id"], CLAIM + "-p1")
+                    self.assertEqual(payload["order"], lane.ORDER_FEEDER)  # the replay below must send the same batch order
                     site.post.assert_not_called()
                     self.assertIsNone(f.pending()[CLAIM]["batch"]["id"])
                     self.assertEqual(lane.EXIT["code"], 3)
@@ -2983,8 +2984,15 @@ class FeederTests(unittest.TestCase):
                 lane.check_claim(cfg, site, 1, CLAIM, "a" * 40, files, stats(), "live")
             if order == "normal":
                 self.assertNotIn("order", sent[0]["files"][0])
+                self.assertNotIn("order", sent[0])
             else:
-                self.assertEqual(sent[0]["files"][0]["order"], lane.ORDER_LAST)
+                if key_mode == "1":   # the feeder: every batch carries hz1's feeder order, files ORDER_FEEDER + place
+                    self.assertEqual(sent[0]["order"], 4_000_000_000_000_000_000)
+                    self.assertEqual(sent[0]["files"][0]["order"], lane.ORDER_FEEDER)
+                    self.assertLess(lane.ORDER_FEEDER + 999, 2**63)   # lts-api stores order as i64
+                else:                 # the legacy single cycle is unchanged (see the byte-for-byte test)
+                    self.assertNotIn("order", sent[0])
+                    self.assertEqual(sent[0]["files"][0]["order"], lane.ORDER_LAST)
 
     def child_stop(self, mechanism):
         proc = subprocess.Popen([sys.executable, "-I", __file__, "--child", str(self.directory), mechanism],

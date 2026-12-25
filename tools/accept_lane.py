@@ -99,6 +99,9 @@ from contextlib import contextmanager
 
 ORDER_LAST = 9_000_000_000_000_000   # hz1's order key for this lane: above every receipt-time order (ms * 1000 + n), so its jobs
                                     # run only when no other job waits (a safe JSON integer: below 2**53)
+ORDER_FEEDER = 4_000_000_000_000_000_000   # the same for the feeder (--loop or OMA_ACCEPT_LANE_KEYS=1), as hz1's feeder key
+                                           # expects: sent as every batch's "order" and as ORDER_FEEDER + place per file
+                                           # (lts-api orders are i64; above 2**53, so no JS client may read them)
 HERE = os.path.dirname(os.path.abspath(__file__))
 STOP = threading.Event()
 STOP_AT = {"t": None, "budget": 90}
@@ -918,7 +921,8 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
             # (order: ORDER_LAST + the file's place in the claim; seq is opaque, no arithmetic on it: Q8. Never a receipt
             # time: that falls among the site lanes' orders and ran this lane's jobs ahead of newer site files, Julian
             # 20 Dec: this lane takes only the slots nobody else wants)
-            rows[seq] = {"path": path, "sha": hashlib.sha256(data).hexdigest(), "blob": b, "data": data, "order": ORDER_LAST + len(rows) % 1000}
+            base = ORDER_FEEDER if cfg.loop or cfg.key_mode else ORDER_LAST
+            rows[seq] = {"path": path, "sha": hashlib.sha256(data).hexdigest(), "blob": b, "data": data, "order": base + len(rows) % 1000}
         if not rows:
             return "busy"
         by_id = {}
@@ -929,6 +933,8 @@ def check_claim(cfg, site, slot, claim, commit, files, stats, mode="shadow") -> 
         if not getattr(cfg, "order_last", True):
             for f in payload["files"]:
                 del f["order"]   # Normal order: the gateway assigns it, as in leanfast.py batch().
+        elif cfg.loop or cfg.key_mode:
+            payload["order"] = ORDER_FEEDER
         batch = {"id": None, "commit": commit, "seqs": list(rows), "lease": cfg.lease,
                  "try_timeout": cfg.try_timeout, "order_last": cfg.order_last, "counted": False}
         ans = {"status": 0}
@@ -1458,7 +1464,8 @@ def recover_feeder_batch(cfg, claim, site, batch, mode):
         return False
     by_seq = {f.get("seq"): f for f in files if isinstance(f, dict)}
     payload = {"files": [], "oma_commit": batch["commit"], "client_batch_id": claim + "-p1",
-               "try_timeout_s": batch["try_timeout"], "lease_s": batch["lease"]}
+               "try_timeout_s": batch["try_timeout"], "lease_s": batch["lease"],
+               **({"order": ORDER_FEEDER} if batch["order_last"] else {})}
     for i, seq in enumerate(batch["seqs"]):
         f = by_seq.get(seq, {})
         content = f.get("content")
@@ -1467,7 +1474,7 @@ def recover_feeder_batch(cfg, claim, site, batch, mode):
             log("feeder: uncertain batch needs original claim files; journal retained")
             return False
         payload["files"].append({"id": f"s{seq}", "path": f["path"], "content": content,
-                                 **({"order": ORDER_LAST + i % 1000} if batch["order_last"] else {})})
+                                 **({"order": ORDER_FEEDER + i % 1000} if batch["order_last"] else {})})
     ans = gateway_call("POST", "/v1/batches", payload, timeout=30)
     body = ans.get("body") if isinstance(ans.get("body"), dict) else {}
     bid = body.get("batch_id")

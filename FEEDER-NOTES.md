@@ -36,7 +36,7 @@ echoing them. Existing `ACCEPT_LANE_*` settings otherwise retain their legacy pa
 | `OMA_ACCEPT_LANE_INFLIGHT` | `1`; key mode `4` | Integer `1..32`, maximum concurrent live claims. Shadow still uses one sampling slot. |
 | `OMA_ACCEPT_LANE_MAX_HELD` | `800` | Integer `1..5000`; total files held across this lane's claims, including uncertain claim reservations. Each new claim shrinks to remaining room; zero room sends no claim. |
 | `OMA_ACCEPT_LANE_IDLE_ONLY` | `1`, including key mode | Strict `0` or `1`; require an empty checker queue and available slots when `1`. Signed capacity still caps every claim. |
-| `OMA_ACCEPT_LANE_ORDER` | `last`, including key mode | Exactly `last` or `normal`. `last` sends `ORDER_LAST + position`; `normal` omits `order` so the gateway assigns it. |
+| `OMA_ACCEPT_LANE_ORDER` | `last`, including key mode | Exactly `last` or `normal`. `last`: the feeder (`--loop` or key mode) sends `order` = `ORDER_FEEDER` (4000000000000000000) on every batch, replays included, and `ORDER_FEEDER + position` per file; a single legacy cycle keeps `ORDER_LAST + position` per file. `normal` omits them so the gateway assigns them. |
 | `OMA_ACCEPT_LANE_BACKOFF_BASE` | `5` seconds | Integer `1..3600`; initial ceiling for consecutive errors or empty/no-room cycles under `--loop`. |
 | `OMA_ACCEPT_LANE_BACKOFF_MAX` | `60` seconds | Integer from the base through `3600`; maximum exponential backoff ceiling. Base above 60 with max unset refuses startup. |
 | `ACCEPT_LANE_STATE_DIR` | First directory in `STATE_DIRECTORY` | Under either opt-in, must be an existing absolute directory writable by the service user. Holds `feeder.json`, `feeder.initialized`, `feeder.lock` and the existing check/sync counters. |
