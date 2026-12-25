@@ -56,7 +56,12 @@ const MIRROR_ACCEPTANCES = `SELECT a.seq FROM json_each(?1) mi CROSS JOIN sub_ac
  * (tools/accept_mirror.sh basis check); the accept audit and the site decide it. SQL; `seq` the receipt's seq.
  */
 export const MAIN_CONFIRM_SKEW_S = 120;
-export const ACCEPT_CATALOGUE_CONFIRMED = (seq: string) => `EXISTS (SELECT 1 FROM main_sync ms
+// A row the mirror landed (mirror_state 'done', mirror_sha set) counts as confirmed: the mirror re-checks the problem's
+// catalogue files at the live parent before it pushes, so mirrored = final (as with credit final at mirror). Without
+// this, a mirrored row whose catalogue confirmation never comes (another catalogue file changed before payment, or its
+// env_commit dropped out of main_sync_hist after a full reload) would never be paid.
+export const ACCEPT_CATALOGUE_CONFIRMED = (seq: string) => `(EXISTS (SELECT 1 FROM sub_accept am WHERE am.seq = ${seq}
+    AND am.mirror_state = 'done' AND am.mirror_sha IS NOT NULL AND am.mirror_sha != '') OR EXISTS (SELECT 1 FROM main_sync ms
     JOIN main_sync_hist hc ON hc.commit_sha = ms.commit_sha
     JOIN sub_accept acc ON acc.seq = ${seq}
     JOIN main_sync_hist he ON he.commit_sha = acc.env_commit
@@ -64,7 +69,7 @@ export const ACCEPT_CATALOGUE_CONFIRMED = (seq: string) => `EXISTS (SELECT 1 FRO
   WHERE ms.k = 1 AND ms.commit_sha != '' AND ms.pending IS NULL AND ms.observed_at IS NOT NULL
     AND COALESCE(NULLIF(ms.obs_commit, ''), ms.commit_sha) = ms.commit_sha
     AND qc.landed_at IS NOT NULL AND julianday(ms.observed_at) >= julianday(qc.landed_at) + ${MAIN_CONFIRM_SKEW_S} / 86400.0
-    AND hc.catalogue IS NOT NULL AND he.catalogue IS NOT NULL AND hc.catalogue = he.catalogue)`;
+    AND hc.catalogue IS NOT NULL AND he.catalogue IS NOT NULL AND hc.catalogue = he.catalogue))`;
 export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS sub_receipts (seq INTEGER PRIMARY KEY, received_at TEXT NOT NULL, handle TEXT NOT NULL, path TEXT NOT NULL,
      git_blob TEXT NOT NULL, sha256 TEXT NOT NULL, submission TEXT NOT NULL, sig_digest TEXT NOT NULL, prev_hash TEXT NOT NULL,

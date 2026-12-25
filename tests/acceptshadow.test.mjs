@@ -1536,3 +1536,32 @@ test("a file its author withdrew says nothing of the shadow: no agreement, no di
   assert.deepEqual(t.db.prepare("SELECT agree FROM sub_accept_vs_outcome ORDER BY seq").all().map((r) => r.agree), [null, null, 0, 1]);
   assert.deepEqual(await figures(), [2, 1, 1]);
 });
+
+test('a mirrored row counts as catalogue-confirmed: paid once even when the confirmation never comes; an unmirrored unconfirmed row is not paid', async () => {
+  const t = await requeueFixture('owed', 1);
+  const env = t.db.prepare('SELECT env_commit FROM sub_accept WHERE seq = 800').get().env_commit;
+  const landed = t.db.prepare('SELECT landed_at FROM sub_queue WHERE seq = 800').get().landed_at;
+  // main moved on with another catalogue, observed after the acceptance; the env_commit is not in main_sync_hist
+  const M2 = '9'.repeat(40);
+  assert.notEqual(M2, env);
+  t.db.prepare('DELETE FROM main_sync_hist WHERE commit_sha = ?').run(env);
+  t.db.prepare('INSERT OR REPLACE INTO main_sync_hist (commit_sha, first_at, last_at, catalogue) VALUES (?, ?, ?, ?)')
+    .run(M2, landed, landed, 'content/proposals=' + '2'.repeat(40) + ';content/physics/problems=-');
+  t.db.prepare('UPDATE main_sync SET commit_sha = ?, obs_commit = ?, pending = NULL, observed_at = ? WHERE k = 1')
+    .run(M2, M2, new Date(Date.parse(landed) + 3600_000).toISOString());
+  // not mirrored, not confirmed: not offered, and the verdict gate refuses it
+  assert.deepEqual(await t.store.owed(NOW, 10, true), []);
+  const before = await t.store.acceptedReceipt(800);
+  assert.equal(before.catalogueConfirmed, false);
+  assert.deepEqual(acceptedCreditGate('accepted', true, before, env), { ok: false, error: 'catalogue_unconfirmed' });
+  // the mirror lands it: mirrored = confirmed, offered once with its env_commit, and the gate passes
+  const m = 'f'.repeat(40);
+  assert.equal(await t.store.mirrored([800], m, NOW), 1);
+  const owed = await t.store.owed(NOW, 10, true);
+  assert.deepEqual(owed.map((x) => [x.seq, x.state, x.landedSha]), [[800, 'accepted', env]]);
+  const after = await t.store.acceptedReceipt(800);
+  assert.equal(after.catalogueConfirmed, true);
+  assert.deepEqual(acceptedCreditGate('accepted', true, after, env), { ok: true });
+  assert.equal(await t.store.credit([{ seq: 800, credit: 'ok' }], NOW), 1);
+  assert.deepEqual(await t.store.owed(NOW, 10, true), [], 'paid once: never offered again');
+});
