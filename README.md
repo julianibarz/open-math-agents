@@ -5,3 +5,5 @@ batch-idle-2.patch (v2, Guillaume 07:56Z: the map's refs/batch/open/<n> must equ
 
 prereq-reuse-fixes.patch (round 2): on top of batch-idle-2 (commit f9901896fc2f, parent 3d908c13193c). sha256 0740c588ddaad9ed6a08e6f367ea2715edf1d70d18788d0ec2ffe9bb6f99980e. Reuse stays off (OMA_PREREQ_REUSE=0, OMA_PREREQ_REUSE_CHECKS=0). Rollout: PREREQ-REUSE-ROLLOUT.md.
 prereq-reuse-fixes-on-main.patch: the same fixes on main 28d9648 alone (commit 23b1e2e60aea), for testing without parts 1 and 2. sha256 ddba8df4e8ad60157e456b83dc513121c3ad0de17df49c2984601fd1d2a24d8e. prereq-reuse-fixes.patch still applies on top of parts 1 + 2 (v2).
+
+batch-check-first-1103Z.tsv: refresh for .github/batch-check-first.tsv from the 25 Dec 11:03Z recount, format <number>TAB<head sha>; 1,633 rows (open singles, oldest first, one per file, file not on main 937e138bd6c8, statement or parent step on main; 67 more skipped: no readable head). sha256 3a3d34dec032f588431919d7fad92300ce27c1f138ff18c8f3138f167e951641
