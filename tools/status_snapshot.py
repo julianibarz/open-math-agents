@@ -463,10 +463,15 @@ def credit_summary(snap, pending, log=None):
         lines.append(f"error: {', '.join(snap['errors'])}")
     for d in (log or [])[:CODES_MAX]:
         lines.append(f"  {d[:300]}")
-    for b in snap["bad"][:5]:
-        lines.append(f"bad {b['kind']} {b['scope']} {b['path']} seq {fmt(b['seq'])}: expected {b['expected']}, actual {b['actual']}")
-    if snap["bad_count"] and snap["bad_count"] > 5:
-        lines.append(f"... and {snap['bad_count'] - 5} more")
+    # (counts only, no paths: the details are in the credit check job's own output)
+    counts = {}
+    for b in snap["bad"]:
+        k = f"{b['kind']} {b['scope']}"
+        counts[k] = counts.get(k, 0) + 1
+    for k in sorted(counts):
+        lines.append(f"bad {k}: {counts[k]}")
+    if snap["bad_count"] and snap["bad_count"] > len(snap["bad"]):
+        lines.append(f"... and {snap['bad_count'] - len(snap['bad'])} more")
     return lines
 
 
