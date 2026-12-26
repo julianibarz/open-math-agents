@@ -1,0 +1,117 @@
+diff --git a/.github/workflows/batch-pr.yml b/.github/workflows/batch-pr.yml
+index 87c5e56..caf5e3b 100644
+--- a/.github/workflows/batch-pr.yml
++++ b/.github/workflows/batch-pr.yml
+@@ -1185,6 +1185,8 @@ jobs:
+           # seconds, 60 to 3600; 0: off, each step on its own budget as before): past it the heads not read are unread,
+           # holding only the files they may hold (19 Dec: 45+ minutes before a claim's first file reached the checking server)
+           SITE_HEADS_READ_SECONDS: ${{ vars.SITE_HEADS_READ_SECONDS || '300' }}
++          # a claim whose fetch of main failed three times goes on with the checkout's main at most this old (tools/site_batch.sh)
++          SITE_MAIN_STALE_SECONDS: ${{ vars.SITE_MAIN_STALE_SECONDS || '0' }}
+           # the already_on_main purge (tools/site_batch.sh --main-sync, shard 0's sweep): rounds per run and its time bound
+           # (variables; defaults 60 and 1200 to clear the identical-blob backlog; 5 and 180 were the old defaults)
+           SITE_PURGE_ROUNDS: ${{ vars.SITE_PURGE_ROUNDS || '60' }}
+@@ -1969,6 +1971,7 @@ jobs:
+           LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
+           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
++          SITE_MAIN_STALE_SECONDS: ${{ vars.SITE_MAIN_STALE_SECONDS || '0' }}   # (as the batch job's)
+           # the decision store, for the credit this job sends itself (a claim with no work for the checking server, or
+           # one whose receipts all landed earlier, is credited here): a landing that carries the sole publisher's
+           # Published-by line is the publisher's only by the store's word (tools/batch_lib.sh publisher_landing), and
+@@ -2176,6 +2179,7 @@ jobs:
+           LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
+           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
++          SITE_MAIN_STALE_SECONDS: ${{ vars.SITE_MAIN_STALE_SECONDS || '0' }}   # (as the batch job's)
+           SITE_LAND_YIELD_CAP: ${{ vars.SITE_LAND_YIELD_CAP || '600' }}   # (a landing's wait for the merger's turn, at most; 0: no cap of its own)
+           # the decision store (tools/writer_admission.py offer-lane / wait / settle), read only while
+           # .github/publisher-lanes is "use" on main: this job's [site] landing goes to the publisher; and by the credit
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index c8fc664..9412f5d 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -429,7 +429,7 @@ jobs:
+       - name: The site's queue landed by the batch job (tools/site_batch.sh against a mock site)
+         run: bash tests/test_site_batch.sh
+       - name: Opt-in site landing coalescing (local bare origins)
+-        run: bash tests/test_site_land_coalesce.sh
++        run: bash tests/test_site_land_coalesce.sh && bash tests/test_site_main_stale.sh
+       - name: This run's one read of the repository (.github/read_tree.sh, a Git that refuses reads)
+         run: bash tests/test_read_tree.sh
+       - name: The other readers (CodeQL, physics-check), and GitHub's archive over HTTP (redirect, export attributes, submodules)
+diff --git a/tests/test_site_main_stale.sh b/tests/test_site_main_stale.sh
+new file mode 100644
+index 0000000..5e6aa6e
+--- /dev/null
++++ b/tests/test_site_main_stale.sh
+@@ -0,0 +1,27 @@
++#!/usr/bin/env bash
++# SITE_MAIN_STALE_SECONDS (tools/site_batch.sh main_stale_take): a claim whose fetch of main failed goes on with the
++# checkout's main only when that is at most so old, $MAIN_REF first, else origin/main; never while unset or 0.
++set -uo pipefail
++here=$(cd "$(dirname "$0")/.." && pwd); fail=0; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
++check() { if eval "[[ $1 ]]"; then echo "ok: $2"; else echo "FAIL: $2"; fail=1; fi; }
++eval "$(sed -n '/^main_stale_take() {/,/^}/p' "$here/tools/site_batch.sh")"
++log() { echo "$*" >> "$T/log"; }
++git init -q "$T/r"; G=(git -C "$T/r"); MAIN_REF=refs/batch/main
++mk() { GIT_COMMITTER_DATE="@$(( $(date +%s) - $1 )) +0000" GIT_AUTHOR_DATE="@$(( $(date +%s) - $1 )) +0000" "${G[@]}" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "c$1" && "${G[@]}" rev-parse HEAD; }
++old=$(mk 9000); new=$(mk 600)
++"${G[@]}" update-ref refs/remotes/origin/main "$new"
++unset SITE_MAIN_STALE_SECONDS; MAIN_OBSERVED=x; main_stale_take; check "$? != 0 && \$MAIN_OBSERVED == x" "unset: off"
++SITE_MAIN_STALE_SECONDS=0; main_stale_take; check "$? != 0" "0: off"
++SITE_MAIN_STALE_SECONDS=abc; main_stale_take; check "$? != 0" "not a number: off"
++at() { "${G[@]}" rev-parse -q --verify "$MAIN_REF" 2>/dev/null; }
++SITE_MAIN_STALE_SECONDS=300; main_stale_take; rc=$?; m=$(at)
++check "$rc != 0 && -z '$m'" "origin/main 600 s old, limit 300: not taken, ref untouched"
++SITE_MAIN_STALE_SECONDS=7200; main_stale_take; rc=$?; m=$(at); ct=$("${G[@]}" show -s --format=%ct "$new")
++check "$rc == 0 && $m == $new" "origin/main within 2 h: taken into the claim's ref"
++check "$MAIN_OBSERVED == $ct" "MAIN_OBSERVED is its commit time"
++"${G[@]}" update-ref "$MAIN_REF" "$old"; main_stale_take; rc=$?; m=$(at)
++check "$rc == 0 && $m == $new" "an own ref too old: falls to origin/main"
++"${G[@]}" update-ref "$MAIN_REF" "$new"; "${G[@]}" update-ref refs/remotes/origin/main "$old"; main_stale_take; rc=$?; m=$(at)
++check "$rc == 0 && $m == $new" "the claim's own ref first"
++"${G[@]}" update-ref -d "$MAIN_REF"; main_stale_take; check "$? != 0" "only a main too old: not taken"
++exit $fail
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index 6e03310..17e5b9a 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -751,6 +751,28 @@ ms_gitdir() {
+ # on by this run, one per claim running at once in the checkout, so a slower fetch of one never moves the other's
+ # main back; unset: refs/batch/main, as before
+ [[ -z ${BATCH_MAIN_REF:-} || $BATCH_MAIN_REF =~ ^refs/batch/main-s[0-9]$ ]] || die "BATCH_MAIN_REF=$BATCH_MAIN_REF: not refs/batch/main-s<digit>"
++# SITE_MAIN_STALE_SECONDS (0, off; 26 Dec: GitHub refused every fetch of main for three hours, HTTP 429, and every claim
++# was given up after its third try): a claim whose fetch of main failed three times goes on with the main this checkout
++# already has, when its tip is at most that many seconds old by its commit time: $MAIN_REF from an earlier claim of this
++# run, else origin/main from the clone the job started from (main-clone's artifact). Its decisions read that main as
++# they read a main that moved during the claim: what landed since is found where the claim lands (land re-reads live
++# main and drops or defers what changed), a prerequisite landed since is deferred and tried again, and the site's own
++# filed-early rule applies only to a claim on the commit its index has (else the job decides). MAIN_OBSERVED is that
++# tip's commit time, never now. Landing still fetches main. Nothing changes while unset or 0.
++main_stale_take() {
++  local lim=${SITE_MAIN_STALE_SECONDS:-0} r c ct
++  [[ $lim =~ ^[0-9]{1,6}$ ]] && (( 10#$lim > 0 )) || return 1
++  for r in "$MAIN_REF" refs/remotes/origin/main; do
++    c=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" rev-parse -q --verify "$r^{commit}" 2>/dev/null) || continue
++    ct=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" show -s --format=%ct "$c" 2>/dev/null) && [[ $ct =~ ^[0-9]{9,11}$ ]] || continue
++    (( $(date -u +%s) - ct <= 10#$lim )) || continue
++    if [[ $r != "$MAIN_REF" ]]; then "${G[@]}" update-ref "$MAIN_REF" "$c" 2>/dev/null || continue; fi
++    MAIN_OBSERVED=$ct
++    log "main could not be fetched: this claim goes on with the main this checkout has ($r ${c:0:12}, $(( $(date -u +%s) - ct )) s old; SITE_MAIN_STALE_SECONDS=$lim)"
++    return 0
++  done
++  return 1
++}
+ MAIN_REF=${BATCH_MAIN_REF:-refs/batch/main}; fetch_t=(); GD=$WS
+ if [[ ${1:-} == --main-sync ]]; then
+   [[ ${SITE_MAIN_SYNC:-1} != 0 ]] || exit 0
+@@ -793,7 +815,7 @@ else
+     w=${SITE_MAIN_FETCH_SECONDS:-300}; [[ $w =~ ^[1-9][0-9]{0,3}$ ]] || w=300
+     git_told "$BC.main.err" timeout -k 5 "$w" "${G[@]}" fetch -q --no-tags --refmap= origin "+refs/heads/main:$MAIN_REF" && break
+     w=${SITE_MAIN_RETRY_SECONDS:-10}; [[ $w =~ ^[0-9]{1,3}$ ]] || w=10
+-    (( t < 3 )) && w=$(git_wait "$t" "$BC.main.err" "$(( 10#$w ))" 0) || die "cannot fetch main"
++    (( t < 3 )) && w=$(git_wait "$t" "$BC.main.err" "$(( 10#$w ))" 0) || { main_stale_take && break; die "cannot fetch main"; }
+     sleep "$w"
+   done
+ fi
