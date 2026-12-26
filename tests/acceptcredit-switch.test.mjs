@@ -885,12 +885,52 @@ test("r10-12: FINAL on, a late owed answer about an attempt before the mirror's 
   await redeploy(f, {OMA_ACCEPT_CREDIT_FINAL:"1"});
   t.mock.timers.setTime(Date.parse(LANDED));
   assert.equal((await queue("mirrored", {seqs:[1], mirror_sha:MIRROR})).body.updated, 1);
-  assert.equal((await queue("credit", {results:[{seq:1, credit:"owed"}]})).body.updated, 1);
+  assert.equal((await queue("credit", {results:[{seq:1, credit:"owed", started:ACCEPTED}]})).body.updated, 1);
   assert.equal(f.db.prepare("SELECT credit_due FROM sub_queue WHERE seq = 1").get().credit_due, null);
   assert.deepEqual((await owed()).map(([s]) => s), [1]);
   // held keeps its own due time (a real answer about a later attempt)
   assert.equal((await queue("credit", {results:[{seq:1, credit:"held", due:"2027-01-01T00:00:00.000Z"}]})).body.updated, 1);
   assert.equal(f.db.prepare("SELECT credit_due FROM sub_queue WHERE seq = 1").get().credit_due, "2027-01-01T00:00:00.000Z");
+});
+
+test("r10-15: FINAL on, an owed answer about an attempt begun 3 h after the landing (or without started) keeps its two-hour wait", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[4], true);
+  await f.accept();
+  await redeploy(f, {OMA_ACCEPT_CREDIT_FINAL:"1"});
+  t.mock.timers.setTime(Date.parse(LANDED));
+  assert.equal((await queue("mirrored", {seqs:[1], mirror_sha:MIRROR})).body.updated, 1);
+  const later = Date.parse(LANDED) + 3 * 3600_000;
+  t.mock.timers.setTime(later);
+  assert.equal((await queue("credit", {results:[{seq:1, credit:"owed", started:new Date(later - 60_000).toISOString()}]})).body.updated, 1);
+  assert.equal(f.db.prepare("SELECT credit_due FROM sub_queue WHERE seq = 1").get().credit_due, new Date(later + 2 * 3600_000).toISOString());
+  assert.equal((await queue("credit", {results:[{seq:1, credit:"withheld"}]})).body.updated, 1);
+  assert.equal(f.db.prepare("SELECT credit_due FROM sub_queue WHERE seq = 1").get().credit_due, new Date(later + 2 * 3600_000).toISOString());
+});
+
+test("r10-16: FINAL on, 200 landed rows that keep failing never starve a newer credit: it is in the next pass", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[4], true);
+  await f.accept();
+  await redeploy(f, {OMA_ACCEPT_CREDIT_FINAL:"1"});
+  t.mock.timers.setTime(Date.parse(LANDED));
+  assert.equal((await queue("mirrored", {seqs:[1], mirror_sha:MIRROR})).body.updated, 1);
+  assert.equal((await queue("credit", {results:[{seq:1, credit:"owed", started:ACCEPTED}]})).body.updated, 1);
+  // (200 more copies of the landed row, seq 2..201: 2..200 keep failing with 1, 201 is the newer one)
+  for (const table of ["sub_receipts", "sub_queue", "sub_accept"]) {
+    const cols = f.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+    const ins = f.db.prepare(`INSERT INTO ${table} (${cols.join(", ")}) SELECT ${cols.map((c) => (c === "seq" ? "?1" : c === "hz_seq" ? "COALESCE(hz_seq, 0) + ?1" : c)).join(", ")} FROM ${table} WHERE seq = 1`);
+    for (let seq = 2; seq <= 201; seq++) ins.run(seq);
+  }
+  const owed = async (now) => (await f.store.owed(new Date(now), 200, true)).map((x) => x.seq);
+  let now = Date.parse(LANDED) + 3600_000;
+  t.mock.timers.setTime(now);
+  const first = await owed(now);
+  assert.equal(first.length, 200);
+  assert.ok(!first.includes(201), "the first pass is full");
+  await f.store.credit(first.map((seq) => ({seq, credit:"owed", started:new Date(now - 1000).toISOString()})), new Date(now));
+  now += 300_000; t.mock.timers.setTime(now);
+  assert.ok((await owed(now)).includes(201), "the newer credit is in the next pass");
 });
 
 test("r10-13: both switches off, an acceptance retry of a row credited at acceptance answers main's fields (no accepted)", async t => {

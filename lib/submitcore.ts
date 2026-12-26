@@ -916,7 +916,8 @@ export type QueueResult = {
 };
 /** refused: the ledger refused the credit for good (unknown problem, bad reduction...: the errors tools/credit.sh treats
  * as final, tools/site_batch.sh credit_one): never sent again. owed: not recorded yet, sent again by the sweep. */
-export type CreditState = { seq: number; credit: "ok" | "held" | "withheld" | "owed" | "refused"; due?: string };
+/** started: when the attempt this answer reports began (the sweep's read of owed); absent from older senders. */
+export type CreditState = { seq: number; credit: "ok" | "held" | "withheld" | "owed" | "refused"; due?: string; started?: string };
 /** A receipt as the ledger credits it; landedAt: its first acceptance or landing (ISO, the original score time). */
 export type CreditReceipt = QueueFile & { state: string; landedSha: string | null; landedAt?: string | null;
   acceptBasis?: "mirror" | "env";
@@ -1058,7 +1059,8 @@ export function parseCredits(x: unknown): CreditState[] {
     const o = r as Record<string, unknown>;
     if (!o || !Number.isSafeInteger(o.seq) || (o.seq as number) <= 0 || !["ok", "held", "withheld", "owed", "refused"].includes(String(o.credit))) continue;
     const due = typeof o.due === "string" && !Number.isNaN(Date.parse(o.due)) ? new Date(o.due).toISOString() : undefined;
-    out.push({ seq: o.seq as number, credit: o.credit as CreditState["credit"], ...(due ? { due } : {}) });
+    const started = typeof o.started === "string" && !Number.isNaN(Date.parse(o.started)) ? new Date(o.started).toISOString() : undefined;
+    out.push({ seq: o.seq as number, credit: o.credit as CreditState["credit"], ...(due ? { due } : {}), ...(started ? { started } : {}) });
   }
   return out;
 }

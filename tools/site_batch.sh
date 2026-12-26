@@ -1549,8 +1549,11 @@ credit_one() {
   else log "receipt $seq ($p): credit not recorded: ${out:0:160}"; echo owed; fi
 }
 credit_json() {  # stdin: "<seq> <state> [<due epoch>]" lines -> the credit action's results
-  jq -Rsc 'split("\n") | map(select(length > 0) | split(" ")) |
-    map({seq: (.[0] | tonumber), credit: .[1]} + (if .[2] then {due: (.[2] | tonumber | todate)} else {} end))'
+  # (CREDIT_STARTED, epoch: when the sweep read the credit owed, sent as started: the site tells an answer about an
+  # attempt begun before a mirror landing from one begun after)
+  jq -Rsc --arg started "${CREDIT_STARTED:-}" 'split("\n") | map(select(length > 0) | split(" ")) |
+    map({seq: (.[0] | tonumber), credit: .[1]} + (if .[2] then {due: (.[2] | tonumber | todate)} else {} end)
+      + (if $started != "" then {started: ($started | tonumber | todate)} else {} end))'
 }
 
 # The outbox of the publisher's lane (tools/batch_lib.sh outbox_replay): landings an earlier run here could not report
@@ -1560,6 +1563,7 @@ credit_json() {  # stdin: "<seq> <state> [<due epoch>]" lines -> the credit acti
 # anything else; r2 review P1-d, r3 review P1-d)
 [[ $SPLIT == work || ${1:-} == --release || ${1:-} == --main-sync ]] || { recheck_outbox_pull || true; recheck_outbox_send || true; }
 if [[ ${1:-} == --sweep ]]; then
+  CREDIT_STARTED=$(date -u +%s)
   ans=$(queue_api '{"action": "owed", "limit": 200}') || die "cannot read the credit still owed"
   : > "$BC/credits"; rm -f "$BC/settle"
   # (state: "accepted": acceptBasis "mirror" has landedSha = mirror commit (FINAL, new-path only -> added);

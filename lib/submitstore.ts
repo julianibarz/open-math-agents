@@ -3164,10 +3164,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // ok, or refused (the ledger's answer is final): none, and owed() never selects them
       // An in-flight award may be acknowledged after mirror requeue, while its credit label is still retained.
       const due = r.credit === "held" ? (r.due ?? null) : r.credit === "ok" || r.credit === "refused" ? null : (r.due ?? new Date(now.getTime() + 2 * 3600_000).toISOString());
-      // (final credit on: a retry timer for an accepted row the mirror has already landed is a late answer about an earlier
-      // attempt; the landing ended it, so the row stays due now, in the same statement)
+      // (final credit on: an answer about an attempt that began before the mirror landed the row (started, sent by the
+      // sweep) is late: the landing ended that attempt, so the row stays due now. An attempt begun after the landing, or
+      // an answer without started, keeps its two-hour wait: rows that keep failing never starve newer credits)
       const dueSql = this.creditFinal && accepted.has(r.seq)
-        ? `CASE WHEN state = 'accepted' AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.mirror_state = 'done') AND ?2 NOT IN ('held', 'ok', 'refused') THEN NULL ELSE ?3 END` : "?3";
+        ? `CASE WHEN state = 'accepted' AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.mirror_state = 'done' AND a.mirror_at IS NOT NULL AND ?6 IS NOT NULL AND ?6 < a.mirror_at) AND ?2 NOT IN ('held', 'ok', 'refused') THEN NULL ELSE ?3 END` : "?3";
       n += changes(await this.db.prepare(
         !this.creditFinal
           // (main's update, and never a row left provisional by an earlier final-credit deployment: PROVISIONAL_ROW)
@@ -3178,7 +3179,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
             ((${ACCEPT_FINAL("sub_queue.seq")} AND landed_at IS NOT NULL) OR EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.credited_at IS NOT NULL)))` : ""}
             OR (?2 = 'ok' AND credit IS NOT NULL AND landed_at IS NOT NULL))
           AND (credit IS NULL OR credit NOT IN ('ok', 'refused'))`,
-      ).bind(...(this.creditFinal ? [null, r.credit, due, now.toISOString(), r.seq] : [r.credit, due, now.toISOString(), r.seq, r.credit])).run());
+      ).bind(...(this.creditFinal ? [null, r.credit, due, now.toISOString(), r.seq, ...(accepted.has(r.seq) ? [r.started ?? null] : [])] : [r.credit, due, now.toISOString(), r.seq, r.credit])).run());
     }
     if (n) this.countsMem = null;
     return n;
