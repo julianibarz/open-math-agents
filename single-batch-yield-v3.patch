@@ -1,0 +1,332 @@
+diff -ruN a/.github/workflows/test.yml b/.github/workflows/test.yml
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -157,7 +157,7 @@
+         timeout-minutes: 5
+         run: bash tests/test_verdict_prepath.sh
+       - name: Queue recovery, dispatch and worker limits
+-        run: bash tests/test_verdict_slot_clean.sh && bash tests/test_merger_refresh_nonblock.sh && bash tests/test_merger_main_prefetch.sh && bash tests/test_merger_main_rest.sh && bash tests/test_merger_retry_backoff.sh && bash tests/test_merger_early_on_main.sh && bash tests/test_landed_tip.sh && bash tests/test_verdict_post_order.sh && bash tests/test_merger_redo.sh && bash tests/test_merger_workers.sh && bash tests/test_merger_batch_dispatch.sh && bash tests/test_merger_slot_sync.sh && bash tests/test_merger_warm_refresh.sh && bash tests/test_merger_resync.sh && bash tests/test_merger_slot_budget.sh && bash tests/test_merger_badrow.sh && bash tests/test_merger_spool.sh && bash tests/test_merger_backoff.sh && bash tests/test_merger_review_vote_schedule.sh && bash tests/test_verdict_lint_local.sh && bash tests/test_merger_api_refs.sh && bash tests/test_merger_gm_ticks.sh && bash tests/test_merger_intake.sh && bash tests/test_git_merge_slot_batch.sh && bash tests/test_git_merge_local_main.sh
++        run: bash tests/test_verdict_slot_clean.sh && bash tests/test_merger_refresh_nonblock.sh && bash tests/test_merger_main_prefetch.sh && bash tests/test_merger_main_rest.sh && bash tests/test_merger_retry_backoff.sh && bash tests/test_merger_early_on_main.sh && bash tests/test_landed_tip.sh && bash tests/test_verdict_post_order.sh && bash tests/test_merger_redo.sh && bash tests/test_merger_workers.sh && bash tests/test_merger_batch_dispatch.sh && bash tests/test_merger_slot_sync.sh && bash tests/test_merger_warm_refresh.sh && bash tests/test_merger_resync.sh && bash tests/test_merger_slot_budget.sh && bash tests/test_merger_batch_yield.sh && bash tests/test_merger_badrow.sh && bash tests/test_merger_spool.sh && bash tests/test_merger_backoff.sh && bash tests/test_merger_review_vote_schedule.sh && bash tests/test_verdict_lint_local.sh && bash tests/test_merger_api_refs.sh && bash tests/test_merger_gm_ticks.sh && bash tests/test_merger_intake.sh && bash tests/test_git_merge_slot_batch.sh && bash tests/test_git_merge_local_main.sh
+       - name: Cloudflare deployment state and retry
+         run: bash tests/test_cloudflare_deploy_state.sh
+       - name: Completed proof check discovery
+diff -ruN a/tests/test_merger_batch_yield.sh b/tests/test_merger_batch_yield.sh
+--- a/tests/test_merger_batch_yield.sh
++++ b/tests/test_merger_batch_yield.sh
+@@ -0,0 +1,122 @@
++#!/usr/bin/env bash
++# .github/merger-batch-yield (#220974): a single pull request is held behind an older open batch of another author whose
++# head (the batch jobs' map of heads, not the list's paths) has had its file since before the single was opened
++# (tools/verdict_one.sh one_file_batch_order, BATCH_ONLY=1; seen.json kept by refresh_map); anything not known goes on;
++# "shadow" logs and holds nothing; the longest wait ("on <minutes>") ends a hold; merger_loop.sh batch_hold_save keeps the
++# growing wait and the first hold's time in batchhold/.
++set -uo pipefail
++here=$(cd "$(dirname "$0")/.." && pwd); fail=0; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
++check() { if eval "[[ $1 ]]"; then echo "ok: $2"; else echo "FAIL: $2"; fail=1; fi; }
++sed -n '/^one_file_batch_order() {/,/^}/p' "$here/tools/verdict_one.sh" > "$T/f.sh"
++NOW=$(date -u +%s)
++# mk <seen offset s, or "none"> <path> [list paths too: 1]: lists and map 60 s old, the pull request opened an hour ago
++mk() {
++  rm -rf "$T/ws"; mkdir -p "$T/ws/open-batches"
++  python3 - "$T/ws/open-batches" "$1" "$2" "${3:-0}" "$T" "$NOW" <<'PY'
++import json, sys, time
++d, seen, path, listed, t, now = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1", sys.argv[5], int(sys.argv[6]); at = now - 60
++opened = now - 3600
++heads = {"proofs/x.lean": [100], "proofs/o.lean": [400], "proofs/d.lean": [300], "proofs/n.lean": [600]}
++json.dump({"by": {"100": "bob", "300": "dan", "400": "alice", "600": "erin"}, "held": {"proofs/l.lean": [100]} if listed else {}}, open(f"{d}/{at}.json", "w"))
++json.dump({"known": [100, 400, 600], "dead": [300], "held": heads, "heads": heads}, open(f"{d}/map-{at}.json", "w"))
++if seen != "none":
++    json.dump({f"{n}\t{p}": opened + int(seen) for p, ns in heads.items() for n in ns} | {"100\tproofs/l.lean": opened - 600}, open(f"{d}/seen.json", "w"))
++open(f"{d}/read", "w").close()
++json.dump({"user": {"login": "alice"}, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(opened))}, open(f"{t}/pr.json", "w"))
++json.dump([{"filename": path}], open(f"{t}/files.json", "w"))
++PY
++}
++order() {  # $1 pr [$2 BATCH_ONLY]; prints "rc text"
++  local out rc=0
++  out=$(cd "$T" && PR=$1 GITHUB_WORKSPACE=$T/ws REPO=x/y BATCH_ONLY=${2:-1} OMA_SITE=http://127.0.0.1:9 PATH="$T/nogh:$PATH" bash -c 'source ./f.sh; one_file_batch_order' 2>/dev/null) || rc=$?
++  echo "$rc $out"
++}
++mkdir -p "$T/nogh"; printf '#!/bin/sh\nexit 1\n' > "$T/nogh/gh"; chmod +x "$T/nogh/gh"   # (no GitHub read in these cases)
++H='1 filing order: the older batch #100 of another author has this file'
++mk -600 proofs/x.lean; r=$(order 500); check "\"$r\" == '$H'" "the batch's head had the file before the single was opened: held"
++mk 600 proofs/x.lean; r=$(order 500); check "\"$r\" == '0 '" "the head got the file after the single was opened: goes on"
++mk none proofs/x.lean; r=$(order 500); check "\"$r\" == '0 '" "no history of the file in that head: goes on"
++mk -600 proofs/l.lean 1; r=$(order 500); check "\"$r\" == '0 '" "a file only in the list's paths (not in the head): goes on"
++mk -600 proofs/d.lean; r=$(order 500); check "\"$r\" == '0 '" "a dead batch holds nothing"
++mk -600 proofs/o.lean; r=$(order 500); check "\"$r\" == '0 '" "its own author's batch holds nothing"
++mk -600 proofs/n.lean; r=$(order 500); check "\"$r\" == '0 '" "a batch with a higher number (opened after) holds nothing"
++mk -600 proofs/z.lean; r=$(order 500); check "\"$r\" == '0 '" "no batch has it: goes on"
++mk -600 proofs/l.lean 1; r=$(order 500 0); check "\"$r\" == '$H'" "without BATCH_ONLY (one-file batches): as before, the list's paths count"
++# --- refresh_map's seen.json: a stubbed gh serves list and map tags at three times
++mkdir -p "$T/gh"; cat > "$T/gh/gh" <<'SH'
++#!/usr/bin/env python3
++import hashlib, json, os, sys
++state = json.load(open(os.environ["GHSTATE"]))
++url = next(a for a in sys.argv[1:] if a.startswith("repos/"))
++at, files, by = state["at"], state["files"], state["by"]
++blobs = {"meta": f"map at {at} read {len(by)} nohead 0 files {len(files)}\n", "read": "".join(f"{n} h\n" for n in by),
++         "nohead": "", "files": "".join(f"{n}\t{p}\n" for n, p in files),
++         "lmeta": f"at {at} count {len(by)}\n", "queue": "".join(f"{n} bob 0\n" for n in by), "paths": ""}
++sha = lambda k: hashlib.sha1(b"blob %d\0" % len(blobs[k].encode()) + blobs[k].encode()).hexdigest()
++if url.endswith("matching-refs/tags/oma-open-batches"):
++    print(json.dumps([{"ref": f"refs/tags/oma-open-batches/list/{at}", "object": {"type": "commit", "sha": "l" * 40}},
++                      {"ref": f"refs/tags/oma-open-batches/map/{at}", "object": {"type": "commit", "sha": "m" * 40}}]))
++elif "/git/commits/" in url:
++    print(json.dumps({"tree": {"sha": url[-40:]}}))
++elif "/git/trees/" in url:
++    keys = ["meta", "read", "nohead", "files"] if url.endswith("m" * 40) else ["lmeta", "queue", "paths"]
++    print(json.dumps({"tree": [{"path": k[1:] if k == "lmeta" else k, "sha": sha(k), "type": "blob"} for k in keys]}))
++elif "/git/blobs/" in url:
++    s = url.rsplit("/", 1)[1]
++    sys.stdout.write(next(v for k, v in blobs.items() if sha(k) == s))
++else:
++    sys.exit(1)
++SH
++chmod +x "$T/gh/gh"
++seen_of() {  # $1 at, $2 files json: one refresh at that time; prints seen.json's value for 100\tproofs/x.lean
++  printf '{"at": %s, "by": [100], "files": %s}' "$1" "$2" > "$T/ghstate.json"
++  rm -f "$T/ws/open-batches/read"
++  (cd "$T" && PR=500 GITHUB_WORKSPACE=$T/ws REPO=x/y BATCH_ONLY=1 GHSTATE=$T/ghstate.json PATH="$T/gh:$PATH" bash -c 'source ./f.sh; one_file_batch_order' >/dev/null 2>&1)
++  python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("100\tproofs/x.lean", "none"))' "$T/ws/open-batches/seen.json" 2>/dev/null || echo nofile
++}
++mk none proofs/x.lean; rm -f "$T/ws/open-batches"/*.json
++t1=$(( NOW - 300 )); t2=$(( NOW - 200 )); t3=$(( NOW - 100 ))
++r=$(seen_of $t1 '[[100, "proofs/x.lean"]]'); check "\"$r\" == $t1" "first seen: the map's time"
++r=$(seen_of $t2 '[[100, "proofs/x.lean"], [100, "proofs/q.lean"]]'); check "\"$r\" == $t1" "seen again: kept"
++r=$(seen_of $t3 '[[100, "proofs/q.lean"]]'); check "\"$r\" == none" "dropped from the head: forgotten"
++r=$(seen_of $NOW '[[100, "proofs/x.lean"]]'); check "\"$r\" == $NOW" "sent again: seen from then"
++# --- the hold in verdict_one.sh's accepted arm: on, shadow, the longest wait
++blk=$(awk '/^    BATCH_YIELD="" BATCH_YIELD_MAX=""$/{p=1} p{print} p&&/^    fi$/{exit}' "$here/tools/verdict_one.sh")
++[[ -n $blk ]] || { echo "FAIL: the hold block was not found"; fail=1; }
++hold() {  # $1 control line ("" for none), $2 first hold epoch or ""; prints "<held 0/1> <last line>"
++  rm -rf "$T/hw"; mkdir -p "$T/hw/base/.github" "$T/hw/batchhold"
++  [[ -n $1 ]] && printf '%s\n' "$1" > "$T/hw/base/.github/merger-batch-yield"
++  [[ -n $2 ]] && echo "7 1 $(( NOW + 600 )) $2" > "$T/hw/batchhold/abc"
++  (cd "$T/hw" && GITHUB_WORKSPACE=$T/hw HEAD_SHA=abc PR=7 FPATH=proofs/x.lean ONE_FILE_BATCH="" bash -c '
++    tick() { echo "tick $1" >> ticks; }; site_receipt_comment_once() { :; }
++    one_file_batch_order() { echo "filing order: the older batch #100 of another author has this file"; return 1; }
++    '"$blk"'
++    echo "went on"' > out 2>&1)
++  echo "$([[ -e $T/hw/order_hold.flag ]] && echo 1 || echo 0) $(tail -n 1 "$T/hw/out")"
++}
++r=$(hold "" ""); check "\"$r\" == '0 went on'" "no switch: nothing asked"
++r=$(hold "on" ""); check "\"${r%% *}\" == 1 && \"$r\" == *'held: older batch #100'*" "on: held"
++r=$(hold "shadow" ""); check "\"${r%% *}\" == 0 && \"$r\" == *'went on'*" "shadow: not held"
++check "\$(grep -c 'would hold' $T/hw/out) == 1 && \$(grep -c batchyieldwould $T/hw/ticks) == 1" "shadow: logged and counted"
++r=$(hold "on" "$(( NOW - 21700 ))"); check "\"${r%% *}\" == 0" "on: held over 360 minutes since the first hold: goes on"
++r=$(hold "on 60" "$(( NOW - 3000 ))"); check "\"${r%% *}\" == 1" "on 60: 50 minutes in: still held"
++r=$(hold "on 60" "$(( NOW - 3700 ))"); check "\"${r%% *}\" == 0" "on 60: over an hour: goes on"
++r=$(hold "on 5" "$(( NOW - 3700 ))"); check "\"${r%% *}\" == 1" "a longest wait out of range (5): the default 360 minutes"
++r=$(hold "off" ""); check "\"$r\" == '0 went on'" "off: nothing asked"
++# --- merger_loop.sh batch_hold_save / batch_yield_on
++eval "$(sed -n '/^batch_hold_save() {/,/^}/p; /^batch_yield_on() /p' "$here/tools/merger_loop.sh")"
++ROOT=$T/root; W=$T/w; mkdir -p "$ROOT" "$W"
++touch "$W/order_hold.flag"; echo 'held: older batch #4242 of another author has proofs/x.lean (filing order)' > "$W/log.txt"
++batch_hold_save 7 abc "$W"; now=$(date -u +%s); read -r p n t f1 < "$ROOT/batchhold/abc" 2>/dev/null || p=""
++check "\"$p\" == 7 && \"$n\" == 1 && $t -ge $(( now + 590 )) && $t -le $(( now + 610 )) && $f1 -ge $(( now - 2 ))" "first hold waits 600 s, its time kept"
++sleep 1; batch_hold_save 7 abc "$W"; read -r p n t f2 < "$ROOT/batchhold/abc"
++check "$n == 2 && $t -ge $(( now + 1190 )) && $f2 == $f1" "a second hold of the same head doubles, the first hold's time stays"
++check "! -e $ROOT/sitehold/abc" "not a site hold"
++echo 'held: site receipt 12 (t) has proofs/x.lean before this pull request' > "$W/log.txt"; batch_hold_save 7 abc "$W"
++check "! -e $ROOT/batchhold/abc" "another outcome forgets the wait"
++echo on > "$T/sw"; batch_yield_on "$T/sw"; check "$? == 0" "switch on"
++echo "on 120" > "$T/sw"; batch_yield_on "$T/sw"; check "$? == 0" "switch on with a longest wait"
++echo shadow > "$T/sw"; batch_yield_on "$T/sw"; check "$? != 0" "shadow: no merger-side hold"
++echo off > "$T/sw"; batch_yield_on "$T/sw"; check "$? != 0" "switch off"
++batch_yield_on "$T/none"; check "$? != 0" "no switch: off"
++exit $fail
+diff -ruN a/tools/merger_loop.sh b/tools/merger_loop.sh
+--- a/tools/merger_loop.sh
++++ b/tools/merger_loop.sh
+@@ -1419,6 +1419,30 @@
+   fi
+   return 0
+ }
++# batch_hold_save <pr> <head> <worker dir>: after a worker, the wait before a single pull request verdict_one.sh held for
++# an older open batch of another author with its file (.github/merger-batch-yield) is reviewed again: as the site hold's
++# (OMA_BATCH_YIELD_RECHECK, 600 s, doubled at each hold of the same head up to OMA_BATCH_YIELD_RECHECK_MAX, 3600), in
++# batchhold/<head>, its own kind. Any other outcome forgets the head's wait.
++batch_hold_save() {
++  local f="$ROOT/batchhold/$2" n=0 base=${OMA_BATCH_YIELD_RECHECK:-600} max=${OMA_BATCH_YIELD_RECHECK_MAX:-3600} wait p t first=""
++  if [[ -e $3/order_hold.flag ]] && grep -qE '^held: older batch #[1-9][0-9]* of another author has ' "$3/log.txt" 2>/dev/null; then
++    [[ $base =~ ^[0-9]{1,5}$ ]] || base=600; [[ $max =~ ^[0-9]{1,6}$ ]] || max=3600
++    { [[ -r $f ]] && read -r p n t first < "$f"; } 2>/dev/null && [[ $n =~ ^[1-9][0-9]{0,3}$ ]] || n=0
++    # (the first hold's time, kept: verdict_one.sh ends the hold once merger-batch-yield's longest wait has passed since)
++    [[ $n != 0 && ${first:-} =~ ^[1-9][0-9]{9}$ ]] || first=$(date -u +%s)
++    (( n < 1000 )) && n=$(( n + 1 ))
++    wait=$base; for (( t = 1; t < n && wait < max; t++ )); do wait=$(( wait * 2 )); done
++    (( wait > max )) && wait=$max
++    mkdir -p "$ROOT/batchhold" && printf '%s %s %s %s\n' "$1" "$n" "$(( $(date -u +%s) + wait ))" "$first" > "$f.tmp" && mv -f "$f.tmp" "$f" ||
++      rm -f "$f.tmp"
++    echo "$(date -u +%H:%M:%S) #$1: held for an older open batch (hold $n), asked again in ${wait}s" >> "$ROOT/vlog.txt"
++  else
++    rm -f "$f"
++  fi
++  return 0
++}
++# batch_yield_on <file>: .github/merger-batch-yield on main says "on" (its first word); else off.
++batch_yield_on() { local w=""; [[ -r $1 ]] && read -r w _ < "$1" 2>/dev/null; [[ $w == on ]]; }
+ pin_batch_verdict() {
+   local dir=$1 id=$2 head=$3 when=$4 pr=$5
+   # Both mergers can read the locked ticket. The worker below consumes this very
+@@ -1491,6 +1515,16 @@
+     keep_tracked_credit_intent
+     rm -f "$ROOT/done/$ID.$ATT"; return 0
+   fi
++  # Held for an older open batch (verdict_one.sh, .github/merger-batch-yield) at this head: the same, until the wait in
++  # batchhold/<head> has passed (batch_hold_save); the switch off on main ends every such wait at once.
++  if [[ -e "$ROOT/batchhold/$SHA" ]] && batch_yield_on "$ROOT/base/.github/merger-batch-yield" &&
++     read -r SHP SHN SHT _ < "$ROOT/batchhold/$SHA" 2>/dev/null &&
++     [[ $SHP =~ ^[1-9][0-9]{0,11}$ && $SHN =~ ^[0-9]{1,4}$ && $SHT =~ ^[1-9][0-9]{9}$ ]] &&
++     (( $(date -u +%s) < SHT )); then
++    echo "$(date -u +%H:%M:%S) #$SHP run $ID.$ATT: held for an older open batch (hold $SHN), asked again in $(( SHT - $(date -u +%s) ))s, no verdict yet" >> "$ROOT/vlog.txt"
++    keep_tracked_credit_intent
++    rm -f "$ROOT/done/$ID.$ATT"; return 0
++  fi
+   # Startup failures have no artifact. Queue their exact revision for the batch
+   # checker before the legacy download/noart path; never rerun this workflow.
+   if [[ $CONC == startup_failure && -f "$ROOT/base/.github/merger-retry" ]]; then
+@@ -1683,6 +1717,7 @@
+   fi
+   echo "$SUM"
+   if declare -F site_hold_save >/dev/null; then site_hold_save "$PR" "$SHA" "$W"; fi
++  if declare -F batch_hold_save >/dev/null; then batch_hold_save "$PR" "$SHA" "$W"; fi
+   # readable while the job runs (the job log is not): the last lines of each verdict go to the saved state (state_save)
+   { echo "$(date -u +%H:%M:%S) $SUM"; [ "$RC" = 0 ] || tail -n 4 "$W/log.txt" | cut -c1-300 | sed 's/^/    /'; } >> "$ROOT/vlog.txt"
+   if [[ -e "$W/writer-pending.flag" ]]; then
+diff -ruN a/tools/verdict_one.sh b/tools/verdict_one.sh
+--- a/tools/verdict_one.sh
++++ b/tools/verdict_one.sh
+@@ -943,6 +943,26 @@
+         n, path = line.split("\t")
+         if path.startswith(("proofs/", "reductions/")):
+             held.setdefault(path, []).append(int(n))
++    heads = {p: list(ns) for p, ns in held.items()}   # (the heads alone, before the REST reads below)
++    # seen.json: for each batch and file of a head the map read, the start of the first map that showed it, kept while every
++    # later map that read that batch still shows it (a file dropped and sent again starts again); a batch gone from the
++    # maps is forgotten. Its heads were read at that time or before, so the batch had the file then
++    try:
++        with open(f"{d}/seen.json") as file:
++            old_seen = json.load(file)
++    except (OSError, ValueError):
++        old_seen = {}
++    now_pairs = {f"{n}\t{p}" for p, ns in heads.items() for n in ns}
++    new_seen = {k: (old_seen[k] if isinstance(old_seen.get(k), int) else at) for k in now_pairs}
++    try:
++        with open(f"{d}/{newest()}.json") as file:
++            still = set(json.load(file)["by"])
++    except (OSError, ValueError, KeyError):
++        still = set()
++    for k, v in old_seen.items():   # (a batch this map did not read keeps what it had, while the list shows it open)
++        n = int(k.split("\t")[0])
++        if k not in new_seen and n not in known and n not in dead and str(n) in still and isinstance(v, int):
++            new_seen[k] = v
+     # the few heads the batch jobs could not read, once for all slots (oldest first, 40 at most, 40 seconds)
+     with open(f"{d}/{newest()}.json") as file:
+         rest = sorted(int(n) for n in json.load(file)["by"] if int(n) not in known and int(n) not in dead)
+@@ -958,7 +978,10 @@
+             known.add(n)
+             for path in names:
+                 held.setdefault(path, []).append(n)
+-    keep("map-", at, {"known": sorted(known), "dead": sorted(dead), "held": held})
++    keep("map-", at, {"known": sorted(known), "dead": sorted(dead), "held": held, "heads": heads})
++    with open(f"{d}/seen.tmp", "w") as out:
++        json.dump(new_seen, out)
++    os.replace(f"{d}/seen.tmp", f"{d}/seen.json")
+ 
+ def refresh():
+     found, maps = {}, {}
+@@ -1014,24 +1037,42 @@
+                 if not newest() or not newest("map-"):
+                     os.utime(d + "/read", (time.time() - 540,) * 2)   # (nothing to go on: read again in a minute)
+                     raise
++        # (BATCH_ONLY, a single pull request: .github/merger-batch-yield below: it is held only on what is known for sure,
++        # so lists begun before it was opened still serve (rc 0 instead of 2 when they show nothing); over three hours old
++        # they decide nothing, as before)
++        only = os.environ.get("BATCH_ONLY") == "1"
+         at = newest()
+         if at < time.time() - 10800:
+             left("the list of open batches is too old for it", 2)
+-        if not opened < at:
++        if not opened < at and not only:
+             left("no list of open batches begun after it yet", 2)
+         with open(f"{d}/{at}.json") as file:
+             listed = json.load(file)
+         at = newest("map-")
+         if at < time.time() - 10800:
+             left("the batch jobs' file map is too old for it", 2)
+-        if not opened < at - 600:   # (its heads can come from a tag up to 10 minutes older: BATCH_HEADS_SHARE_SECONDS)
++        if not opened < at - 600 and not only:   # (its heads can come from a tag up to 10 minutes older: BATCH_HEADS_SHARE_SECONDS)
+             left("no file map begun after it yet", 2)
+         with open(f"{d}/map-{at}.json") as file:
+             whole = json.load(file)
++        seen = {}
++        if only and os.path.exists(f"{d}/seen.json"):
++            with open(f"{d}/seen.json") as file:
++                seen = json.load(file)
+ except Exception as error:
+     left(f"the list of open batches could not be read: {type(error).__name__}", 2)
+ known, dead = set(whole["known"]), set(whole["dead"])
+ others = {int(n) for n, who in listed["by"].items() if int(n) < pr and who != me} - dead   # (dead: it cannot land)
++if only:
++    # (a single pull request, review 26 Dec: held only behind an older open batch of another author whose HEAD has the
++    # file, as the batch jobs' map of heads shows it (not its description, the list's paths), and has had it without a
++    # break since before this pull request was opened (seen.json: the first map that showed it, refresh_map). Anything
++    # else, or not known, goes on: no REST read of unread batches, no question to the site)
++    for n in sorted(others):
++        first = seen.get(f"{n}\t{path}")
++        if n in whole.get("heads", {}).get(path, []) and isinstance(first, int) and first <= opened:
++            left(f"filing order: the older batch #{n} of another author has this file")
++    raise SystemExit(0)
+ older = sorted(others.intersection(listed["held"].get(path, []) + whole["held"].get(path, [])))
+ if older:
+     left(f"filing order: the older batch #{older[0]} of another author has this file")
+@@ -2102,6 +2143,47 @@
+         touch order_hold.flag; echo "$SITE_HOLD"; exit 0
+       fi
+     fi
++    # Filing order against older open "[batch]" pull requests (#220974; switch .github/merger-batch-yield on main, its
++    # first line "on [minutes]" or "shadow"; anything else or no file: off). The one-file-batch road above already asks
++    # one_file_batch_order; a single pull request did not, so a single opened after another author's batch could land the
++    # batch's file first (26 Dec: #231247 over open batch #216508). The same lists, no Git read (BATCH_ONLY): held, not
++    # rejected, only behind an older open batch of another author whose head has had this file since before this pull
++    # request was opened (review, 26 Dec); asked again with a growing wait (merger_loop.sh batch_hold_save); once that
++    # batch lands the file is on main as usual, if it is rejected or closed this pull request goes on. Anything not known
++    # goes on. The longest wait: "on <minutes>" (30-1440; 360 without), counted from this head's first hold
++    # (batchhold/<head>); after it, it goes on. "shadow": the same check, logged (tick batchyieldshadow), nothing held.
++    BATCH_YIELD="" BATCH_YIELD_MAX=""
++    { read -r BATCH_YIELD BATCH_YIELD_MAX _ < "${GITHUB_WORKSPACE:-.}/base/.github/merger-batch-yield"; } 2>/dev/null || :
++    if [[ -z $ONE_FILE_BATCH && ( $FPATH == proofs/* || $FPATH == reductions/* ) && ( $BATCH_YIELD == on || $BATCH_YIELD == shadow ) ]]; then
++      tick "batchyield$BATCH_YIELD"
++      [[ $BATCH_YIELD_MAX =~ ^[1-9][0-9]{1,3}$ ]] && (( 10#$BATCH_YIELD_MAX >= 30 && 10#$BATCH_YIELD_MAX <= 1440 )) &&
++        BATCH_YIELD_MAX=$(( 10#$BATCH_YIELD_MAX * 60 )) || BATCH_YIELD_MAX=21600
++      BATCH_FIRST=""
++      { read -r _ _ _ BATCH_FIRST < "${GITHUB_WORKSPACE:-.}/batchhold/$HEAD_SHA"; } 2>/dev/null || :
++      BATCH_OLDER="" BATCH_RC=0
++      BATCH_OLDER=$(BATCH_ONLY=1 one_file_batch_order 2>/dev/null) || BATCH_RC=$?
++      if (( BATCH_RC == 1 )) && [[ $BATCH_OLDER =~ ^filing\ order:\ the\ older\ batch\ \#([1-9][0-9]{0,8})\ of\ another\ author\ has\ this\ file$ ]]; then
++        BATCH_BY=${BASH_REMATCH[1]}
++        if [[ $BATCH_YIELD == shadow ]]; then
++          tick batchyieldwould
++          echo "batch yield (shadow): would hold behind the older batch #$BATCH_BY of another author with $FPATH; goes on"
++        elif [[ $BATCH_FIRST =~ ^[1-9][0-9]{9}$ ]] && (( $(date -u +%s) - BATCH_FIRST >= BATCH_YIELD_MAX )); then
++          tick batchyieldmax
++          echo "batch yield: held behind the older batch #$BATCH_BY since $(date -u -d "@$BATCH_FIRST" +%FT%TZ), the longest wait ($(( BATCH_YIELD_MAX / 60 )) min): goes on"
++        else
++          BATCH_HOLD="held: older batch #$BATCH_BY of another author has $FPATH (filing order)"
++          declare -F site_receipt_comment_once >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/site_receipt.sh" 2>/dev/null || :
++          declare -F site_receipt_comment_once >/dev/null && site_receipt_comment_once "$PR" "Waiting: the older pull request #$BATCH_BY of another author, a batch, has had \`$FPATH\` since before this one was opened. It goes first: once it lands, this file is on main and this pull request cannot merge; if it is rejected or closed, this pull request is merged in its turn. It waits $(( BATCH_YIELD_MAX / 60 )) minutes at most. Nothing to do for now; this is said once." batchyield || :
++          if [[ -n ${OMA_ORDER_TICKET:-} ]]; then
++            { printf 'none\n' > "$OMA_ORDER_TICKET.path.tmp" && mv -- "$OMA_ORDER_TICKET.path.tmp" "$OMA_ORDER_TICKET.path"; } || true
++          fi
++          touch order_hold.flag; echo "$BATCH_HOLD"; exit 0
++        fi
++      elif (( BATCH_RC != 0 )); then
++        tick batchyieldunknown
++        echo "filing order against older batches not known (${BATCH_OLDER:-no answer}): goes on"
++      fi
++    fi
+     # A review that leaves without a decision after its path is known keeps its file turn (tools/merger_turn.py
+     # writer), so no younger review of the same path passes it before its retry settles (finish_ordered_review).
+     save_writer_turn() {
