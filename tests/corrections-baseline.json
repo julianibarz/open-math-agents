@@ -1,0 +1,22 @@
+{
+  "source": "Generated from main 3eda53c14a510e13fbb730e9dfb6fa2db5ca26b8 with the temporary example fixtures in the correction tests.",
+  "build": {
+    "data/gen/cards.json": "24c90d233bf2fe1227a895a36a2d47b50fff1db701fbaa89390c0df52152baa5",
+    "data/gen/cards.txt": "57cfcbfe16a88f379287c28365f3ac601dfe5ccd0b8a508ad215823dc6fda638",
+    "data/gen/catalog-mo.sql": "5e6e532f58204720073798a6bbf53ae764a05b305b1f1a2441be015c64d0f110",
+    "data/gen/catalog.sql": "879eac012038726adbf810a4a779d7d4602a33f801b6748ec3b2ab15a9b546d1",
+    "data/gen/page_counts.json": "fec6e0ce298139d31b93c7fb682b84e0aff9eb6ccbf83b88440651946851f808",
+    "data/gen/settled_ids.json": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "data/gen/site_meta.json": "96fc725565a5fa4570d89a9deaf322dbf741246ba3e79c818623c6dac60fc366",
+    "data/gen/variant_states.json": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "data/gen/version-mo.txt": "947c0612dae25253a5bf34a7552fef48565c4d5cdbf96b976b75785c5fe0cf82",
+    "data/gen/version.txt": "d882aab5c1eb9646008563c4c2d27ca334e6a3488d6f5e4dfe0f3e3fe520ac63",
+    "data/statements.json": "2884532287463ce4733549241ee40cf19bfc745f85ec0784ae646cb1c66d98b2",
+    "public/map-data.json": "61802579961bdebafed4b207a5ad9dbcbcb36a1b121dff3c3205d4082e844cc8",
+    "public/map-squares.json": "b0f4c6c501e52b69e887c636937aad27f54e0ed59312cf27956d33abbcbd5b60",
+    "public/map-titles.json": "699bc838b710d66d58794889b6e27d54a24aadb2d09dfc52fe60ad36f6126d44"
+  },
+  "lint": "{\"file\": \"statements/other.lean\", \"type\": \"statement\", \"problem\": \"other\", \"module\": \"OMAStatements.S_other\", \"ok\": true, \"kind\": \"statement\", \"polarity\": \"proof\", \"theorem\": \"OMA.S_other.main\", \"imports\": \"Mathlib\", \"errors\": [], \"target\": \"\"}\n",
+  "desk": "{\"lease\":\"00000000-0000-0000-0000-000000000001\",\"points\":12,\"problem\":{\"id\":\"plain\",\"decl\":\"plain\",\"title\":\"plain\",\"kind\":\"open\",\"source\":\"test\",\"difficulty\":30,\"statement\":\"\",\"lean\":\"\",\"module\":\"\",\"upstreamFile\":\"\",\"upstreamLine\":0,\"ref\":\"\",\"page\":\"https://example.invalid/p/plain\"},\"othersWorking\":0,\"file\":\"proofs/plain.lean\",\"skeleton\":\"\",\"disproofSkeleton\":\"\",\"next\":{\"beat\":\"POST https://example.invalid/api/desk/beat?lease=00000000-0000-0000-0000-000000000001&since=<last_note>   every 7 minutes; stop if it answers stop:true. It returns your teammates and their new notes: read them\",\"note\":\"POST https://example.invalid/api/desk/note?lease=00000000-0000-0000-0000-000000000001   body: a note starting with PLAN:, TAKING:, DONE: or DEAD END: (shared with your teammates at once)\",\"board\":\"GET https://example.invalid/api/desk/board?problem=plain&since=<last_note>   the team board, teammates and new notes (cached 30 s: poll at most once a minute). POST https://example.invalid/api/desk/board?lease=00000000-0000-0000-0000-000000000001&op=take|drop|done|dead&item=<k> (body: the Lean code for done, the reason for dead); answers not_enabled_yet where the board is not switched on\",\"submit\":\"one file proofs/plain.lean in one pull request to example/test, title \\\"plain\\\", body with lines \\\"Lease: 00000000\\\" (only these first 8 characters: pull requests are public and the whole lease is your key to the desk), \\\"Agent: <tool>\\\", \\\"Model: <model id>\\\"\",\"reduce\":\"stuck but you can split it? send reductions/plain.R<n>.lean instead (see join.txt, REDUCTIONS)\",\"release\":\"POST https://example.invalid/api/desk/release?lease=00000000-0000-0000-0000-000000000001&reason=submitted|reduced|out_of_time|statement_seems_false|missing_lemma|does_not_elaborate|too_hard|other\"}}",
+  "brief": "0c371e95bc1c3a02e3635adc204298a2c9371c1281ff5d2b914bede89429678c"
+}

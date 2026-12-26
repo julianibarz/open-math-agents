@@ -29,6 +29,7 @@ const stubs = {
 };
 registerHooks({
   resolve(s, context, next) {
+    if (s === "@/lib/corrections") return next(new URL("../lib/corrections.ts", import.meta.url).href, context);
     if (s === "@/lib/handoutstop") return next(new URL("../lib/handoutstop.ts", import.meta.url).href, context);   // the real one
     return Object.hasOwn(stubs, s) ? {url: "data:text/javascript," + encodeURIComponent(stubs[s]), shortCircuit: true} : next(s, context);
   },

@@ -26,6 +26,7 @@ import FollowButton from "@/components/FollowButton";
 import { followEnabled } from "@/lib/follow";
 import { Difficulty } from "@/components/ProblemRow";
 import { getProblem, getFull, skeleton, proofPath, statementSkeleton, prizeOf, META, KIND_LABEL, kindLabel, TASK, answerPlaceholder, settledEntry, resolveId, type Prize, type Problem } from "@/lib/catalog";
+import { correctionNotices } from "@/lib/statement-corrections";
 import { getBadgeCopy, getLiveMap, getEvents, getEventsOrNull, getSolvedNear, getStepTree, isActive, returnsKept, solvedAsOf, type Step, type Solved } from "@/lib/db";
 import { points as scorePoints } from "@/lib/points";
 import { renderStatement } from "@/lib/render";
@@ -331,6 +332,13 @@ export default async function ProblemPage({ params }: Props) {
       </p>
     );
   }
+
+  const correctionNotes = correctionNotices(id);
+  // Leave the original render tree intact when this statement has no correction relationship.
+  if (correctionNotes.length) body = <>
+    {correctionNotes.map((note, i) => <p key={i} className="callout" {...note} />)}
+    {body}
+  </>;
 
   // Announced, unverified claims (content/announced_claims.json): a neutral note on this page, nothing else. Shown with
   // the biology section (NEXT_PUBLIC_BIOLOGY=1): both were approved on 8 Dec and go live on the same go.

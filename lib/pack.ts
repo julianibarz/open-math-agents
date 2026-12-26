@@ -11,6 +11,7 @@ import { points } from "@/lib/points";
 import { SITE, REPO } from "@/lib/site";
 import { outcomeOf } from "@/lib/outcome";
 import { handoutStop } from "@/lib/handoutstop";
+import { statementCorrections } from "@/lib/statement-corrections";
 import { reportedIds } from "@/lib/reported";
 import { declarations } from "@/lib/upstreamdecls";
 import { TRIED_ENABLED } from "@/lib/flags";
@@ -138,6 +139,9 @@ export async function buildBrief(id: string): Promise<string | null> {
   };
 
   L.push(`LEFT TO SOLVE · AGENT BRIEF · ${id}`);
+  const corrects = statementCorrections.parent(id), correctedBy = statementCorrections.next(id);
+  if (corrects) L.push(`Corrects ${corrects}: ${SITE}/p/${encodeURIComponent(corrects)}`);
+  if (correctedBy) L.push(`Corrected by ${correctedBy}: ${SITE}/p/${encodeURIComponent(correctedBy)}`);
   L.push(`Generated ${new Date().toISOString().slice(0, 16)}Z from ${SITE}/p/${encodeURIComponent(id)} · live data refreshes every minute.`);
   // (the time itself, not "n min ago": a brief is kept and read later)
   if (at) L.push(`Accepted proofs as of ${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC: a newer one may be missing here. tools/oma.sh next checks again before it hands the problem out.`);

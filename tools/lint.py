@@ -346,6 +346,51 @@ def is_extra(problem):
     return problem in secondary_index() or (problem.startswith("mo-") and problem in mathoverflow_index())
 
 
+# Statement editions; mirror lib/corrections.ts. Keep ordinary catalogue/extra lookup unchanged.
+def correction_id(pid):
+    m = re.fullmatch(r"(.+)-c([2-9]|[1-9][0-9])", pid)
+    # (an id of the catalogue or of a problem waiting for a statement that happens to end in -c<k> is that problem)
+    if not m or pid in PROBLEMS or is_extra(pid):
+        return None
+    base, k = m[1], int(m[2])   # (one suffix: a base may itself end in -c<k>)
+    return base, k, base if k == 2 else f"{base}-c{k - 1}"
+
+
+def corrected_problem(pid):
+    c = correction_id(pid)
+    if not c:
+        return False
+    root = c[0]
+    while correction_id(root):   # (an earlier edition: its own base)
+        root = correction_id(root)[0]
+    return root in PROBLEMS or is_extra(root)
+
+
+def correction_issues(pid, source):
+    c, lines = correction_id(pid), source.splitlines()
+    if not c:
+        return (["-- corrects: is only allowed on a correction ID (-c2 through -c99)"]
+                if any(re.match(r"^[ \t]*--[ \t]*corrects[ \t]*:", line) for line in lines) else [])
+    base, k, parent = c
+    issues = []
+    if not lines or lines[0] != f"-- corrects: {parent}":
+        issues.append(f"first line must be exactly -- corrects: {parent}")
+    if not Path(f"statements/{parent}.lean").is_file():
+        issues.append(f"parent statements/{parent}.lean must exist on main")
+    # The submitted file is already in the staging directory; it is not an existing edition.
+    existing = [f.stem for f in Path("statements").glob("*.lean") if f.is_file() and f.stem != pid]
+    highest = max((correction_id(other)[1] for other in existing
+                   if correction_id(other) and correction_id(other)[0] == base), default=1)
+    if k != highest + 1:
+        issues.append(f"correction number must be {highest + 1} (highest existing edition plus one)")
+    for i, line in enumerate(lines):
+        if i == 0 and line == f"-- corrects: {parent}":
+            continue
+        if re.match(r"^[ \t]*--[ \t]*[^:\r\n]+:", line):
+            issues.append(f"line {i + 1}: only the first -- corrects: header is allowed; no other header keys")
+    return issues
+
+
 # Community proposals accepted by the vote (content/proposals/<id>.json on main) wait for a statement too.
 _proposals = _data_dir.parent / "content" / "proposals"
 if _proposals.is_dir():
@@ -821,13 +866,14 @@ def describe_target(tid):
     if tid in PROBLEMS:
         p = PROBLEMS[tid]
         return {"kind": p["kind"], "import": p["module"], "statement": f"type_of% @{p['decl']}", "decl": p["decl"]}
-    if is_extra(tid):
+    if is_extra(tid) or corrected_problem(tid):
         # provable only once its statement is merged
         statement_file = f"statements/{tid}.lean"
         if not os.path.exists(statement_file):
             return None
         decl = f"OMA.{ssan(tid)}.main"
-        return {"kind": "open", "import": f"OMAStatements.{ssan(tid)}", "statement": f"type_of% @{decl}", "decl": decl,
+        kind = (describe_target(correction_id(tid)[2]) or {}).get("kind", "open") if corrected_problem(tid) else "open"
+        return {"kind": kind, "import": f"OMAStatements.{ssan(tid)}", "statement": f"type_of% @{decl}", "decl": decl,
                 "prerequisite": statement_file}
     m = STEP_RE.match(tid)
     if m:
@@ -992,14 +1038,14 @@ if ms:
     pid = ms.group(1)
     ftype = "statement"
     target = {"kind": "statement", "import": "Mathlib", "statement": "", "decl": None}
-    if not is_extra(pid):
+    if not correction_id(pid) and not is_extra(pid):
         errors.append(f"{pid} is not a problem waiting for a statement")
 elif mp:
     pid = mp.group(1)
     target = describe_target(pid)
-    ftype = "proof" if (pid in PROBLEMS or is_extra(pid)) else "step"
+    ftype = "proof" if (pid in PROBLEMS or is_extra(pid) or corrected_problem(pid)) else "step"
     if target is None:
-        if is_extra(pid):
+        if is_extra(pid) or corrected_problem(pid):
             out["missingPrerequisite"] = f"statements/{pid}.lean"
             errors.append(f"{pid} has no Lean statement yet: send statements/{pid}.lean first (it must be reviewed and merged)")
         elif step := STEP_RE.fullmatch(pid):
@@ -1067,6 +1113,9 @@ except UnicodeDecodeError:
     src = ""
     errors.append("file is not UTF-8")
 code = strip_comments(src)
+
+if ftype == "statement":
+    errors.extend(correction_issues(pid, src))
 
 # ---- rules shared by every file (shared_rules, above) ---------------------------------------------
 shared_rules(code, ftype)

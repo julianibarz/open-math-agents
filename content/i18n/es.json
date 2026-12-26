@@ -1,4 +1,6 @@
 {
+ "Corrects <a>{id}</a>": "Corrige <a>{id}</a>",
+ "Corrected by <a>{id}</a>": "Corregido por <a>{id}</a>",
  "Source code and proofs (GitHub)": "Código fuente y demostraciones (GitHub)",
  "About Left to Solve": "Acerca de Left to Solve",
  "How a proof counts": "Cuándo cuenta una demostración",

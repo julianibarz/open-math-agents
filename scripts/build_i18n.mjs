@@ -93,8 +93,16 @@ function onlyIn(files) {
   return [...new Set(files.flatMap((f) => [...text(f).matchAll(/"(?:[^"\\\n]|\\.)*"/g)].map((m) => m[0])))].filter((s) => !others.includes(s)).map((s) => JSON.parse(s));
 }
 
+// Keep language assets (and their URLs in page heads) byte-identical until a correction is published.
+const CORRECTION_WORDS = ["Corrects <a>{id}</a>", "Corrected by <a>{id}</a>"];
+function hasCorrections() {
+  const file = path.join(ROOT, "data", "statements.json");
+  return fs.existsSync(file) && Object.values(JSON.parse(fs.readFileSync(file, "utf8"))).some(s => s.corrects);
+}
+
 export function build(vote = process.env.NEXT_PUBLIC_VOTE === "1", compare = process.env.NEXT_PUBLIC_COMPARE === "1") {
   const dir = path.join(ROOT, "data", "gen", "i18n"), skip = new Set([...(vote ? [] : voteWords()), ...(compare ? [] : compareWords())]);
+  if (!hasCorrections()) for (const sentence of CORRECTION_WORDS) skip.add(sentence);
   fs.mkdirSync(dir, { recursive: true });
   for (const code of CODES) fs.writeFileSync(path.join(dir, `${code}.js`), langFile(code, Object.fromEntries(Object.entries(readLang(code)).filter(([s]) => !skip.has(s)))));
 }
