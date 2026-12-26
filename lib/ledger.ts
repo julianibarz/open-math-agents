@@ -227,9 +227,18 @@ export const escrowStoreFromEnv = () => {
 };
 
 let WORLD: { key: string; at: number; world: World } | null = null;
-// (the longest steps read of this isolate, and the share of it under which a read counts as partial: getWorld)
+// (the longest steps read known, and the share of it under which a read counts as partial: getWorld. A new isolate
+// starts from the mark kept in KV, so its first read is checked too; the mark only grows, written when a read is
+// longer by STEPS_STEP or more. Were a tenth of the steps ever removed on purpose, the mark key is deleted by hand.)
 let STEPS_SEEN = 0;
-const STEPS_SHORT = 0.9;
+const STEPS_SHORT = 0.9, STEPS_STEP = 1.01, STEPS_MARK = "ledger:v1:stepsmark";
+async function stepsFloor(): Promise<number> {
+  if (!STEPS_SEEN) {
+    const v = Number(await kv()?.get(STEPS_MARK, { type: "text", cacheTtl: 300 }).catch(() => null));
+    if (Number.isSafeInteger(v) && v > 0) STEPS_SEEN = v;
+  }
+  return STEPS_SEEN;
+}
 // Physics credits: from content/physics/results.json and baselines.json, bundled at build time (written on main only;
 // the hourly deploy publishes a new record), the same for every request of a build. With them, the credits of the
 // computer-science answers (content/cs/results.json), from the day lib/points.ts CS_POINTS_FROM names.
@@ -254,13 +263,12 @@ export async function getWorld(dbSteps: () => Promise<Parameters<typeof ledgerSt
   if (!Number.isFinite(storeFrom)) rows = await dbSteps().catch(() => []);
   else {
     // (OMA_ESCROW_STORE_FROM on: the store's reductions decide holds, so a failed, empty or clearly short read of the
-    // steps would release or hold the wrong proofs. No world is built from it: the last one is kept, else this fails
-    // as a failed ledger read does. The list only grows; a read well under the longest seen here is taken as partial.)
-    const got = await dbSteps().catch(() => null);
-    if (!got || !got.length || got.length < STEPS_SEEN * STEPS_SHORT) {
-      if (WORLD) return WORLD.world;
-      throw new Error(`steps read unusable (${got ? got.length : "failed"} rows, ${STEPS_SEEN} seen)`);
-    }
+    // steps would release or hold the wrong proofs. No world is built from it, and none is handed out for this ledger:
+    // this fails as a failed ledger read does (lib/db.ts ledgerBase then keeps its last base and publishes nothing).
+    // The list only grows; a read well under the longest known is taken as partial.)
+    const [got, floor] = await Promise.all([dbSteps().catch(() => null), stepsFloor()]);
+    if (!got || !got.length || got.length < floor * STEPS_SHORT) throw new Error(`steps read unusable (${got ? got.length : "failed"} rows, ${floor} known)`);
+    if (got.length >= Math.max(1, STEPS_SEEN) * STEPS_STEP) await kv()?.put(STEPS_MARK, String(got.length)).catch(() => undefined);
     STEPS_SEEN = Math.max(STEPS_SEEN, got.length);
     rows = got;
   }
