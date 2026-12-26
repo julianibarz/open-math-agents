@@ -518,6 +518,22 @@ jobs:
             404) echo "FA_BASE_FILE=absent" >> "$GITHUB_ENV" ;;
             *) echo "FA_BASE_FILE=unread" >> "$GITHUB_ENV" ;;
           esac
+      # (and the base commit's content/compensation listing, one REST read: tests/compensation.test.mjs checks that a
+      # cap-forgotten file on the base commit is never changed and that a new one is dated in the week of its commit)
+      - name: The base commit's compensation files (one read)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(git cat-file commit HEAD | sed -n 's/^parent \([0-9a-f]\{40\}\)$/\1/p' | head -n 1)
+          [[ $base =~ ^[0-9a-f]{40}$ ]] || { echo "CAP_BASE_LIST=unread" >> "$GITHUB_ENV"; exit 0; }
+          code=$(curl -sS --connect-timeout 15 --max-time 60 --retry 8 --retry-all-errors --retry-max-time 300 -K - -H "Accept: application/vnd.github+json" \
+            -o "$RUNNER_TEMP/cap-base.json" -w '%{http_code}' "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/content/compensation?ref=$base" \
+            <<< "header = \"Authorization: Bearer $GH_TOKEN\"") || code=000
+          case $code in
+            200) echo "CAP_BASE_LIST=$RUNNER_TEMP/cap-base.json" >> "$GITHUB_ENV" ;;
+            404) echo "CAP_BASE_LIST=absent" >> "$GITHUB_ENV" ;;
+            *) echo "CAP_BASE_LIST=unread" >> "$GITHUB_ENV" ;;
+          esac
       - name: Compensation credits (filed-early bug, 12 Dec 2026; additive, never a solve, held with the merged proof)
         run: node --experimental-strip-types --no-warnings --test tests/compensation.test.mjs tests/firstauthor-comp.test.mjs
       - name: Science sandbox and client tests (network isolated)

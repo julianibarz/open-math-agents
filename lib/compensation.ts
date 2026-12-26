@@ -20,6 +20,15 @@ export const COMPENSATION_FILES: CompensationRecord[] = [
   ...((firstAuthorRefused as unknown as { records?: CompensationRecord[] }).records ?? []),
 ];
 
+// The cap-forgotten files (tools/cap_credit.py writes content/compensation/cap-forgotten-<id>.json), picked up by
+// themselves at build time: none needs an import by hand. (Outside Vite, as in the Node tests, there is no
+// import.meta.glob: none, and tests/compensation.test.mjs checks that every file of the folder is read one way or the other.)
+let CAP_FILES: Record<string, { records?: CompensationRecord[] }> = {};
+try {
+  CAP_FILES = import.meta.glob("/content/compensation/cap-forgotten-*.json", { import: "default", eager: true }) as typeof CAP_FILES;
+} catch { /* not built by Vite */ }
+for (const f of Object.keys(CAP_FILES).sort()) COMPENSATION_FILES.push(...(CAP_FILES[f]?.records ?? []));
+
 let VALID: CompensationCredit[] | null = null;
 /** The valid records as credits (computed once per isolate). */
 export const compensationList = (): CompensationCredit[] => (VALID ??= compensationRecords(COMPENSATION_FILES, REPO));

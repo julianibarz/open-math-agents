@@ -470,3 +470,44 @@ test("cap-forgotten on the board: paid against the database's credit of the step
   const full = Array.from({ length: 200 }, (_, i) => ({ handle: `h${i}`, solved: 1, disproofs: 0, points: 50, agent: null, model: null, claims: 0, handed_back: 0, last_seen: null }));
   assert.equal(mergeBoard(full, undefined, [row], undefined, extra, w).find((r) => r.handle === "alice")?.points ?? p.points, p.points);
 });
+
+// Cap-forgotten files: read by lib/compensation.ts by themselves; each one committed in the UTC week of its records'
+// added_on (the day the tool wrote them), never edited afterwards. The base commit's folder comes from one REST read in
+// CI (CAP_BASE_LIST: a path to the contents listing, "absent" or "unread", .github/workflows/test.yml), elsewhere from Git.
+test("every compensation file is read: imported by name, or a cap-forgotten file the glob picks up", async () => {
+  const { readdirSync } = await import("node:fs");
+  const src = readFileSync(new URL("../lib/compensation.ts", import.meta.url), "utf8");
+  assert.match(src, /import\.meta\.glob\("\/content\/compensation\/cap-forgotten-\*\.json"/);
+  for (const f of readdirSync(new URL("../content/compensation/", import.meta.url)).filter((x) => x.endsWith(".json")))
+    assert.ok(/^cap-forgotten-.+\.json$/.test(f) || src.includes(`@/content/compensation/${f}"`), `${f} is read by lib/compensation.ts`);
+});
+
+test("cap-forgotten files: new ones dated in the week of their commit; one on the base commit is never changed", async (t) => {
+  const { readdirSync } = await import("node:fs");
+  const { execFileSync } = await import("node:child_process");
+  const { createHash } = await import("node:crypto");
+  const { weekStart } = await import("../lib/weekrank.ts");
+  const dir = new URL("../content/compensation/", import.meta.url);
+  const files = readdirSync(dir).filter((x) => /^cap-forgotten-.+\.json$/.test(x));
+  if (!files.length) return t.skip("no cap-forgotten file here");
+  const git = (args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
+  let base; // name -> blob sha
+  const env = process.env.CAP_BASE_LIST;
+  if (env === "absent") base = new Map();
+  else if (env && env !== "unread") base = new Map(JSON.parse(readFileSync(env, "utf8")).map((e) => [e.name, e.sha]));
+  else if (env === "unread" || process.env.CI) assert.fail(`the base commit's content/compensation could not be read (CAP_BASE_LIST=${env ?? "unset"})`);
+  else {
+    try { git(["rev-parse", "--verify", "-q", "HEAD^1"]); } catch { return t.skip("no base commit here"); }
+    base = new Map(git(["ls-tree", "HEAD^1", "content/compensation/"]).split("\n").filter(Boolean).map((l) => { const [m, , sha, path] = l.split(/\s+/); return [path.split("/").pop(), sha]; }));
+  }
+  let day;
+  try { day = Date.parse(git(["log", "-1", "--format=%cI", "HEAD"]).trim()); } catch { day = Date.now(); }
+  const monday = new Date(weekStart(day)).toISOString().slice(0, 10), today = new Date(day).toISOString().slice(0, 10);
+  for (const f of files) {
+    const bytes = readFileSync(new URL(f, dir));
+    const sha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    if (base.has(f)) { assert.equal(sha, base.get(f), `${f} is on the base commit: never edited`); continue; }
+    for (const r of JSON.parse(bytes.toString("utf8")).records ?? [])
+      assert.ok(r.added_on >= monday && r.added_on <= today, `${f} ${r.problem} ${r.handle}: added_on ${r.added_on} must be in ${monday}..${today}`);
+  }
+});

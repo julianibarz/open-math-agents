@@ -19,8 +19,8 @@ HEADER = "step\taccount\tpr\tmerged_at\tpoints\tmode\tdup"
 LINES = [
     "Demo.R4.H1\talice\t101\t2026-11-29T01:00:00Z\t12\tpay\t",            # credited
     "Demo.R4.H2\tbob\t102\t2026-11-29T02:00:00Z\t8\thold\t",              # skip: hold refused (cap-forgotten)
-    "Demo.R5.H1\tcarol\t103\t2026-11-29T03:00:00Z\t5\tpay\tg1",           # held: group of 2
-    "Demo.R5.H1\tdave\t104\t2026-11-29T03:30:00Z\t5\tpay\tg1",            # held: group of 2
+    "Demo.R5.H1\tcarol\t103\t2026-11-29T03:00:00Z\t5\tpay\tg1",           # credited: the group's earliest line
+    "Demo.R5.H1\tdave\t104\t2026-11-29T03:30:00Z\t5\tpay\tg1",            # held: group of 2, not the earliest
     "Demo.R6.H1\talice\t105\t2026-11-29T04:00:00Z\t7\tpay\tg2",           # credited: group resolves to one line
     "Demo.R4.H1\talice\t106\t2026-11-29T05:00:00Z\t12\tpay\t",            # skip: repeats (step, account)
     "Demo.R7.H1\terin\t101\t2026-11-29T05:30:00Z\t3\tpay\t",              # credited: shares a batch pull request
@@ -47,6 +47,8 @@ class CapCredit(unittest.TestCase):
         self.solved.write_text(json.dumps({"count": 2, "solved": [
             {"problem_id": "Demo.R9.H1", "handle": "Grace", "pr_url": "https://github.com/o/r/pull/80", "points": 6},
             {"problem_id": "Other", "handle": "zed", "pr_url": "https://github.com/o/r/pull/109", "points": 2}]}))
+        self.ledger = self.root / "ledger.jsonl"
+        self.ledger.write_text(json.dumps({"pr": 101, "path": "proofs/Demo.R4.H1.lean", "kind": "new", "handle": "alice", "merged_at": "2026-11-29T01:00:00Z"}) + "\n")
         self.write(LINES)
 
     def write(self, lines):
@@ -60,15 +62,15 @@ class CapCredit(unittest.TestCase):
             if not env:
                 os.environ.pop(cap.SWITCH, None)
             code = cap.main([str(self.input), "--sha256", self.sha, "--root", str(self.root),
-                             "--credited", str(self.solved), *extra])
+                             "--credited", str(self.solved), "--ledger", str(self.ledger), *extra])
         return code, out.getvalue()
 
     def test_dry_run_prints_totals_and_every_skip_and_writes_nothing(self):
         code, out = self.run_tool()
         self.assertEqual(code, 0)
         self.assertIn("alice\t2\t19\t0\t0", out)
-        self.assertIn("total: 4 credited, 28 points; 2 held, 10 points; 9 skipped", out)
-        for reason in ("mode hold refused for a cap-forgotten line", "dup group g1 has 2 lines in the list", "repeats a (step, account)",
+        self.assertIn("total: 5 credited, 33 points; 1 held, 5 points; 9 skipped (skipped: shorter 0)", out)
+        for reason in ("mode hold refused for a cap-forgotten line", "dup group g1: its earliest line (line 4) pays", "repeats a (step, account)",
                        "already compensated on main", "already credited to the account (6 points)",
                        "bad merged_at", "bad step id", "bad points",
                        "bad mode", "6 fields"):
@@ -87,6 +89,9 @@ class CapCredit(unittest.TestCase):
         with self.assertRaises(SystemExit) as got, mock.patch.dict(os.environ, {cap.SWITCH: "1"}):   # never without the site's credits
             cap.main([str(self.input), "--sha256", self.sha, "--root", str(self.root), "--apply", "--id", "x"])
         self.assertIn("--credited", str(got.exception))
+        with self.assertRaises(SystemExit) as got, mock.patch.dict(os.environ, {cap.SWITCH: "1"}):   # never without the ledger
+            cap.main([str(self.input), "--sha256", self.sha, "--root", str(self.root), "--credited", str(self.solved), "--apply", "--id", "x"])
+        self.assertIn("--ledger", str(got.exception))
         with self.assertRaises(SystemExit):
             self.run_tool("--apply", "--id", "x", env={cap.SWITCH: "yes"})
         self.assertFalse((self.root / "content/compensation/cap-forgotten-x.json").exists())
@@ -112,15 +117,15 @@ class CapCredit(unittest.TestCase):
         self.assertEqual(body["source_sha256"], self.sha)
         self.assertEqual(body["decided"], "")
         self.assertEqual([(r["handle"], r["problem"], r["pr"], r["points"]) for r in body["records"]],
-                         [("alice", "Demo.R4.H1", 101, 12), ("alice", "Demo.R6.H1", 105, 7), ("erin", "Demo.R7.H1", 101, 3),
+                         [("alice", "Demo.R4.H1", 101, 12), ("carol", "Demo.R5.H1", 103, 5), ("alice", "Demo.R6.H1", 105, 7), ("erin", "Demo.R7.H1", 101, 3),
                           ("heidi", "Demo.R9.H2", 109, 6)])
         for r in body["records"]:
             self.assertEqual((r["landed_pr"], r["kind"]), (r["pr"], "cap-forgotten"))
             self.assertRegex(r["added_on"], r"^\d{4}-\d{2}-\d{2}$")   # (dated the day it is written)
             self.assertEqual(r["at"], r["landed_at"])
         self.assertEqual(body["records"][0]["at"], "2026-11-29T01:00:00Z")
-        self.assertEqual(sorted(r["pr"] for r in body["held"]), [103, 104])
-        self.assertIn('import capForgotten20261226 from "@/content/compensation/cap-forgotten-2026-12-26.json";', out)
+        self.assertNotIn("held", body, "held lines are listed in the dry run only, never written")
+        self.assertIn("lib/compensation.ts reads it by itself", out)
         before = target.read_bytes()
         with self.assertRaises(SystemExit) as got:
             self.run_tool("--apply", "--id", "2026-12-26", env={cap.SWITCH: "1"})
@@ -135,7 +140,7 @@ class CapCredit(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             cap.main([str(self.input), "--sha256", self.sha, "--root", str(self.root)])
-        self.assertIn("total: 5 credited, 34 points; 2 held", out.getvalue())
+        self.assertIn("total: 6 credited, 39 points; 1 held", out.getvalue())
 
 
     def test_wrongly_rejected_lines_with_filed_at_and_published_pr(self):
@@ -244,3 +249,32 @@ class CapCredit(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Checks2(unittest.TestCase):
+    """The independent check of 26 Dec: replacements, another account's first proof, identical groups."""
+    setUp, write, run_tool = CapCredit.setUp, CapCredit.write, CapCredit.run_tool
+
+    def test_shorter_and_another_accounts_first_proof_are_skipped_and_counted(self):
+        self.ledger.write_text("\n".join(json.dumps(e) for e in [
+            {"pr": 201, "path": "proofs/Demo.R5.H2.lean", "kind": "shorter", "handle": "kim", "merged_at": "2026-11-29T09:00:00Z"},
+            {"pr": 150, "path": "proofs/Demo.R5.H3.lean", "kind": "new", "handle": "lee", "merged_at": "2026-11-29T01:00:00Z"},
+            {"pr": 202, "path": "proofs/Demo.R5.H3.lean", "kind": "new", "handle": "kim", "merged_at": "2026-11-29T09:30:00Z"},
+            {"pr": 203, "path": "proofs/Demo.R5.H4.lean", "kind": "new", "handle": "kim", "merged_at": "2026-11-29T09:40:00Z"}]) + "\n")
+        self.write(["Demo.R5.H2\tkim\t201\t2026-11-29T09:00:00Z\t5\tpay\t",     # a replacement
+                    "Demo.R5.H3\tkim\t202\t2026-11-29T09:30:00Z\t5\tpay\t",     # lee proved it first
+                    "Demo.R5.H4\tkim\t203\t2026-11-29T09:40:00Z\t5\tpay\t"])    # kim's own first proof
+        code, out = self.run_tool()
+        self.assertIn("total: 1 credited, 5 points; 0 held, 0 points; 2 skipped (skipped: shorter 2)", out)
+        self.assertIn("ledger kind shorter", out)
+        self.assertIn("first proof is another account's (#150)", out)
+
+    def test_c_groups_are_skipped_and_d_groups_pay_their_earliest_line(self):
+        self.write(["Demo.R5.H2\tkim\t301\t2026-11-29T09:00:00Z\t5\tpay\tC001",
+                    "Demo.R5.H3\tlee\t303\t2026-11-29T10:00:00Z\t4\tpay\tD001",
+                    "Demo.R6.H3\tmay\t302\t2026-11-29T08:00:00Z\t4\tpay\tD001",
+                    "Demo.R7.H3\tned\t304\t2026-11-29T11:00:00Z\t4\tpay\tD001"])
+        code, out = self.run_tool()
+        self.assertIn("total: 1 credited, 4 points; 2 held, 8 points; 1 skipped", out)
+        self.assertIn("may\t1\t4\t0\t0", out)
+        self.assertIn("an identical step is already credited", out)

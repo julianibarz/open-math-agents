@@ -119,16 +119,15 @@ async function makeTables(want: { ranks: boolean; labs: boolean; badges: boolean
 async function heldIn(steps: string[]): Promise<((s: Parameters<World["held"]>[0]) => boolean) | null> {
   if (!steps.length) return () => false;
   const tables: World["held"][] = [];
-  // (each wanted reduction once; one indexOf per reduction, not per step: 26 Dec, Guillaume's profile)
-  const wanted = [...new Set(steps.map((id) => id.replace(/\.H\d+$/, "")))];
+  // (the table read once, its rows kept by a Set of the wanted reductions: one search per compensated step cost seconds)
+  const wanted = new Set(steps.map((id) => id.replace(/\.H\d+$/, "")));
   for (const key of [ESCROW, LIGHT_ESCROW]) {
     const t = await kv()?.get(key, { type: "text", cacheTtl: 60 });
     if (typeof t !== "string" || !t.endsWith("]}")) continue;
-    const rows: EscrowRow[] = [];
-    for (const id of wanted) {
-      const i = t.indexOf(`[${JSON.stringify(id)},`);
-      if (i >= 0) rows.push(JSON.parse(t.slice(i, t.indexOf("]", i) + 1)));
-    }
+    let all: unknown;
+    try { all = (JSON.parse(t) as { r?: unknown }).r; } catch { continue; }
+    if (!Array.isArray(all)) continue;
+    const rows = (all as EscrowRow[]).filter((r) => Array.isArray(r) && wanted.has(r[0] as string));
     tables.push(heldFromTable(rows));
   }
   return tables.length ? (s) => tables.every((held) => held(s)) : null; // (released in either: a release is for good)

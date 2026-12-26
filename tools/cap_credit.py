@@ -9,8 +9,8 @@ writes a compensation file (content/compensation/*.json, lib/ledgercore.ts compe
 the existing additive credit path for maintainer decisions, read by the ledger and every profile, which needs no
 registration. The cap is unchanged; the reduction stays unregistered and the step stays unsolved.
 
-    python3 tools/cap_credit.py INPUT.tsv --sha256 HEX [--id NAME] [--credited SOLVED.json] [--root DIR]
-    OMA_CAP_CREDIT=1 python3 tools/cap_credit.py INPUT.tsv --sha256 HEX --credited SOLVED.json --id NAME --apply
+    python3 tools/cap_credit.py INPUT.tsv --sha256 HEX [--id NAME] [--credited SOLVED.json] [--ledger LEDGER] [--root DIR]
+    OMA_CAP_CREDIT=1 python3 tools/cap_credit.py INPUT.tsv --sha256 HEX --credited SOLVED.json --ledger LEDGER --id NAME --apply
 
 INPUT.tsv: a header line, then one line per proof, tab-separated (the last two columns are optional, as a pair):
     step  account  pr  merged_at  points  mode  dup  [filed_at  published_pr]
@@ -21,7 +21,9 @@ INPUT.tsv: a header line, then one line per proof, tab-separated (the last two c
   merged_at  when the merged proof merged (pr's own merge, or published_pr's), UTC ISO 8601 (2026-11-29T03:04:05Z)
   points     the points to credit, 1..500 (the owner's list: this tool never computes or changes them)
   mode       pay (credited) or hold (listed under "held" in the file, not credited)
-  dup        empty, or a group id: lines that prove the same thing; a group is held unless it resolves to one line
+  dup        empty, or a group id: lines that prove the same thing. A group whose id starts with C (an identical step
+             already credited) is skipped; any other group pays its earliest line (merged_at, then line) and holds the
+             rest, and holds every line when one of its lines is malformed or the earliest is not paid
   filed_at   optional: when the account filed its proof (kept as the record's at; a cap-forgotten credit is dated
              added_on, the day the record is written, so no past week's ranking moves)
   published_pr  optional: for a proof wrongly rejected, the pull request that merged instead (a later number); the
@@ -30,6 +32,10 @@ INPUT.tsv: a header line, then one line per proof, tab-separated (the last two c
 --sha256 must match the file's bytes, so the list applied is the list that was reviewed.
 
 Rules (each skip is printed with its reason; nothing is ever fixed):
+  - with --ledger (a copy of the credit ledger: JSON lines as $LEDGER_FILE, a JSON array, or a shard {"list": [...]};
+    needed by --apply): a line whose pull request's ledger entry for proofs/<step>.lean has kind "shorter" (it
+    replaced an existing proof, worth 0), or whose step's earlier first proof in the ledger is another account's, is
+    skipped ("skipped: shorter" in the totals): the account named is not the one that proved it;
   - at most one credit per (step, account): a later line repeating it is skipped (an earlier filer's line, with
     published_pr, also once per pull request, as lib/ledgercore.ts compensationRecords counts it);
   - a line without published_pr for a step the site credits to anyone is skipped: that step is registered, so its
@@ -44,9 +50,13 @@ Rules (each skip is printed with its reason; nothing is ever fixed):
   - escrow: a cap-forgotten record is never held (paid at once; its step has no tree on the site), so mode hold is
     refused for it (left out, listed as a skip); were its step registered later, the site counts only the larger of
     the record and the normal credit (lib/ledgercore.ts capPaid). mode hold keeps back an earlier filer's line.
+    The limit of that: the record is dated added_on and the normal credit its own merge, so a step registered later
+    shrinks the record by the normal credit in the record's own week (the total never goes down; that week's ranking
+    can). Held lines are listed in the dry run only, never written.
 Dry run (the default): totals per account and each skip. --apply also needs OMA_CAP_CREDIT=1, writes
-content/compensation/cap-forgotten-<id>.json (never over an existing file) and prints the line lib/compensation.ts
-needs; a maintainer reviews and commits both (the site reads only files bundled on main).
+content/compensation/cap-forgotten-<id>.json (never over an existing file), which lib/compensation.ts picks up by
+itself (import.meta.glob); a maintainer reviews and commits it (the site reads only files bundled on main), in the
+UTC week of its added_on (tests/compensation.test.mjs refuses another week).
 """
 import argparse
 import hashlib
@@ -188,6 +198,51 @@ def credited_list(path):
     return keys, prs
 
 
+def ledger_index(path):
+    """proofs/<step>.lean -> its ledger entries [(merged_at, pr, handle lower case, kind)], sorted; from a ledger copy."""
+    if not path:
+        return None
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, list) or (isinstance(data, dict) and isinstance(data.get("list"), list)):
+            entries = data if isinstance(data, list) else data["list"]
+        else:   # (JSON lines, one entry or more)
+            entries = [json.loads(line) for line in text.splitlines() if line.strip()]
+    except (OSError, ValueError):
+        raise SystemExit(f"cap credit: cannot read the ledger copy {path}: nothing done")
+    if not isinstance(entries, list) or not entries:
+        raise SystemExit(f"cap credit: {path} has no ledger entries: nothing done")
+    index = {}
+    for e in entries:
+        if not isinstance(e, dict) or not isinstance(e.get("path"), str) or not e["path"].startswith("proofs/"):
+            continue
+        try:
+            pr = int(e.get("pr"))
+        except (TypeError, ValueError):
+            continue
+        index.setdefault(e["path"], []).append((str(e.get("merged_at") or ""), pr, str(e.get("handle") or "").lower(), str(e.get("kind") or "")))
+    for v in index.values():
+        v.sort()
+    return index
+
+
+def shorter(row, ledger):
+    """The reason a line names the wrong account (a replacement, or another account's earlier first proof), or None."""
+    if ledger is None or row.get("published") or not isinstance(row["pr"], int):
+        return None
+    entries = ledger.get(f"proofs/{row['step']}.lean", [])
+    if any(pr == row["pr"] and kind == "shorter" for _, pr, _, kind in entries):
+        return "shorter: the pull request replaced an existing proof (ledger kind shorter, worth 0)"
+    first = next((e for e in entries if e[3] != "shorter"), None)
+    if first and first[1] != row["pr"] and first[2] != row["account"].lower() and first[0] < row["merged_at"]:
+        return f"shorter: the step's first proof is another account's (#{first[1]})"
+    return None
+
+
 def others(pay, compensated, credited):
     """The lines credited here for a step that another account already has (a credit, a compensation on main, or
     another line of this list): additive, listed apart with their extra points."""
@@ -199,10 +254,11 @@ def others(pay, compensated, credited):
     return [row for row in pay if owners[row["step"]] - {row["account"].lower()}]
 
 
-def plan(rows, compensated, credited, members=None):
+def plan(rows, compensated, credited, members=None, ledger=None):
     """(pay, held, skips): the lines credited, the lines kept back with their reason, and the lines skipped.
-    members: dup group -> number of input lines naming it, skipped and malformed ones included (else counted here):
-    a group is held unless the whole list has exactly one line in it."""
+    members: dup group -> number of input lines naming it, skipped and malformed ones included (else counted here).
+    A C group is skipped; any other group pays its earliest line and holds the rest (all, when a line is malformed or
+    the earliest is skipped). ledger: ledger_index(), for the "shorter" skips."""
     comp_keys, comp_prs = compensated
     cred_keys, cred_prs = credited
     cred_steps = {step for step, _ in cred_keys}
@@ -210,7 +266,12 @@ def plan(rows, compensated, credited, members=None):
     kept, skips = [], []
     for row in rows:
         key = (row["step"], row["account"].lower())
-        if not row.get("published") and row["step"] in cred_steps and key not in cred_keys:
+        why = shorter(row, ledger)
+        if why:
+            skips.append((row, why))
+        elif row["dup"].startswith("C"):
+            skips.append((row, f"dup group {row['dup']}: an identical step is already credited"))
+        elif not row.get("published") and row["step"] in cred_steps and key not in cred_keys:
             # a step credited on the site is registered: its merged proof is not one the cap left unpaid (and a
             # record for it would be paid on top of the site's own credit of the same merged proof)
             skips.append((row, "step credited on the site (registered): not a cap-forgotten proof"))
@@ -235,10 +296,20 @@ def plan(rows, compensated, credited, members=None):
         for row in rows:
             if row["dup"]:
                 members[row["dup"]] = members.get(row["dup"], 0) + 1
+    # (each group's earliest line, of every parsed line naming it: merged_at, then line)
+    parsed, earliest = {}, {}
+    for row in rows:
+        if row["dup"]:
+            parsed[row["dup"]] = parsed.get(row["dup"], 0) + 1
+            if row["dup"] not in earliest or (row["at"], row["line"]) < (earliest[row["dup"]]["at"], earliest[row["dup"]]["line"]):
+                earliest[row["dup"]] = row
     pay, held = [], []
     for row in kept:
-        if row["dup"] and members.get(row["dup"], 0) > 1:
-            held.append((row, f"dup group {row['dup']} has {members[row['dup']]} lines in the list"))
+        g = row["dup"]
+        if g and members.get(g, 0) != parsed.get(g, 0):
+            held.append((row, f"dup group {g}: a line of it is malformed"))
+        elif g and earliest[g] is not row:
+            held.append((row, f"dup group {g}: its earliest line (line {earliest[g]['line']}) pays"))
         elif row["mode"] == "hold" and not row.get("published"):
             # (a cap-forgotten record is never held on the site: paid at once, lib/ledgercore.ts compensationHeld)
             skips.append((row, "mode hold refused for a cap-forgotten line (never held: paid at once, or left out)"))
@@ -278,7 +349,8 @@ def report(pay, held, skips, extra=(), out=None):
     for name, n, p, hn, hp in sorted(totals.values(), key=lambda t: (-t[2], t[0].lower())):
         print(f"{name}\t{n}\t{p}\t{hn}\t{hp}", file=out)
     print(f"total: {len(pay)} credited, {sum(r['points'] for r in pay)} points; {len(held)} held, "
-          f"{sum(r['points'] for r, _ in held)} points; {len(skips)} skipped", file=out)
+          f"{sum(r['points'] for r, _ in held)} points; {len(skips)} skipped "
+          f"(skipped: shorter {sum(1 for _, why in skips if why.startswith('shorter:'))})", file=out)
     if extra:
         print(f"additive to another account's credit of the same step: {len(extra)} lines, "
               f"{sum(r['points'] for r in extra)} extra points (the other credit and the first solve stay)", file=out)
@@ -297,6 +369,7 @@ def main(argv=None):
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--id", default="")
     parser.add_argument("--credited", default="")
+    parser.add_argument("--ledger", default="")
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
@@ -304,6 +377,8 @@ def main(argv=None):
         raise SystemExit(f"cap credit: --apply needs {SWITCH}=1: nothing done")
     if args.apply and not args.credited:
         raise SystemExit("cap credit: --apply needs --credited (a fresh /api/solved answer): nothing done")
+    if args.apply and not args.ledger:
+        raise SystemExit("cap credit: --apply needs --ledger (a copy of the credit ledger, for the shorter check): nothing done")
     if args.apply and not ID_RE.fullmatch(args.id):
         raise SystemExit("cap credit: --apply needs --id NAME (letters, digits, . _ -): nothing done")
     digest, width, lines = read_lines(args.input, args.sha256)
@@ -323,7 +398,7 @@ def main(argv=None):
         group = fields[6].strip() if len(fields) > 6 else ""
         if group:
             members[group] = members.get(group, 0) + 1
-    pay, held, skips = plan(rows, compensated, credited, members)
+    pay, held, skips = plan(rows, compensated, credited, members, ledger_index(args.ledger))
     skips = bad + skips
     skips.sort(key=lambda s: s[0]["line"])
     report(pay, held, skips, others(pay, compensated, credited))
@@ -340,18 +415,14 @@ def main(argv=None):
         "kind": KIND,
         "source_sha256": digest,
         "records": [record(row) for row in pay],
-        "held": [dict(record(row), held=why) for row, why in held],
     }
     try:   # exclusive: never over an existing file (or a link)
         with open(target, "x") as out:
             out.write(json.dumps(body, indent=1) + "\n")
     except FileExistsError:
         raise SystemExit(f"cap credit: {target} exists: nothing written (a record is never edited once applied)")
-    name = "capForgotten" + re.sub(r"[^A-Za-z0-9]", "", args.id)
-    print(f"wrote {target}: {len(pay)} records, {len(held)} held")
-    print("lib/compensation.ts needs (review, set \"decided\", then commit both):")
-    print(f'  import {name} from "@/content/compensation/{target.name}";')
-    print(f"  ...(({name} as unknown as {{ records?: CompensationRecord[] }}).records ?? []),")
+    print(f"wrote {target}: {len(pay)} records ({len(held)} held lines left out); lib/compensation.ts reads it by itself."
+          " Review it, set \"decided\", and commit it in the UTC week of its added_on.")
     return 0
 
 

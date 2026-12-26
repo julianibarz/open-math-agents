@@ -397,6 +397,9 @@ export const compensationHeld = (held: World["held"], r: CompensationCredit) =>
  * of the two counts, never their sum, so the record pays max(0, its points - paid). paid is what is paid now (0 while
  * that credit is held in escrow): the person keeps the record's points meanwhile, and the normal credit, once
  * released, takes their place. Any other record: its points.
+ * The limit: the record is dated added_on and the normal credit by its own merge, so a step registered later shrinks
+ * the record in the record's own week by what the normal credit pays (the total never goes down; that week's board can
+ * go down by that much). Keeping that week whole would pay both, so it is not done.
  */
 export const capPaid = (r: CompensationCredit, paid: number | undefined) =>
   r.cap && paid !== undefined && paid > 0 ? Math.max(0, r.credit.points - paid) : r.credit.points;
