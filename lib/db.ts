@@ -1021,7 +1021,7 @@ async function ledgerBase(): Promise<LedgerBase | null> {
  * holdingWorld), marked part, so nothing is shared or published from it. null with the switch off. */
 async function holdingBase(): Promise<LedgerBase | null> {
   const L = await import("@/lib/ledger");
-  const world = L.holdingWorld();
+  const world = await L.holdingWorld();
   if (!world) return null;
   const solved = await solvedDb();
   return { L, read: 0, part: true, world, solved, solvedAt: readAt(SOLVED_FN, {}), extra: L.extraCredits(world, solved) };

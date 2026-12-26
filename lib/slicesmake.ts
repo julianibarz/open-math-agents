@@ -186,7 +186,7 @@ export async function makeSlices(buckets: number[], escrow: boolean, until = Inf
     if (!old?.usable || old.at < at) {
       // (a table of the switch on, now off, is not carried over: its rows of seven do not say this release)
       // (and a statement row, of OMA_STATEMENT_HOLD_FROM on: dropped, the switch is off)
-      const four = (t?: { r: EscrowRow[] }) => (t && t.r.every((r) => r.length === 4 || r.length === 2) ? t.r.filter((r) => r.length === 4) : []);
+      const four = (t?: { r: EscrowRow[] }) => (t && t.r.every((r) => r.length === 4 || String(r[0]).startsWith("@")) ? t.r.filter((r) => r.length === 4) : []);
       const last = new Map(joinEscrow(four(old), four(near)).map((r) => [r[0], r])), out: EscrowRow[] = [];
       for (const [rid, r] of valid) {
         // (the last table's own row, changed: two tables of tens of thousands of rows are not held at once)

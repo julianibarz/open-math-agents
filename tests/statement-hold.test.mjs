@@ -44,42 +44,92 @@ const agree = (w) => {
 
 // a reading record of content/community_review.json "read"
 const reading = (blob, who = [["ann", 11, true]], date = "2026-12-21") => ({ authors: ["writer"], author_ids: [7], by: who.map(([w, id, sure, b = blob]) => ({ who: w, id, sure, blob: b, date })) });
-// mo-4: read on 12-21, Lean changed on 12-22. mo-7: Lean changed on 12-20, read on 12-21 (that version), then changed
-// again after the history (not dated yet). mo-8: read with no time, then changed.
-const history = { upTo: "2026-12-24", lean: { "2026-12-01": "mo-1", "2026-12-21": "mo-2 mo-3 mo-4 mo-5 mo-7 mo-8 mo-9 mo-10 Old" },
-  changed: { lean: { "mo-4": [["2026-12-20", "L"], ["2026-12-22", "L"]], "mo-7": [["2026-12-20", "L"]], "mo-8": [["2026-12-22", "L"]] } } };
+const history = { upTo: "2026-12-24", lean: { "2026-12-01": "mo-1", "2026-12-21": "mo-2 mo-3 mo-4 mo-5 mo-7 mo-8 mo-9 mo-10 mo-11 Old" } };
+const BUILT = "2026-12-25T10:00:00.000Z";
 
-test("the build's list: not read, read (no hold), flagged, read then edited (from the end of the day of the edit)", () => {
-  const blobs = { "mo-1": "b1", "mo-2": "b2", "mo-3": "b3", "mo-4": "b4new", "mo-5": "b5", "mo-6": "b6", "mo-7": "b7new", "mo-8": "b8new", "mo-9": "b9", "mo-10": "b10" };
-  const noTime = reading("b8old"); for (const x of noTime.by) delete x.date;
+test("the build's list: never read (from the date), read (no hold), flagged, and a state that changed after a reading (keyed)", () => {
+  const blobs = { "mo-1": "b1", "mo-2": "b2", "mo-3": "b3", "mo-4": "b4new", "mo-5": "b5", "mo-6": "b6", "mo-7": "b7", "mo-8": "b8", "mo-9": "b9", "mo-10": "b10", "mo-11": "b11" };
   const args = {
-    ids: ["mo-1", "mo-2", "mo-3", "mo-4", "mo-5", "mo-6", "mo-7", "mo-8", "mo-9", "mo-10", "Old"], blob: (id) => blobs[id] ?? null, history,
-    community: { read: { "mo-3": reading("b3"), "mo-4": reading("b4old"), "mo-5": reading("b5", [["ann", 11, false]]), "mo-7": reading("b7old"), "mo-8": noTime },
-      flagged: { "mo-10": {} } },
+    ids: ["mo-1", "mo-2", "mo-3", "mo-4", "mo-5", "mo-6", "mo-7", "mo-8", "mo-9", "mo-10", "mo-11", "Old"], blob: (id) => blobs[id] ?? null, history, built: BUILT,
+    community: { read: { "mo-3": reading("b3"), "mo-4": reading("b4old"), "mo-5": reading("b5", [["ann", 11, false]]),
+      "mo-7": { ...reading("b7"), needs_second: "b7" }, "mo-8": reading("b8"), "mo-11": reading("b11") }, flagged: { "mo-10": {}, "mo-8": {} } },
     open: { flagged: { "mo-2": {} }, confirmed: { "mo-9": {}, "mo-10": {} } },
   };
-  const out = statementHolds(args);
-  assert.deepEqual(out, { v: 1, upTo: "2026-12-24", s: {
-    "mo-1": ["2026-12-01", "u", null], "mo-2": ["2026-12-21", "f", null],
-    "mo-4": ["2026-12-21", "e", "2026-12-23T00:00:00.000Z"], // (the change after the reading, not the one before it)
+  const out = statementHolds({ ...args, prize: (id) => id === "mo-11" });
+  const kinds = Object.fromEntries(Object.entries(out.s).map(([id, [f, k, key]]) => [id, [f, k, key ? "key" : null]]));
+  assert.deepEqual(kinds, {
+    "mo-1": ["2026-12-01", "u", null], "mo-2": ["2026-12-21", "f", null], // never read; flagged before any reading
+    "mo-4": ["2026-12-21", "e", "key"],                                    // read, then edited
     "mo-5": ["2026-12-21", "u", null], "mo-6": [null, "u", null],
-    "mo-7": ["2026-12-21", "e", null], "mo-8": ["2026-12-21", "e", null] } }); // (not dated after the reading: no hold yet)
-  // the same data, the same list, whenever it is built (mo-9 confirmed; mo-10's flag overruled by a confirmation)
-  assert.deepEqual(statementHolds(args), out);
+    "mo-7": ["2026-12-21", "r", "key"],                                    // read, then a second reader asked
+    "mo-8": ["2026-12-21", "r", "key"],                                    // read, then flagged
+    "mo-11": ["2026-12-21", "r", "key"],                                   // read, then a prize set
+  });
+  assert.equal(out.built, BUILT);
+  assert.equal(out.known, "mo-1 mo-10 mo-11 mo-2 mo-3 mo-4 mo-5 mo-6 mo-7 mo-8 mo-9");
+  // the same data, the same list; another reading changes the key (a new state, a new start)
+  assert.deepEqual(statementHolds({ ...args, prize: (id) => id === "mo-11" }), out);
+  const again = statementHolds({ ...args, prize: (id) => id === "mo-11", community: { ...args.community, read: { ...args.community.read, "mo-7": { ...reading("b7"), needs_second: "b7", by: [...reading("b7").by, { who: "writer", id: 7, sure: true, blob: "b7", date: "2026-12-24" }] } } } });
+  assert.notEqual(again.s["mo-7"][2], out.s["mo-7"][2]);
   // the rule is enough(): a reading by an author, or of another version, does not count
   assert.equal(enough(reading("b3", [["writer", 7, true]]), false, "b3"), false);
   assert.equal(enough(reading("b3"), false, "other"), false);
   assert.equal(enough(reading("b3"), true, "b3"), false, "a prize needs two readers");
 });
 
-test("the switch: statements first on main from the date; unknown first day = the day after the history", () => {
-  const data = { v: 1, upTo: "2026-12-24", s: { "mo-1": ["2026-12-01", "u", null], "mo-2": ["2026-12-21", "f", null], "mo-4": ["2026-12-21", "e", "2026-12-23T00:00:00.000Z"], "mo-6": [null, "u", null], "mo-7": ["2026-12-21", "e", null] } };
-  assert.deepEqual([...statementHoldMap(data, ON)], [["mo-2", ON], ["mo-4", Date.parse("2026-12-23T00:00:00Z")], ["mo-6", ON]]);
+test("the switch: never-read statements from the date; a changed state from the first deploy that carried it, never earlier", () => {
+  const data = { v: 2, upTo: "2026-12-24", built: BUILT, known: "mo-1 mo-2 mo-4 mo-6 mo-7", s: { "mo-1": ["2026-12-01", "u", null], "mo-2": ["2026-12-21", "f", null],
+    "mo-4": ["2026-12-21", "e", "k4"], "mo-6": [null, "u", null], "mo-7": ["2026-12-21", "r", "k7"] } };
+  const built = Date.parse(BUILT), earlier = Date.parse("2026-12-24T08:00:00Z");
+  // first deploy: its own date; a later deploy with the same key keeps the first one's (kept in KV by lib/ledger.ts)
+  const seen = { k7: earlier };
+  const m = statementHoldMap(data, ON, (k, b) => seen[k] ?? (seen[k] = b));
+  assert.deepEqual([...m], [["*", built], ["mo-2", ON], ["mo-4", built], ["mo-6", ON], ["mo-7", earlier]]);
+  assert.deepEqual(seen, { k7: earlier, k4: built });
+  const next = statementHoldMap({ ...data, built: "2026-12-26T10:00:00.000Z" }, ON, (k, b) => seen[k] ?? (seen[k] = b));
+  assert.equal(next.get("mo-4"), built, "a later deploy never moves a start");
   assert.equal(statementHoldMap(data, NaN).size, 0);
   const later = statementHoldFrom("2026-12-26");
-  assert.deepEqual([...statementHoldMap(data, later)], [["mo-6", later]], "a statement after the history is held whatever the date");
+  assert.deepEqual([...statementHoldMap(data, later)].filter(([id]) => id !== "*"), [["mo-6", later]], "a statement after the history is held whatever the date");
   for (const v of [undefined, "", "1", "yes"]) assert.ok(Number.isNaN(statementHoldFrom(v)));
   assert.equal(statementOf("mo-2.R1.H2.R3.H1"), "mo-2");
+});
+
+test("a paid proof is never held again: a second reader, a flag or a prize after it holds only proofs merged after the deploy", () => {
+  // mo-7 was read (paid); at 12-25 10:00 a deploy carries "a second reader asked": the 12-24 proof keeps its points
+  const data = { v: 2, upTo: "2026-12-24", built: BUILT, known: "mo-7", s: { "mo-7": ["2026-12-21", "r", "k7"] } };
+  const map = statementHoldMap(data, ON);
+  const list = [proof(1, "mo-7", "ann", at(days("2026-12-24"))), proof(2, "mo-7.R1.H1", "bob", at(days("2026-12-25") + 11))];
+  const [before, after] = [world(list, new Map()), world(list, map)];
+  assert.deepEqual(of(after, "mo-7"), of(before, "mo-7"));
+  assert.equal(after.held(after.credits.find((c) => c.problem_id === "mo-7.R1.H1")), true);
+  agree(after);
+});
+
+test("missing or broken data fails closed: every mo-* statement held from the date", () => {
+  for (const bad of [null, undefined, { v: 1, s: {} }, { v: 2, ok: false, upTo: "1970-01-01", built: BUILT, known: "", s: {} }]) {
+    const map = statementHoldMap(bad, ON);
+    assert.deepEqual([...map], [["*", ON]]);
+    const w = world([proof(1, "mo-1", "ann", at(days("2026-12-22"))), proof(2, "Old", "old", at(days("2026-12-22")))], map);
+    assert.deepEqual([of(w, "mo-1")[0], of(w, "Old")[1]], [0, 0]);
+    agree(w);
+  }
+});
+
+test("a new mo-* statement and its proof merged after the build: held until a build knows it (the database may credit it first)", () => {
+  // (yes, it can happen: the statement merges, a proof of it is checked and credited in the database, and the next
+  // build is later. A mo-* statement the build did not know counts as held from max(date, built).)
+  const data = { v: 2, upTo: "2026-12-24", built: BUILT, known: "mo-1", s: {} };
+  const map = statementHoldMap(data, ON);
+  const list = [proof(1, "mo-1", "ann", at(days("2026-12-25") + 12)), proof(2, "mo-99", "bob", at(days("2026-12-25") + 12)), proof(3, "mo-98", "cy", at(days("2026-12-25") + 2))];
+  const w = world(list, map);
+  assert.equal(of(w, "mo-1")[1], 0, "known and read: paid");
+  assert.equal(of(w, "mo-99")[0], 0, "unknown, after the build: held");
+  assert.equal(of(w, "mo-98")[1], 0, "unknown, before the build: not held (the build knew all statements then)");
+  agree(w);
+  // the database's row, through the board and the solved list, is held the same way
+  const row = { problem_id: "mo-99", handle: "bob", agent: null, model: null, polarity: "proof", pr_url: "https://github.com/example/demo/pull/2", points: 38, contributors: null, created_at: at(days("2026-12-25") + 12) };
+  assert.equal(mergeSolved([row], extraCredits(w, [row]), w)[0].points, 0);
 });
 
 const holds = new Map([["mo-2", ON], ["mo-4", Date.parse("2026-12-23T00:00:00Z")]]);

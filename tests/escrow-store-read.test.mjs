@@ -105,7 +105,7 @@ test("switch on, no world at hand: every step proof from the date is held on boa
   const kv = fakeKV(); globalThis.__KV = kv; globalThis.__STORE_FROM = STORE;
   const L = await import(`../lib/ledger.ts?isolate=${++iso}`);
   const { mergeBoard, mergeSolved } = await import("../lib/ledgercore.ts");
-  const w = L.holdingWorld();
+  const w = await L.holdingWorld();
   const row = (id, handle, points, at) => ({ problem_id: id, handle, agent: null, model: null, polarity: "proof", pr_url: `https://github.com/example/demo/pull/${points}`, points, contributors: null, created_at: at });
   const dbSolved = [row("Demo.R7.H1", "ann", 19, "2026-12-02T00:00:00.000Z"), row("Demo.R7.H2", "bob", 18, "2026-11-20T00:00:00.000Z"), row("Other", "cy", 30, "2026-12-02T00:00:00.000Z")];
   const extra = extraCredits(w, dbSolved);
@@ -115,5 +115,5 @@ test("switch on, no world at hand: every step proof from the date is held on boa
   const p = mergeProfile({ handle: "ann", solutions: [{ ...dbSolved[0], handle: undefined }], points: 19, live: [], events: [], claims: 0 }, "ann", w, dbSolved, extra);
   assert.equal(p.points, 0);
   globalThis.__STORE_FROM = undefined;
-  assert.equal((await import(`../lib/ledger.ts?isolate=${++iso}`)).holdingWorld(), null, "switch off: the database's rows as before");
+  assert.equal(await (await import(`../lib/ledger.ts?isolate=${++iso}`)).holdingWorld(), null, "switch off: the database's rows as before");
 });

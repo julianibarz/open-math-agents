@@ -13,7 +13,7 @@ import type { Kind } from "@/lib/catalog";
 import type { Event, Leader2, Profile, Solved, Stats } from "@/lib/db";
 import { CS_POINTS_FROM, csPoints, PHYSICS_POINTS_FROM, physicsPoints, points as pointsOf } from "@/lib/points";
 import { REDUCTION_FILE_RE, STEP_RE } from "@/lib/steps";
-import { statementOf } from "@/lib/statementholdcore";
+import { holdMapOf, holdRows, holdStart, type HoldMap } from "@/lib/statementholdcore";
 import { SETTLED_ZERO_FROM, settledBefore } from "@/lib/settled";
 import { twinOf } from "@/lib/taken-core";
 
@@ -144,12 +144,13 @@ export type World = {
   compensation?: CompensationCredit[];
 };
 export type EscrowRow = [string, number, 0 | 1, string] | [string, number, 0 | 1, string, 0 | 1, 0 | 1, number] | StatementRow;
-/** OMA_STATEMENT_HOLD_FROM (lib/statementholdcore.ts): ["@<statement>", ms]: proofs of it and of the steps under it merged
- * from ms are held until it counts as read. Only while the switch is on. */
-export type StatementRow = [string, number];
+/** OMA_STATEMENT_HOLD_FROM (lib/statementholdcore.ts holdRows): ["@<statement>", ms]: proofs of it and of the steps under
+ * it merged from ms are held until it counts as read; ["@*", ms, known]: a mo-* statement not in `known` is held from
+ * ms. Only while the switch is on. */
+export type StatementRow = [string, number] | [string, number, string];
 /** `held`, and why: "statement" when the statement hold (OMA_STATEMENT_HOLD_FROM) holds it. */
 export type Held = ((s: Payable) => boolean) & { why?: (s: Payable) => "statement" | null };
-const isStatementRow = (r: EscrowRow): r is StatementRow => r.length === 2 && r[0].startsWith("@");
+const isStatementRow = (r: EscrowRow): r is StatementRow => (r.length === 2 || r.length === 3) && r[0].startsWith("@");
 
 export type Lookup = (id: string) => { difficulty: number; kind: Kind; fame?: number; prize?: string | null; forumPosts?: number; was?: { kind: Kind; fame?: number; until: string } | null } | undefined;
 
@@ -169,7 +170,7 @@ export type Lookup = (id: string) => { difficulty: number; kind: Kind; fame?: nu
 export function computeWorld(
   entries: LedgerEntry[], problem: Lookup, dbSteps: Map<string, { points: number; reduction: string }>, repo: string, escrowFrom = ESCROW_FROM,
   physics: Credit[] = [], compensation: CompensationRecord[] = [], settledFrom = SETTLED_ZERO_FROM, storeFrom = NaN,
-  statementHolds: ReadonlyMap<string, number> = new Map(),
+  statementHolds: HoldMap = new Map(),
 ): World {
   const sorted = [...entries].sort((a, b) => (a.merged_at < b.merged_at ? -1 : a.merged_at > b.merged_at ? 1 : a.pr - b.pr));
   const url = (n: number) => `https://github.com/${repo}/pull/${n}`;
@@ -390,8 +391,7 @@ export function computeWorld(
   };
   // OMA_STATEMENT_HOLD_FROM: a statement still to be read holds the proofs of it and of its steps merged from its start
   const byStatement = (s: Payable) => {
-    if (!statementHolds.size) return false;
-    const from = statementHolds.get(statementOf(s.problem_id));
+    const from = holdStart(statementHolds, s.problem_id);
     return from !== undefined && Date.parse(s.created_at) >= from;
   };
   // (why: a disproof the escrow holds for good, of one's own reduction, keeps that reason)
@@ -431,7 +431,7 @@ export function computeWorld(
       ...[...storeOnly].map(([rid, l]): EscrowRow => [rid, l.length, 0, "", isReleasedStore(rid) ? 1 : 0, 1, storeFrom]),
     ];
   const tableOf = (): EscrowRow[] => !statementHolds.size ? escrowTable()
-    : [...escrowTable(), ...[...statementHolds].map(([id, from]): EscrowRow => [`@${id}`, from])];
+    : [...escrowTable(), ...holdRows(statementHolds)];
   const people = new Set<string>();
   for (const e of entries) people.add(e.handle.toLowerCase());
   for (const c of physics) people.add(c.handle.toLowerCase());
@@ -729,16 +729,17 @@ const stepCount = (ids: string[]) => ids.reduce((n, id) => Math.max(n, Number(/\
 /** `held` of a world from its escrowTable alone: the same answer for any solution (the escrow looks only at the step's
  * reduction: its number of steps, whether its tree is released, its author). */
 export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM): Held {
-  const byId = new Map<string, Exclude<EscrowRow, StatementRow>>(), statements = new Map<string, number>();
+  const byId = new Map<string, Exclude<EscrowRow, StatementRow>>(), statementRows: StatementRow[] = [];
   let storeFrom = NaN; // (OMA_ESCROW_STORE_FROM: its date, from any row of seven)
   for (const r of rows) {
-    if (isStatementRow(r)) { statements.set(r[0].slice(1), r[1]); continue; }
+    if (isStatementRow(r)) { statementRows.push(r); continue; }
     byId.set(r[0], r);
     if (r.length === 7) storeFrom = r[6];
   }
   const escrow = escrowFromRows(byId, escrowFrom, storeFrom);
-  if (!statements.size) return escrow;
-  const byStatement = (s: Payable) => { const from = statements.get(statementOf(s.problem_id)); return from !== undefined && Date.parse(s.created_at) >= from; };
+  const statements = holdMapOf(statementRows);
+  if (!statements) return escrow;
+  const byStatement = (s: Payable) => { const from = holdStart(statements, s.problem_id); return from !== undefined && Date.parse(s.created_at) >= from; };
   return Object.assign((s: Payable) => byStatement(s) || escrow(s), {
     why: (s: Payable) => (byStatement(s) && !(s.polarity === "disproof" && escrow(s)) ? "statement" as const : null),
   });

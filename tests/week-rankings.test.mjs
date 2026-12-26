@@ -286,3 +286,17 @@ test("the rankings made from the list's copy and the slices are those of the who
     assert.ok(sum(want) >= total);
   } finally { Date.now = before; }
 });
+
+test("weekly ranks: a compensation under a statement held for its reading is held too (OMA_STATEMENT_HOLD_FROM rows of the stored table)", async () => {
+  const { heldIn } = await import("../lib/tablesmake.ts");
+  const at = Date.parse("2026-12-20T00:00:00Z");
+  kv.set("pslice:v1:escrow", JSON.stringify({ at: 1, r: [["Demo.R1", 2, 0, "rex"], ["@mo-1", at], ["@*", at, "mo-1 mo-2"]] }));
+  const held = await heldIn(["mo-1.R1.H1", "mo-2", "mo-77", "Other"]);
+  const s = (id, when = "2026-12-21T00:00:00Z") => ({ problem_id: id, handle: "ann", polarity: "proof", created_at: when });
+  assert.equal(held(s("mo-1.R1.H1")), true, "its statement's row");
+  assert.equal(held(s("mo-1.R1.H1", "2026-12-19T00:00:00Z")), false, "before the hold's start");
+  assert.equal(held(s("mo-2")), false, "known, read");
+  assert.equal(held(s("mo-77")), true, "a statement the build did not know");
+  assert.equal(held(s("Other")), false);
+  kv.delete("pslice:v1:escrow");
+});

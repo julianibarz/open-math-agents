@@ -95,10 +95,10 @@ export function joinEscrow(newer: EscrowRow[], older: EscrowRow[]): EscrowRow[] 
   // and a row of seven do not say the same release, whichever way the switch was turned)
   // (OMA_STATEMENT_HOLD_FROM: a statement row ["@<id>", ms] is the newer table's alone: one the newer has not is
   // released; it says nothing of the escrow rows' shape)
-  const first = newer.find((r) => r.length !== 2);
+  const first = newer.find((r) => !String(r[0]).startsWith("@"));
   const off = first?.length === 4, date = first?.length === 7 ? first[6] : undefined;
   for (const o of older) {
-    if (o.length === 2) continue;
+    if ((o.length === 2 || o.length === 3) && String(o[0]).startsWith("@")) continue;
     if (off ? o.length !== 4 : date !== undefined && (o.length !== 7 || o[6] !== date)) continue;
     const r = by.get(o[0]);
     if (!r) newer.push(o);

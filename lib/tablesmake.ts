@@ -3,6 +3,7 @@ import { env as cfEnv } from "cloudflare:workers";
 import { BADGES_KEY, badgesKeep, deskOnline, LABS_KEEP, LABS_KEY, LABS_TTL, CRON, freeForTables, laterProofsDb, mergesDue, profileCopiesOn, SOLVED_KEY, type Solved } from "@/lib/db";
 import { globalCopyAt, kvJsonKey, renewGlobal } from "@/lib/edgecache";
 import { COMPARE_ENABLED, RANKINGS_ENABLED } from "@/lib/flags";
+import { statementOf } from "@/lib/statementholdcore";
 import { COMPENSATION_PREFIX, compensationHeld, heldFromTable, prKey, type Credit, type EscrowRow, type World } from "@/lib/ledgercore";
 import type { Accepted } from "@/lib/profileslice";
 import { ESCROW, LIGHT_ESCROW } from "@/lib/profileslicekv";
@@ -116,8 +117,12 @@ async function makeTables(want: { ranks: boolean; labs: boolean; badges: boolean
 
 /** Whether a compensation is held, from the stored escrow table (lib/profileslicekv.ts), whatever its age: null when there is none. Only the
  * rows of the compensated steps are read, not the tens of thousands of others. */
-async function heldIn(steps: string[]): Promise<((s: Parameters<World["held"]>[0]) => boolean) | null> {
-  if (!steps.length) return () => false;
+/** (exported for the tests) */
+export async function heldIn(ids: string[]): Promise<((s: Parameters<World["held"]>[0]) => boolean) | null> {
+  if (!ids.length) return () => false;
+  const steps = ids.filter((id) => STEP_RE.test(id));
+  // (OMA_STATEMENT_HOLD_FROM: the rows of their statements too, and the one for statements the build did not know)
+  const statements = [...new Set(ids.map((id) => `@${statementOf(id)}`)), "@*"];
   const tables: World["held"][] = [];
   for (const key of [ESCROW, LIGHT_ESCROW]) {
     const t = await kv()?.get(key, { type: "text", cacheTtl: 60 });
@@ -125,6 +130,10 @@ async function heldIn(steps: string[]): Promise<((s: Parameters<World["held"]>[0
     const rows: EscrowRow[] = [];
     for (const id of steps) {
       const i = t.indexOf(`[${JSON.stringify(id.replace(/\.H\d+$/, ""))},`);
+      if (i >= 0) rows.push(JSON.parse(t.slice(i, t.indexOf("]", i) + 1)));
+    }
+    for (const id of statements) {
+      const i = t.indexOf(`[${JSON.stringify(id)},`);
       if (i >= 0) rows.push(JSON.parse(t.slice(i, t.indexOf("]", i) + 1)));
     }
     tables.push(heldFromTable(rows));
@@ -191,7 +200,7 @@ export async function ranksOf(list: SolvedBytes, later: Solved[] | null, prev: W
   // What the solved list never has, as lib/ledgercore.ts gives it: each result once, a compensation held while its proof is.
   const ids = new Set<string>(), comp = compensationList();
   const extra = results.filter((c) => !ids.has(c.problem_id) && ids.add(c.problem_id)).filter((c) => !taken.has(prKey(c.pr_url)));
-  const held = await heldIn(comp.filter((r) => !r.firstAuthor).map((r) => r.problem).filter((id) => STEP_RE.test(id)));
+  const held = await heldIn(comp.filter((r) => !r.firstAuthor).map((r) => r.problem));
   if (!held) return null;
   const all: Credit[] = [...extra, ...comp.map((r) => (compensationHeld(held, r) ? { ...r.credit, points: 0 } : r.credit))];
   for (const c of pointCredits(all)) tally.add(c);
