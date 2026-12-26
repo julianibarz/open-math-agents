@@ -642,6 +642,8 @@
  "source": "fonte",
  "Submission target · v1 (Lean 4)": "Obiettivo dell’invio · v1 (Lean 4)",
  "Stated here by a contributor and reviewed before merging: <code>{file}</code>.": "Enunciato qui da un collaboratore e revisionato prima dell’integrazione in <code>{file}</code>.",
+ "Lean statement: <a>PR #{pr}</a> by @{who}.": "Enunciato Lean: la <a>PR n. {pr}</a> di @{who}.",
+ "First submitted by @{who} on {day}, refused by our mistake.": "Inviato per primo da @{who} il {day}, rifiutato per un nostro errore.",
  "Reductions and steps": "Riduzioni e passaggi",
  "This cannot be read just now. Please try again in a few minutes.": "Al momento non è possibile leggere i dati. Riprova tra qualche minuto.",
  "Share on X": "Condividi su X",
