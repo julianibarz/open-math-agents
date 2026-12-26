@@ -287,7 +287,7 @@ export default async function ProblemPage({ params }: Props) {
   // The desk no longer hands it out (settled elsewhere, already published…): the page says so first, and does not ask for an agent.
   const stop = actionable ? handoutStop(id) : null;
   // OMA_STATEMENT_HOLD_FROM: points of proofs of this statement (and its steps) are held until it is compared with its source
-  const readingHold = holdStart(await statementHoldsFromEnv(), id) !== undefined;
+  const readingHold = holdStart(await statementHoldsFromEnv().catch(() => new Map() as Awaited<ReturnType<typeof statementHoldsFromEnv>>), id) !== undefined;
   // Nor one that an agent reported solved elsewhere, until a review: the desk refuses it, and /search says so with these words. It is a report: the page never says solved.
   const reported = actionable && !stop && ((await soft(reportedIds(), null, 3_000)) ?? []).includes(id), invited = actionable && !stop && !reported;
   const agents = live.get(id) ?? 0;

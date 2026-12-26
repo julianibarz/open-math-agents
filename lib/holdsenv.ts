@@ -5,40 +5,54 @@ import { statementHoldFrom, statementHoldMap, type HoldMap, type StatementHolds 
 
 /** The Worker's two hold switches, apart from lib/ledger.ts so that the readers of the stored tables (lib/profileslicekv.ts,
  * lib/tablesmake.ts) need not load the ledger and the catalogue. */
-type KV = { get(k: string, o?: { type: "json" | "text"; cacheTtl?: number }): Promise<unknown>; put(k: string, v: string): Promise<void> };
-function kv(): KV | null {
-  try { return ((cfEnv as unknown as { DESK_KV?: KV }).DESK_KV) ?? null; } catch { return null; }
-}
-
 /** OMA_STATEMENT_HOLD_FROM (lib/statementholdcore.ts): statement -> hold start; empty (off) unless the Worker sets an ISO date. */
 // (the build's list, data/gen/statement_holds.json, is loaded only while the switch is on: off, nothing is read. A
-// "r"/"e" state starts when a deploy that carries it is first served: the time an isolate first meets its key, plus
-// STATE_MARGIN_MS for the deploy before to stop serving, rounded up to STATE_ROUND_MS so isolates meeting it about
-// together write the same start. Kept in KV, one key per state, written once: a later deploy never moves it. A failed
-// KV read writes nothing and keeps nothing in the isolate (the next request asks again). A missing list fails closed.)
+// "r"/"e" hold is one episode per statement, kept in D1 (the SUBMISSIONS database, table stmt_hold: one row per
+// statement, written in one transaction, so every isolate reads the same start): it starts when a deploy carrying it is
+// first served, plus STATE_MARGIN_MS for the deploy before to stop serving, and stays while deploys carry the same state
+// (key). A newer deploy (a later `built`) that no longer holds the statement marks it released (key NULL), so a later
+// hold is a new episode with a new start, never the old one: nothing paid meanwhile is held again. An older deploy never
+// overwrites a newer one's row. A failed read throws: callers keep what they had (getWorld fails as a failed ledger read
+// does). Without the binding (tests, local builds): the build's time. A missing list fails closed.)
 let STATEMENT_HOLDS: { from: number; map: HoldMap } | null = null;
-const STATEMENT_SEEN = "ledger:v1:stmtseen:", STATE_MARGIN_MS = 10 * 60_000, STATE_ROUND_MS = 15 * 60_000;
+const STATE_MARGIN_MS = 10 * 60_000;
+type D1 = { prepare(sql: string): { bind(...a: unknown[]): unknown }; batch(stmts: unknown[]): Promise<{ results?: unknown[] }[]> };
+export const STMT_HOLD_SCHEMA = "CREATE TABLE IF NOT EXISTS stmt_hold (id TEXT PRIMARY KEY, key TEXT, start INTEGER, built INTEGER NOT NULL)";
+export async function holdEpisodes(db: D1, held: [string, string][], built: number, now: number): Promise<Map<string, number>> {
+  const ids = JSON.stringify(held), start = Math.ceil((now + STATE_MARGIN_MS) / 60_000) * 60_000;
+  const res = await db.batch([
+    db.prepare(STMT_HOLD_SCHEMA).bind(),
+    db.prepare(`INSERT INTO stmt_hold (id, key, start, built)
+      SELECT json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), ?2, ?3 FROM json_each(?1) j WHERE true
+      ON CONFLICT (id) DO UPDATE SET start = CASE WHEN stmt_hold.key IS excluded.key THEN stmt_hold.start ELSE excluded.start END,
+        key = excluded.key, built = excluded.built WHERE excluded.built > stmt_hold.built`).bind(ids, start, built),
+    db.prepare(`UPDATE stmt_hold SET key = NULL, start = NULL, built = ?2 WHERE built < ?2 AND key IS NOT NULL
+      AND id NOT IN (SELECT json_extract(value, '$[0]') FROM json_each(?1))`).bind(ids, built),
+    db.prepare(`SELECT id, key, start FROM stmt_hold WHERE id IN (SELECT json_extract(value, '$[0]') FROM json_each(?1))`).bind(ids),
+  ]);
+  const out = new Map<string, number>();
+  // (released by a newer deploy: no start, so not held here either)
+  for (const r of (res.at(-1)?.results ?? []) as { id: string; key: string | null; start: number | null }[]) out.set(r.id, r.key !== null && r.start !== null ? Number(r.start) : NaN);
+  return out;
+}
 export const statementHoldsFromEnv = async (): Promise<HoldMap> => {
   let from = NaN;
   try { from = statementHoldFrom((cfEnv as unknown as { OMA_STATEMENT_HOLD_FROM?: unknown } | undefined)?.OMA_STATEMENT_HOLD_FROM); } catch { /* off */ }
   if (STATEMENT_HOLDS && Object.is(STATEMENT_HOLDS.from, from)) return STATEMENT_HOLDS.map;
-  let data: StatementHolds | null = null, failed = false;
-  const seen = new Map<string, number>();
+  let data: StatementHolds | null = null;
+  const byKey = new Map<string, number>();
   if (Number.isFinite(from)) {
     try { data = ((await import("@/data/gen/statement_holds.json")) as { default: StatementHolds }).default; } catch (e) { console.error("statement holds", e); }
-    const keys = [...new Set(Object.values(data?.s ?? {}).filter(([, k, key]) => (k === "r" || k === "e") && key).map(([, , key]) => key!))];
-    const store = kv(), now = Math.ceil((Date.now() + STATE_MARGIN_MS) / STATE_ROUND_MS) * STATE_ROUND_MS;
-    await Promise.all(keys.map(async (key) => {
-      let got: string | null;
-      try { got = store ? await store.get(STATEMENT_SEEN + key, { type: "text" }) : null; } catch { failed = true; seen.set(key, now); return; }
-      const at = Number(got);
-      if (got !== null && Number.isFinite(at) && at > 0) { seen.set(key, at); return; }
-      seen.set(key, now);
-      if (store) await store.put(STATEMENT_SEEN + key, String(now)).catch(() => { failed = true; });
-    }));
+    const held = Object.entries(data?.s ?? {}).filter(([id, [, k, key]]) => id.startsWith("mo-") && (k === "r" || k === "e") && key).map(([id, [, , key]]) => [id, key!] as [string, string]);
+    const db = (() => { try { return (cfEnv as unknown as { SUBMISSIONS?: D1 }).SUBMISSIONS ?? null; } catch { return null; } })();
+    const built = data ? Date.parse(data.built) : NaN;
+    if (db && Number.isFinite(built)) { // (with no hold too: it marks the released ones)
+      const starts = await holdEpisodes(db, held, built, Date.now()); // (throws on failure: nothing kept, nothing served from it)
+      for (const [id, key] of held) byKey.set(key, starts.get(id) ?? NaN);
+    }
   }
-  const map = statementHoldMap(data, from, (key, built) => seen.get(key) ?? built);
-  if (!failed) STATEMENT_HOLDS = { from, map };
+  const map = statementHoldMap(data, from, (key, built) => byKey.get(key) ?? built);
+  STATEMENT_HOLDS = { from, map };
   return map;
 };
 /** OMA_ESCROW_STORE_FROM (lib/ledgercore.ts escrowStoreFrom): NaN, off, unless the Worker sets an ISO date. */

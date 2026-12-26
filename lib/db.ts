@@ -1425,7 +1425,9 @@ async function profileMeanwhile(handle: string): Promise<Profile | null> {
   const table = await K.readEscrowHeld();
   // (OMA_STATEMENT_HOLD_FROM on: the statement hold too, which the table would carry)
   const { statementHoldsFromEnv } = await import("@/lib/holdsenv"), { statementHeld } = await import("@/lib/statementholdcore");
-  const stmt = table ? null : statementHeld(await statementHoldsFromEnv());
+  const holds = table ? null : await statementHoldsFromEnv().catch(() => undefined);
+  if (holds === undefined) return null; // (the holds unreadable now: no meanwhile profile)
+  const stmt = holds ? statementHeld(holds) : null;
   const step = (s: { problem_id: string; created_at: string }) => STEP_RE.test(s.problem_id) && Date.parse(s.created_at) >= ESCROW_FROM && !points.get(s.problem_id);
   const held = table ?? (stmt ? Object.assign((s: Parameters<typeof step>[0]) => stmt(s) || step(s), { why: stmt.why }) : step);
   const value = applyProfileSlice(p, handle, slice?.slice ?? { name: rows[0]?.handle ?? null, events: [], closures: [], rows: rows.map((s) => ({ pk: prKey(s.pr_url),
@@ -1468,7 +1470,9 @@ async function profileFromSlice(handle: string): Promise<{ value: Profile | null
   // false for any other id).
   // (OMA_STATEMENT_HOLD_FROM on: any proof may be held, so the table is always read then)
   const { statementHoldsFromEnv } = await import("@/lib/holdsenv");
-  const held = needsEscrow(p?.solutions) || hasCompensation(handle) || (await statementHoldsFromEnv()).size ? await K.readEscrowHeld() : noneHeld;
+  const holds = await statementHoldsFromEnv().catch(() => null);
+  if (!holds) return null; // (the holds unreadable now: the whole path decides)
+  const held = needsEscrow(p?.solutions) || hasCompensation(handle) || holds.size ? await K.readEscrowHeld() : noneHeld;
   if (!held) return null;
   const value = applyProfileSlice(p, handle, s.slice, held, compensationList()), asked = p !== null;
   // (PROFILE_SLICES_LATE) A late copy lacks the newest merges the database lacks too. It is what the pages since were made from, so

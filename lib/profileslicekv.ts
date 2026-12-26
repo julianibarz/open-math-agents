@@ -296,7 +296,10 @@ export async function readEscrowHeld(): Promise<World["held"] | null> {
   const [{ escrowStoreFromEnv, statementHoldsFromEnv }, { statementHeld }] = await Promise.all([import("@/lib/holdsenv"), import("@/lib/statementholdcore")]);
   const storeFrom = escrowStoreFromEnv();
   if (Number.isFinite(storeFrom) && t.v.some((r) => !String(r[0]).startsWith("@") && r.length !== 7)) return null;
-  ESCROW_HELD = { t: Date.now(), at: t.at, s: t.s, held: heldOr(heldFromTable(t.v, ESCROW_FROM, storeFrom), statementHeld(await statementHoldsFromEnv())) };
+  // (the holds unreadable now: no table, as without one; the caller falls back, nothing kept)
+  const holds = await statementHoldsFromEnv().catch(() => null);
+  if (!holds) return null;
+  ESCROW_HELD = { t: Date.now(), at: t.at, s: t.s, held: heldOr(heldFromTable(t.v, ESCROW_FROM, storeFrom), statementHeld(holds)) };
   return ESCROW_HELD.held;
 }
 /** When the table readEscrowHeld last gave was made. */

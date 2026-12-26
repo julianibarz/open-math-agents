@@ -127,7 +127,9 @@ export async function heldIn(ids: string[]): Promise<((s: Parameters<World["held
   // (either switch on: the light copy, made only with both off, is not read; a table made without OMA_ESCROW_STORE_FROM
   // is not used while it is on; this deploy's statement holds on top of the table's)
   const [{ escrowStoreFromEnv, statementHoldsFromEnv }, { statementHeld }] = await Promise.all([import("@/lib/holdsenv"), import("@/lib/statementholdcore")]);
-  const storeFrom = escrowStoreFromEnv(), stmt = statementHeld(await statementHoldsFromEnv());
+  const holds = await statementHoldsFromEnv().catch(() => null);
+  if (!holds) return null; // (unreadable now: as without a table)
+  const storeFrom = escrowStoreFromEnv(), stmt = statementHeld(holds);
   for (const key of Number.isFinite(storeFrom) || stmt ? [ESCROW] : [ESCROW, LIGHT_ESCROW]) {
     const t = await kv()?.get(key, { type: "text", cacheTtl: 60 });
     if (typeof t !== "string" || !t.endsWith("]}")) continue;
