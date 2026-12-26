@@ -13,3 +13,5 @@ single-batch-yield.patch v2 (git apply on main 9f99f6f60523; Neon r1 fixes): sin
 prereq-wait-hold.patch v3 (git apply on main 9eed3953e343; v2 + tests/prereqwait.test.mjs on test.yml's store-test list, F1): site claims leave out files deferred for a reduction not on main while the index does not show it; job var SITE_PREREQ_WAIT_HOLD=1, off by default; switch-on parked (F2/F3 open). sha256 934bc6dca55aa766cdda7778401515fdc33c7c8d6838a77bf4d50d1c6f909d97
 
 site-main-stale.patch (git apply on main 4f004ea5b175): a [site] claim whose fetch of main failed three times (GitHub 429) goes on with the checkout main at most SITE_MAIN_STALE_SECONDS old (own claim ref, else origin/main from the main-clone artifact); landing still fetches main. Var unset/0 = off. sha256 cc261a0c2dbfca62c913ff33a0294e6d85abfac76bf8a5a1cd59f619bb3ee0e2
+
+check-source-chain.patch (git apply on main 7ed0647f0678): check-source starts its next run itself 15 min after its start (workflow_dispatch), var CHECK_SOURCE_CHAIN=1, off by default; artifact retention 1 day. sha256 b529c58e089664480b4a192d9d5bee6886b13fcfb8d19071312b36f09234f195
