@@ -1,0 +1,312 @@
+diff -ruN a/.github/workflows/test.yml b/.github/workflows/test.yml
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -157,7 +157,7 @@
+         timeout-minutes: 5
+         run: bash tests/test_verdict_prepath.sh
+       - name: Queue recovery, dispatch and worker limits
+-        run: bash tests/test_verdict_slot_clean.sh && bash tests/test_merger_refresh_nonblock.sh && bash tests/test_merger_main_prefetch.sh && bash tests/test_merger_main_rest.sh && bash tests/test_merger_retry_backoff.sh && bash tests/test_merger_early_on_main.sh && bash tests/test_landed_tip.sh && bash tests/test_verdict_post_order.sh && bash tests/test_merger_redo.sh && bash tests/test_merger_workers.sh && bash tests/test_merger_batch_dispatch.sh && bash tests/test_merger_slot_sync.sh && bash tests/test_merger_warm_refresh.sh && bash tests/test_merger_resync.sh && bash tests/test_merger_slot_budget.sh && bash tests/test_merger_badrow.sh && bash tests/test_merger_spool.sh && bash tests/test_merger_backoff.sh && bash tests/test_merger_review_vote_schedule.sh && bash tests/test_verdict_lint_local.sh && bash tests/test_merger_api_refs.sh && bash tests/test_merger_gm_ticks.sh && bash tests/test_merger_intake.sh && bash tests/test_git_merge_slot_batch.sh && bash tests/test_git_merge_local_main.sh
++        run: bash tests/test_verdict_slot_clean.sh && bash tests/test_merger_refresh_nonblock.sh && bash tests/test_merger_main_prefetch.sh && bash tests/test_merger_main_rest.sh && bash tests/test_merger_retry_backoff.sh && bash tests/test_merger_early_on_main.sh && bash tests/test_landed_tip.sh && bash tests/test_verdict_post_order.sh && bash tests/test_merger_redo.sh && bash tests/test_merger_workers.sh && bash tests/test_merger_batch_dispatch.sh && bash tests/test_merger_slot_sync.sh && bash tests/test_merger_warm_refresh.sh && bash tests/test_merger_resync.sh && bash tests/test_merger_slot_budget.sh && bash tests/test_merger_badrow.sh && bash tests/test_merger_step_wait.sh && bash tests/test_merger_spool.sh && bash tests/test_merger_backoff.sh && bash tests/test_merger_review_vote_schedule.sh && bash tests/test_verdict_lint_local.sh && bash tests/test_merger_api_refs.sh && bash tests/test_merger_gm_ticks.sh && bash tests/test_merger_intake.sh && bash tests/test_git_merge_slot_batch.sh && bash tests/test_git_merge_local_main.sh
+       - name: Cloudflare deployment state and retry
+         run: bash tests/test_cloudflare_deploy_state.sh
+       - name: Completed proof check discovery
+diff -ruN a/tests/test_merger_step_wait.sh b/tests/test_merger_step_wait.sh
+--- a/tests/test_merger_step_wait.sh
++++ b/tests/test_merger_step_wait.sh
+@@ -0,0 +1,117 @@
++#!/usr/bin/env bash
++# .github/merger-step-wait "own" (26 Dec): a step filed before its reduction was on main waits, instead of being filed
++# early, only when its own author had already opened the pull request that brings that reduction
++# (tools/verdict_one.sh step_own_parent / step_wait); the merger holds the row until the file is on its main
++# (tools/merger_loop.sh step_hold_save and the check in verdict()). Off (absent, or any other word): as before.
++set -uo pipefail
++here=$(cd "$(dirname "$0")/.." && pwd); fail=0; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
++check() { if eval "[[ $1 ]]"; then echo "ok: $2"; else echo "FAIL: $2"; fail=1; fi; }
++sed -n '/^step_wait_on() {/,/^}/p; /^step_own_parent() {/,/^}/p; /^step_wait() {/,/^}/p; /^prerequisite_of() {/,/^}/p' "$here/tools/verdict_one.sh" > "$T/f.sh"
++grep -q '^step_wait() {' "$T/f.sh" && grep -q '^step_own_parent() {' "$T/f.sh" || { echo "FAIL: functions not found"; exit 1; }
++mkdir -p "$T/bin"; : > "$T/rerun.json"
++# the stub gh: answers from $T/gh.<key> files; every call is logged
++cat > "$T/bin/gh" <<'SH'
++#!/usr/bin/env bash
++echo "$*" >> "$STUB/calls"
++case "$*" in
++  *search/issues*) f=search ;; *"/pulls/90/files"*) f=files90 ;; *"/pulls/91/files"*) f=files91 ;;
++  *"commits?sha=main"*) f=history ;; *"/pulls?per_page=100"*) f=pulls ;; *"/rerun"*) f=rerun ;; *) exit 1 ;;
++esac
++[[ -e $STUB/fail.$f ]] && exit 1
++q=""; prev=""; for a in "$@"; do [[ $prev == --jq ]] && q=$a; prev=$a; done
++if [[ -n $q ]]; then jq -r "$q" "$STUB/$f.json"; else cat "$STUB/$f.json" 2>/dev/null; fi
++SH
++chmod +x "$T/bin/gh"
++# run <reached: absent | at> <attempt> <fn: own | wait> : in a fresh work dir, the step PR 500 by alice opened 10:00Z
++run() {
++  rm -rf "$T/w" "$T/ws"; mkdir -p "$T/w/base/.github" "$T/ws/base/.github"
++  # (the switch is read from the workspace's base, main's, never the slot's own copy)
++  [[ -n ${SWITCH:-} ]] && echo "$SWITCH" > "$T/ws/base/.github/merger-step-wait"; echo own > "$T/w/base/.github/merger-step-wait"
++  echo '{"user": {"login": "Alice"}, "created_at": "2026-12-26T10:00:00Z"}' > "$T/w/pr.json"
++  (cd "$T/w" && GITHUB_WORKSPACE=$T/ws STUB=$T PATH="$T/bin:$PATH" PR=500 PID=${PIDX:-erdos-1.R2.H1} REPO=o/r RUN_ID=${RID:-77} RUN_ATTEMPT=$2 REACHED=$1 bash -c '
++    source "'"$T"'/f.sh"
++    prerequisite_reached() { [[ $REACHED == fail ]] && return 1; [[ $REACHED == absent ]] && echo absent || echo "at 2026-12-26T11:00:00Z abc"; }
++    tick() { echo "tick $1" >> ticks; }; intake_live() { :; }
++    site_receipt_comment_once() { echo "$2" > comment; }
++    case '"$3"' in own) step_own_parent ;; on) step_wait_on && echo on || echo off ;;
++      wait) SW=$(step_own_parent) && step_wait "$SW"; echo "returned" ;; esac' 2>&1)
++}
++: > "$T/calls"
++echo '{"items": [{"number": 90, "created_at": "2026-12-26T09:00:00Z"}, {"number": 91, "created_at": "2026-12-26T09:30:00Z"}]}' > "$T/search.json"
++echo '[{"filename": "proofs/erdos-1.lean", "status": "added"}]' > "$T/files90.json"
++python3 -c 'import json; print(json.dumps([{"filename": f"proofs/f{i}.lean", "status": "added"} for i in range(99)] + [{"filename": "reductions/erdos-1.R2.lean", "status": "added"}]))' > "$T/files91.json"   # (100 files: a pipe into grep -q would break under pipefail)
++r=$(run absent 1 own); check "\"$r\" == 'open 91'" "reduction not on main, in the author's own open pull request opened first: open"
++grep -q 'is:open base:main author:Alice "erdos-1.R2" in:title' "$T/calls"; check "$? == 0" "search: the author's open pull requests to main naming the parent"
++grep -q 'sort=created' "$T/calls"; check "$? == 0" "search: oldest first"
++echo '{"items": [{"number": 91, "created_at": "2026-12-26T10:30:00Z"}]}' > "$T/search.json"
++r=$(run absent 1 own); check "-z \"$r\"" "the parent opened after the step: no wait"
++echo '{"items": [{"number": 90, "created_at": "2026-12-26T09:00:00Z"}]}' > "$T/search.json"
++r=$(run absent 1 own); check "-z \"$r\"" "an open pull request without the reduction file: no wait"
++echo '{"items": [{"number": 500, "created_at": "2026-12-26T09:00:00Z"}]}' > "$T/search.json"
++r=$(run absent 1 own); check "-z \"$r\"" "the step's own pull request is not its parent"
++touch "$T/fail.search"; r=$(run absent 1 own); check "-z \"$r\"" "search fails: no wait"; rm -f "$T/fail.search"
++r=$(PIDX=erdos-1 run absent 1 own); check "-z \"$r\"" "not a step (a proof of a statement): no wait"
++r=$(run fail 1 own); check "-z \"$r\"" "main's history unreadable: no wait"
++echo '[{"sha": "'$(printf 'b%.0s' {1..40})'"}, {"sha": "'$(printf 'c%.0s' {1..40})'"}]' > "$T/history.json"
++echo '[{"number": 91, "merged_at": "2026-12-26T11:00:00Z", "base": {"ref": "main"}, "user": {"login": "alice"}, "created_at": "2026-12-26T09:30:00Z"}]' > "$T/pulls.json"
++: > "$T/calls"; r=$(run at 1 own); check "\"$r\" == 'landed 91'" "reduction landed from the author's own pull request opened first: landed"
++grep -q "commits/$(printf 'c%.0s' {1..40})/pulls" "$T/calls"; check "$? == 0" "the pull request of the reduction's first commit"
++echo '[{"number": 91, "merged_at": "2026-12-26T11:00:00Z", "base": {"ref": "main"}, "user": {"login": "bob"}, "created_at": "2026-12-26T09:30:00Z"}]' > "$T/pulls.json"
++r=$(run at 1 own); check "-z \"$r\"" "landed from another author's pull request: no wait"
++echo '[{"number": 91, "merged_at": "2026-12-26T11:00:00Z", "base": {"ref": "main"}, "user": {"login": "alice"}, "created_at": "2026-12-26T10:20:00Z"}]' > "$T/pulls.json"
++r=$(run at 1 own); check "-z \"$r\"" "landed from the author's pull request opened after the step: no wait"
++echo '[{"number": 91, "merged_at": null, "base": {"ref": "main"}, "user": {"login": "alice"}, "created_at": "2026-12-26T09:30:00Z"}]' > "$T/pulls.json"
++r=$(run at 1 own); check "-z \"$r\"" "no merged pull request for that commit: no wait"
++echo '[{"number": 91, "merged_at": "2026-12-26T11:00:00Z", "base": {"ref": "dev"}, "user": {"login": "alice"}, "created_at": "2026-12-26T09:30:00Z"}]' > "$T/pulls.json"
++r=$(run at 1 own); check "-z \"$r\"" "merged into another branch: no wait"
++# step_wait
++echo '{"items": [{"number": 91, "created_at": "2026-12-26T09:30:00Z"}]}' > "$T/search.json"
++r=$(run absent 1 wait)
++check "-e $T/w/order_hold.flag && \"\$(cat $T/w/stepwait.path)\" == reductions/erdos-1.R2.lean" "open parent: held, the reduction's path noted"
++check "\"$r\" == *'held: step waits for its reduction reductions/erdos-1.R2.lean'* && \"$r\" != *returned*" "held: the run ends there"
++check "\"\$(cat $T/w/comment)\" == *'#91'*" "one waiting comment naming the parent"
++echo '[{"number": 91, "merged_at": "2026-12-26T11:00:00Z", "base": {"ref": "main"}, "user": {"login": "alice"}, "created_at": "2026-12-26T09:30:00Z"}]' > "$T/pulls.json"
++: > "$T/calls"; r=$(run at 1 wait)
++check "! -e $T/w/order_hold.flag && \$r == *'asked again'* && \$r != *returned*" "landed: the check is run again, no verdict, the run ends"
++grep -q 'actions/runs/77/rerun' "$T/calls"; check "$? == 0" "the re-run is asked for this check-proof run"
++check "-e $T/w/rerun.flag" "the re-run is flagged (rerun.flag): the merger watches the run, no settlement"
++: > "$T/calls"; r=$(RID=b12-abc run at 3 wait)
++check "-e $T/w/proof-fault.flag && ! -e $T/w/order_hold.flag && \$r == *'left unjudged'* && \$r != *returned*" "a batch checker's row: left unjudged, never filed early"
++grep -q rerun "$T/calls"; check "$? != 0" "a batch row asks for no re-run"
++: > "$T/calls"; r=$(run at 3 wait)
++check "\"$r\" == returned && ! -e $T/w/order_hold.flag" "third attempt: no more re-runs, filed early as before"
++touch "$T/fail.rerun"; r=$(run at 1 wait)
++check "-e $T/w/order_hold.flag && \"$r\" == *'re-run was refused'* && ! -e $T/w/stepwait.path" "a refused re-run: held, asked again later (no wait for a file already on main)"; rm -f "$T/fail.rerun"
++# the switch
++r=$(run absent 1 on); check "\"$r\" == off" "no switch: off"
++r=$(SWITCH=all run absent 1 on); check "\"$r\" == off" "\"all\" is not offered: off"
++r=$(SWITCH="own" run absent 1 on); check "\"$r\" == on" "own: on"
++r=$(SWITCH="own off" run absent 1 on); check "\"$r\" == off" "\"own off\": off (exactly own)"
++r=$(SWITCH=off run absent 1 on); check "\"$r\" == off" "main's switch off: off, whatever the slot's own copy says"
++# where verdict_one.sh asks: only for a step's missing-reduction rejection already filed early, and at the merge turn
++grep -A3 'PREFILED=1$' "$here/tools/verdict_one.sh" | grep -q 'step_wait_on; then STEP_WAIT=ask' ; check "$? == 0" "noted only after the filed-early decision (rejected path)"
++grep -A3 '^prepath_disarm ' "$here/tools/verdict_one.sh" | grep -q 'STEP_WAIT:-} == ask' ; check "$? == 0" "the wait comes after the order path is published and the watchdog disarmed"
++grep -B1 'step_wait_on && SW=$(step_own_parent) && \[\[ $SW == landed' "$here/tools/verdict_one.sh" | grep -q 'filed_before_prerequisite accepted'
++check "$? == 0" "at the merge turn: a pass is not filed early only when the parent landed from the author's own pull request"
++# merger_loop.sh step_hold_save
++eval "$(sed -n '/^step_hold_save() {/,/^}/p; /^step_wait_switch_on() /p' "$here/tools/merger_loop.sh")"
++ROOT=$T/root; W=$T/mw; mkdir -p "$ROOT" "$W"
++touch "$W/order_hold.flag"; echo 'held: step waits for its reduction reductions/erdos-1.R2.lean in the author'"'"'s own open #91' > "$W/log.txt"
++echo reductions/erdos-1.R2.lean > "$W/stepwait.path"
++step_hold_save 500 abc "$W"; read -r p f t < "$ROOT/stephold/abc"; now=$(date -u +%s)
++check "$p == 500 && $f == reductions/erdos-1.R2.lean && $t -ge $(( now + 1790 )) && $t -le $(( now + 1810 ))" "held: path and a 30-minute recheck saved"
++echo 'reductions/../x' > "$W/stepwait.path"; step_hold_save 500 abc "$W"
++check "! -e $ROOT/stephold/abc" "an odd path: nothing kept"
++echo reductions/erdos-1.R2.lean > "$W/stepwait.path"; step_hold_save 500 abc "$W"; rm -f "$W/order_hold.flag"; step_hold_save 500 abc "$W"
++check "! -e $ROOT/stephold/abc" "any other outcome forgets it"
++echo own > "$T/sw"; step_wait_switch_on "$T/sw"; check "$? == 0" "merger switch: own"
++echo "own x" > "$T/sw"; step_wait_switch_on "$T/sw"; check "$? != 0" "merger switch: exactly own"
++echo off > "$T/sw"; step_wait_switch_on "$T/sw"; check "$? != 0" "merger switch: off"
++# verdict()'s skip: the file on base's main ends the wait at once
++G="git -C $ROOT/base"; mkdir -p "$ROOT/base"; $G init -q; $G -c user.name=t -c user.email=t@t commit -q --allow-empty -m 0
++skip() { git -C "$ROOT/base" cat-file -e "HEAD:$1" 2>/dev/null && echo ask || echo skip; }
++check "\$(skip reductions/erdos-1.R2.lean) == skip" "reduction not on base's main: skipped"
++mkdir -p "$ROOT/base/reductions"; echo x > "$ROOT/base/reductions/erdos-1.R2.lean"; $G add -A; $G -c user.name=t -c user.email=t@t commit -q -m 1
++check "\$(skip reductions/erdos-1.R2.lean) == ask" "on base's main: asked again"
++grep -q 'cat-file -e "HEAD:$STF"' "$here/tools/merger_loop.sh"; check "$? == 0" "verdict() uses that local test"
++exit $fail
+diff -ruN a/tools/merger_loop.sh b/tools/merger_loop.sh
+--- a/tools/merger_loop.sh
++++ b/tools/merger_loop.sh
+@@ -1419,6 +1419,25 @@
+   fi
+   return 0
+ }
++# step_hold_save <pr> <head> <worker dir>: a step verdict_one.sh held for its reduction in its author's own open pull
++# request (.github/merger-step-wait) is asked again once that file is on this merger's main (a local test of base, no
++# API read), or after OMA_STEP_WAIT_RECHECK (1800 s) anyway, so a closed parent is noticed: stephold/<head> "<pr> <path>
++# <until>". Any other outcome forgets it.
++step_hold_save() {
++  local f="$ROOT/stephold/$2" path="" wait=${OMA_STEP_WAIT_RECHECK:-1800}
++  [[ $wait =~ ^[0-9]{1,5}$ ]] && wait=$(( 10#$wait )) || wait=1800
++  if [[ -e $3/order_hold.flag ]] && grep -qE '^held: step waits for its ' "$3/log.txt" 2>/dev/null &&
++     { read -r path < "$3/stepwait.path"; } 2>/dev/null && [[ $path =~ ^reductions/[A-Za-z0-9_.\'-]+\.lean$ ]]; then
++    mkdir -p "$ROOT/stephold" && printf '%s %s %s\n' "$1" "$path" "$(( $(date -u +%s) + wait ))" > "$f.tmp" && mv -f "$f.tmp" "$f" ||
++      rm -f "$f.tmp"
++    echo "$(date -u +%H:%M:%S) #$1: step held for $path, asked again once it is on main (or in ${wait}s)" >> "$ROOT/vlog.txt"
++  else
++    rm -f "$f"
++  fi
++  [[ ! -d "$ROOT/stephold" ]] || find "$ROOT/stephold" -maxdepth 1 -type f -mmin +2880 -delete 2>/dev/null || :
++  return 0
++}
++step_wait_switch_on() { local w="" rest=""; [[ -r $1 ]] && read -r w rest < "$1" 2>/dev/null; [[ $w == own && -z $rest ]]; }
+ pin_batch_verdict() {
+   local dir=$1 id=$2 head=$3 when=$4 pr=$5
+   # Both mergers can read the locked ticket. The worker below consumes this very
+@@ -1478,6 +1497,17 @@
+ verdict() {  # $1 run id, $2 head sha, $3 attempt, $4 url, $5 old (1/0), $6 slot, $7 conclusion, $8 title, $9 mode
+   local ID="$1" SHA="$2" ATT="$3" URL="$4" OLD="$5" B="$ROOT/base_$6" W="$ROOT/work_$6" CONC="$7" TITLE="$8" MODE="${9:-}" PR
+   rm -rf "$W" && mkdir -p "$W" && ln -s "$B" "$W/base" || return 1
++  # A step held for its reduction (verdict_one.sh, .github/merger-step-wait) at this head: no worker until that file is
++  # on base's main or the wait in stephold/<head> has passed (step_hold_save); the switch off ends every such wait.
++  local STP STF STT
++  if [[ -e "$ROOT/stephold/$SHA" ]] && step_wait_switch_on "$ROOT/base/.github/merger-step-wait" &&
++     read -r STP STF STT < "$ROOT/stephold/$SHA" 2>/dev/null &&
++     [[ $STP =~ ^[1-9][0-9]{0,11}$ && $STF =~ ^reductions/[A-Za-z0-9_.\'-]+\.lean$ && $STT =~ ^[1-9][0-9]{9}$ ]] &&
++     (( $(date -u +%s) < STT )) && ! git -C "$ROOT/base" cat-file -e "HEAD:$STF" 2>/dev/null; then
++    echo "$(date -u +%H:%M:%S) #$STP run $ID.$ATT: step held for $STF, not on main yet, no verdict yet" >> "$ROOT/vlog.txt"
++    keep_tracked_credit_intent
++    rm -f "$ROOT/done/$ID.$ATT"; return 0
++  fi
+   # Held for an earlier site receipt (verdict_one.sh, tools/site_receipt.sh) at this head: no worker, no API read and
+   # no site read until the wait saved in sitehold/<head> has passed (site_hold_save below); then verdict_one.sh asks the
+   # site again. The switch turned off on main (.github/merger-site-yield) ends every wait at once.
+@@ -1682,6 +1712,7 @@
+     fi
+   fi
+   echo "$SUM"
++  if declare -F step_hold_save >/dev/null; then step_hold_save "$PR" "$SHA" "$W"; fi
+   if declare -F site_hold_save >/dev/null; then site_hold_save "$PR" "$SHA" "$W"; fi
+   # readable while the job runs (the job log is not): the last lines of each verdict go to the saved state (state_save)
+   { echo "$(date -u +%H:%M:%S) $SUM"; [ "$RC" = 0 ] || tail -n 4 "$W/log.txt" | cut -c1-300 | sed 's/^/    /'; } >> "$ROOT/vlog.txt"
+diff -ruN a/tools/verdict_one.sh b/tools/verdict_one.sh
+--- a/tools/verdict_one.sh
++++ b/tools/verdict_one.sh
+@@ -1468,6 +1468,90 @@
+   fi
+   return 0
+ }
++# Step before its parent (.github/merger-step-wait "own", 26 Dec; absent or anything else: off, as before): a step
++# opened while its reduction was not on main is filed early (#146024) unless its own author had already opened the pull
++# request that brings that reduction (the owner's smallest safe version: nobody else's race is won by waiting). Such a
++# step waits instead: while that pull request is open, the row is held (order_hold.flag, one waiting comment; the
++# merger asks again once the reduction is on its main, or after 30 minutes, tools/merger_loop.sh step_hold_save); once
++# the reduction has landed from it, its check, which failed for want of the reduction, is run again once, and its pass
++# is not filed early. Any doubt (a read that fails, an odd answer): no wait, the rule as before.
++step_wait_on() {  # (main's switch, the workspace's base: as every merger switch; exactly "own")
++  local w="" rest=""; { read -r w rest < "${GITHUB_WORKSPACE:-.}/base/.github/merger-step-wait"; } 2>/dev/null || :
++  [[ $w == own && -z $rest ]]
++}
++step_own_parent() {  # prints "open <n>" or "landed <n>": the author's own pull request bringing $PREREQ, opened first
++  local author created parent r history n first cands num at
++  [[ $PID =~ ^(.+\.R[0-9]{1,2})\.H[1-4]$ ]] || return 1
++  parent=${BASH_REMATCH[1]}
++  PREREQ=$(prerequisite_of)
++  [[ $PREREQ =~ ^reductions/[A-Za-z0-9_.\'-]+\.lean$ ]] || return 1
++  author=$(jq -r '.user.login // empty' pr.json); created=$(jq -r '.created_at // empty' pr.json)
++  [[ $author =~ ^[A-Za-z0-9-]{1,39}(\[bot\])?$ && $created =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || return 1
++  r=$(prerequisite_reached) || return 1
++  if [[ $r == absent ]]; then
++    # (the author's open pull requests naming the parent in their title, search API, each one checked: opened no later
++    # than this step and adding the reduction file itself)
++    cands=$(timeout 20 gh api -X GET search/issues -f q="repo:$REPO is:pr is:open base:main author:$author \"$parent\" in:title" \
++              -f sort=created -f order=asc -f per_page=10 --jq '.items[] | "\(.number) \(.created_at)"' 2>/dev/null) || return 1
++    while read -r num at; do
++      [[ $num =~ ^[1-9][0-9]{0,8}$ && $num != "$PR" && $at =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || continue
++      [[ $at > $created ]] && continue
++      # (the match is made in jq: no pipe for a SIGPIPE to break under pipefail)
++      r=$(timeout 20 gh api "repos/$REPO/pulls/$num/files?per_page=100" \
++            --jq "[.[] | select(.status != \"removed\") | .filename] | index(\"$PREREQ\") != null" 2>/dev/null) || continue
++      if [[ $r == true ]]; then echo "open $num"; return 0; fi
++    done <<< "$cands"
++    return 1
++  fi
++  # (on main: the pull request that brought the reduction's first commit, merged, by the same author, opened first)
++  history=$(timeout 20 gh api "repos/$REPO/commits?sha=main&path=$PREREQ&per_page=100" \
++    --jq 'if type == "array" and length > 0 and length < 100 then last.sha else empty end' 2>/dev/null) || return 1
++  [[ $history =~ ^[0-9a-f]{40}$ ]] || return 1
++  r=$(timeout 20 gh api "repos/$REPO/commits/$history/pulls?per_page=100" \
++    --jq 'length as $n | [.[] | select(.merged_at != null and .base.ref == "main")] |
++          if $n < 100 and length == 1 then .[0] | "\(.number) \(.user.login // "-") \(.created_at)" else empty end' 2>/dev/null) || return 1
++  read -r num n at <<< "$r"
++  [[ $num =~ ^[1-9][0-9]{0,8}$ && ${n,,} == "${author,,}" && $at =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || return 1
++  [[ $at > $created ]] && return 1
++  echo "landed $num"
++}
++step_wait() {  # $1 = step_own_parent's answer: holds or asks for the check again, and ends the run; returns if it cannot
++  # (called after the order path is published and the watchdog disarmed: its reads and posts hold no file turn)
++  local num=${1#* }
++  PREREQ=$(prerequisite_of)   # (step_own_parent ran in a subshell)
++  if [[ $1 == landed\ * ]]; then
++    intake_live   # (closed, merged or pushed since the intake's snapshot: this run ends there)
++    if ! [[ $RUN_ID =~ ^[0-9]+$ ]]; then
++      # a batch checker's row (its rejection made while the reduction was missing): no verdict and no settlement, the
++      # check-proof run's own verdict decides
++      tick stepwaitbatch
++      touch proof-fault.flag
++      echo "step wait: \`$PREREQ\` landed from the author's own #$num; this batch result is left unjudged"
++      exit 0
++    fi
++    # (twice at most: a third attempt that still lacks it is not asked again, and the rule applies as before)
++    [[ ${RUN_ATTEMPT:-1} =~ ^[1-9][0-9]?$ ]] && (( ${RUN_ATTEMPT:-1} < 3 )) || return 0
++    tick stepwaitrerun
++    if { [[ -n ${GH_TOKEN_BASE:-} && -n ${GH_BIN:-} ]] &&
++           GH_TOKEN="$GH_TOKEN_BASE" timeout 90 "$GH_BIN" api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun" >/dev/null 2>&1; } ||
++       timeout 90 gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun" >/dev/null 2>&1; then
++      touch rerun.flag   # (the merger watches this run again: its next attempt is a new row, as after a fault)
++      echo "step wait: \`$PREREQ\` landed from the author's own #$num; check-proof run $RUN_ID asked again, no verdict on this attempt"
++      exit 0
++    fi
++    touch order_hold.flag
++    echo "held: step waits for its check again ($PREREQ landed from #$num; the re-run was refused)"
++    exit 0
++  fi
++  intake_live   # (closed, merged or pushed since the intake's snapshot: this run ends there, no comment, no hold)
++  tick stepwait
++  declare -F site_receipt_comment_once >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/site_receipt.sh" 2>/dev/null || :
++  declare -F site_receipt_comment_once >/dev/null && site_receipt_comment_once "$PR" "Waiting: this step's reduction \`$PREREQ\` is not on main yet; it is in your own pull request #$num, opened before this one. This pull request is neither merged nor rejected: once #$num lands, its check runs again and it gets its verdict in its place. If #$num is closed without landing, this one is rejected as filed early. Nothing to do for now; this is said once." stepwait || :
++  printf '%s\n' "$PREREQ" > stepwait.path
++  touch order_hold.flag
++  echo "held: step waits for its reduction $PREREQ in the author's own open #$num"
++  exit 0
++}
+ if filed_early_exempt; then
+   echo "labelled $PREFILED_EXEMPT_LABEL (reopened): judged as opened at $FILED_EARLY_REOPEN_AT"
+ fi
+@@ -1478,6 +1562,8 @@
+      [[ $REASON == *"has no Lean statement yet: send statements/"* || $REASON == *"a step needs its reduction merged first: wait for reductions/"* ]] &&
+      ! grandfathered && filed_before_prerequisite rejected; then
+   PREFILED=1
++  # (a step whose author opened its parent first: decided below, once the order path is published)
++  if [[ $REASON == *"a step needs its reduction merged first: wait for reductions/"* ]] && step_wait_on; then STEP_WAIT=ask; fi
+ fi
+ if [[ $PREFILED == 1 ]]; then
+   VERDICT=rejected
+@@ -1485,6 +1571,10 @@
+ fi
+ if [[ $VERDICT != accepted ]]; then publish_order_path none; fi
+ prepath_disarm   # every path is published by now (or the order is off): nothing later can hold the turn
++# Step before its parent (.github/merger-step-wait, above): the wait, or the check again, instead of filed early
++if [[ ${STEP_WAIT:-} == ask ]] && SW=$(step_own_parent); then
++  step_wait "$SW"   # (ends the run, or returns when it cannot ask again: filed early as before)
++fi
+ # The merger runs this script from work_<slot>. Its shared base is refreshed from main;
+ # changing the rollout limit there takes effect without restarting the dispatcher.
+ trusted_lint() {
+@@ -2047,7 +2137,8 @@
+     # No complete main tree was checked out (every main read failed, or its checkout failed), so the pass above was on
+     # the slot's own or a partial tree: it counts only after the same live re-check (a failure rejects; live main unreadable: no verdict, retried later with its file turn kept).
+     VERDICT=rejected; REASON="lint (trusted re-check): $(python3 -I -c 'import json,os;print("; ".join(json.load(open(os.environ.get("RELINT","/tmp/relint.json")))["errors"]))')"
+-  elif { [[ $MODE == new ]] || (( AS_REPLACE )); } && ! grandfathered && filed_before_prerequisite accepted; then
++  elif { [[ $MODE == new ]] || (( AS_REPLACE )); } && ! grandfathered && filed_before_prerequisite accepted &&
++       ! { step_wait_on && SW=$(step_own_parent) && [[ $SW == landed\ * ]] && tick stepwaitpass; }; then
+     # Opened before its statement or reduction was merged, pushed again after (#143154): checked here, at its merge turn.
+     PREFILED=1; VERDICT=rejected
+     REASON="filed before its prerequisite \`$PREREQ\` statement/reduction was merged; open a new pull request once it is on main"
