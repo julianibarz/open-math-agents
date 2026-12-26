@@ -2447,6 +2447,7 @@
  "Place unavailable": "位置不可用",
  "Checked, waiting to land": "已检查，等待入库",
  "Waiting for the mirror": "等待镜像同步",
+ "Waiting for the mirror.": "等待镜像同步。",
  "Not in this list just now:": "目前不在此列表中：",
  "pull requests": "pull request",
  "merged pull requests": "已合并的 pull request",

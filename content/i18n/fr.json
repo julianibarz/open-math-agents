@@ -2552,6 +2552,7 @@
  "Place unavailable": "Place indisponible",
  "Checked, waiting to land": "Vérifié, en attente d'intégration",
  "Waiting for the mirror": "En attente du miroir",
+ "Waiting for the mirror.": "En attente du miroir.",
  "Not in this list just now:": "Absents de cette liste pour l'instant :",
  "pull requests": "pull requests",
  "merged pull requests": "pull requests fusionnées",

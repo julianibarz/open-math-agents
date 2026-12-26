@@ -390,14 +390,16 @@ skip_note() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${SKIP_ID[$1]}" "$3" >> "$BC/
 # of the queue are read once per run, never once per round.
 declare -A BODY_REPORTED=()
 PARKED_COUNT=0
-CREDIT_FINAL=1
+CREDIT_FINAL=0
 # a row whose credit waits for this mirror (final credit): credited == "0", or absent with CREDIT_FINAL == 1; every
-# other row was credited at acceptance and goes through main's steps (identical bytes on main: already landed)
-provisional() { [[ ${CREDITED[$1]:-} == 0 || ( -z ${CREDITED[$1]:-} && ${CREDIT_FINAL:-1} == 1 ) ]]; }
+# other row was credited at acceptance and goes through main's steps (identical bytes on main: already landed).
+# A site that says nothing of creditFinal is one without final credit (main's behaviour): 0. A row without its own
+# credited flag takes its own page's creditFinal (read_rows), so a switch between two pages changes no earlier row.
+provisional() { [[ ${CREDITED[$1]:-} == 0 || ( -z ${CREDITED[$1]:-} && ${CREDIT_FINAL:-0} == 1 ) ]]; }
 at_acceptance_on_main() { ! provisional "$1" && [[ ${MB[${PATHS[$1]}]:-} == "${BLOB[$1]}" ]]; }
 read_rows() {
   local after=$CURSOR start=$CURSOR got=0 bytes=0 ans page np n k b lim rc ended=0 cut=0 pk cf_flag blocked bseq bacc bkey bans btries bparked breason
-  CREDIT_FINAL=1
+  CREDIT_FINAL=0
   : > "$BC/mirror.rows"
   while (( got < MAX && bytes < BYTES )); do
     lim=$(( MAX - got < PAGE ? MAX - got : PAGE ))
@@ -406,8 +408,8 @@ read_rows() {
     if (( rc )); then (( got )) && { cut=1; break; }; log "the site's mirror_pending failed: nothing mirrored"; return 1; fi
     pk=$(jq -r '(.parked // .stats.parked // empty) | numbers | floor | select(. >= 0)' <<< "$ans" 2>/dev/null) || pk=""
     [[ -z $pk ]] || PARKED_COUNT=$pk
-    cf_flag=$(jq -r 'if .creditFinal == false then "0" elif .creditFinal == true then "1" else empty end' <<< "$ans" 2>/dev/null) || cf_flag=""
-    [[ -z $cf_flag ]] || CREDIT_FINAL=$cf_flag
+    cf_flag=$(jq -r 'if .creditFinal == true then "1" else "0" end' <<< "$ans" 2>/dev/null) || cf_flag=0
+    CREDIT_FINAL=$cf_flag
     np=$(jq '.files | if type == "array" then length else 0 end' <<< "$ans" 2>/dev/null) || np=0
     [[ $np =~ ^[0-9]+$ ]] || np=0
     if (( np == 0 )); then
@@ -466,7 +468,7 @@ read_rows() {
     # (the byte cap reached at the first row of a page after the first: nothing of the page taken; the cursor stays
     # past the last row read, never back to 0)
     if (( n == 0 )) && jq -e '.stop' <<< "$page" > /dev/null; then log "the round's byte cap ($(( BYTES / 1048576 )) MB) reached at $got rows"; break; fi
-    jq -c '.out[]' <<< "$page" >> "$BC/mirror.rows"
+    jq -c --argjson cf "$cf_flag" '.out[] | if (.credited | type) == "boolean" then . else . + {credited: ($cf != 1)} end' <<< "$page" >> "$BC/mirror.rows"
     got=$(( got + n )); bytes=$(( bytes + b ))
     k=$(jq '[.out[] | try .seq catch null | numbers | floor] | max // 0' <<< "$page")
     # (a site whose seqs do not move forward: the end, never a loop)
@@ -686,7 +688,7 @@ receipt_holds() {
         "$BC/mirror.already-proved.jsonl") || return 1
       if [[ -n $saved ]]; then reason=$saved; retry=retry; fi
     fi
-    if [[ -z $reason ]] && ! [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]] && [[ -s $BC/mirror.skip ]] && declare -F skip_reason >/dev/null; then
+    if [[ -z $reason ]] && ! [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-0} == 1 ) ]] && [[ -s $BC/mirror.skip ]] && declare -F skip_reason >/dev/null; then
       skip_r=$(skip_reason "${SEQ[$i]}" "${BLOB[$i]}")
       if [[ $skip_r == mirror_conflict || $skip_r == mirror_conflict_pr_merged ]]; then
         HELD+=("$i")
@@ -696,7 +698,7 @@ receipt_holds() {
     fi
     [[ -n $reason ]] || continue
     HELD+=("$i")
-    if ! [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]] && [[ $reason == receipt_mismatch || $reason == mirror_conflict || $reason == mirror_conflict_pr_merged || $reason == pending_conflict ]]; then
+    if ! [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-0} == 1 ) ]] && [[ $reason == receipt_mismatch || $reason == mirror_conflict || $reason == mirror_conflict_pr_merged || $reason == pending_conflict ]]; then
       log "receipt ${SEQ[$i]} (${PATHS[$i]}): $reason: left pending"
       continue
     fi
@@ -816,7 +818,7 @@ plan_on_live() {
     r=$(skip_reason "${SEQ[$i]}" "${BLOB[$i]}")
     if [[ -n $r ]]; then HELD+=("$i"); continue; fi
     if [[ -n ${bypath[${PATHS[$i]}]+x} ]]; then
-      if [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]] && [[ -z ${RECOVERY_UNKNOWN[$i]:-} ]]; then skip_note "${SEQ[$i]}" "${BLOB[$i]}" pending_conflict; fi
+      if [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-0} == 1 ) ]] && [[ -z ${RECOVERY_UNKNOWN[$i]:-} ]]; then skip_note "${SEQ[$i]}" "${BLOB[$i]}" pending_conflict; fi
       HELD+=("$i"); continue
     fi
     bypath[${PATHS[$i]}]=$i
@@ -909,7 +911,7 @@ recheck_on_live() {
   while IFS=$'\t' read -r i winner; do
     HELD+=("$i")
     if [[ ${PATHS[$i]} == "${PATHS[$winner]}" ]]; then
-      if [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]]; then
+      if [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-0} == 1 ) ]]; then
         if [[ -z ${RECOVERY_UNKNOWN[$i]:-} ]]; then
           skip_note "${SEQ[$i]}" "${BLOB[$i]}" pending_conflict
           log "receipt ${SEQ[$i]} (${PATHS[$i]}): duplicate pending path: returning to the queue without credit"
@@ -1565,7 +1567,7 @@ mirror() {
     if (( ${#CONFLICT[@]} )); then
       local c_requeue=0 c_hold=0 action_msg
       for i in "${CONFLICT[@]}"; do
-        if [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]]; then action_msg="returning to the queue"; c_requeue=$(( c_requeue + 1 ))
+        if [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-0} == 1 ) ]]; then action_msg="returning to the queue"; c_requeue=$(( c_requeue + 1 ))
         else action_msg="left pending"; c_hold=$(( c_hold + 1 )); fi
         conflict_origin "${PATHS[$i]}"; kind=${ORIGIN_R%%$'\t'*}; r=${ORIGIN_R#*$'\t'}
         if [[ $kind == pr ]]; then
@@ -1596,7 +1598,7 @@ mirror() {
     (( ! KILL_STOP )) || return 4
     (( ! REPORT_FAILED )) || { log "a report failed: nothing more pushed in this call"; return 0; }
     for i in "${CONFLICT[@]}" "${HELD[@]}"; do
-      [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-1} == 1 ) ]] || continue
+      [[ ${CREDITED[$i]:-} == 0 || ( -z ${CREDITED[$i]:-} && ${CREDIT_FINAL:-0} == 1 ) ]] || continue
       [[ -z ${RECOVERY_UNKNOWN[$i]:-} && -z ${REQUEUED[$i]:-} ]] || continue
       r=$(skip_reason "${SEQ[$i]}" "${BLOB[$i]}")
       # Inconclusive holds have no skip entry and remain pending.
