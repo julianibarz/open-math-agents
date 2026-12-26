@@ -124,6 +124,8 @@ async function post(req: Request) {
         && (!ae?.acceptCreditAtAcceptance?.() || rec.landedSha === acceptance.mirrorSha));
       const gate = acceptedCreditGate(rec.state, live, acceptance, b.mergeSha, creditFinal);
       if (!gate.ok) return json({ error: gate.error, hint: "report the landing to /api/queue first" }, 409);
+      // A legacy mirror stamp alone is neither a score time nor confirmation of payment.
+      if (!rec.landedAt) return json({ error: "not_landed", hint: "report the landing to /api/queue first" }, 409);
       acceptedAt = true;
     } else if (rec.state !== "landed" || rec.landedSha !== b.mergeSha) return json({ error: "not_landed", hint: "report the landing to /api/queue first" }, 409);
     pr = receiptAsPr(acceptedAt ? { ...rec, landedSha: b.mergeSha } : rec, SITE, !(acceptedAt && creditFinal) && b.status === "modified" ? "modified" : "added");

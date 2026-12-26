@@ -429,7 +429,7 @@ async function post(req: Request) {
         if (!mergedAt || !acceptances.every(x => Number.isFinite(Date.parse(x.acceptedAt)) && Date.parse(x.acceptedAt) <= Date.parse(mergedAt))) {
           return json({ error: "bad_request", hint: "mergedAt: mirror commit's ISO timestamp, not in the future or before acceptedAt" }, 400);
         }
-        updated = await store.mirrored(acceptances, b.mirror_sha, now, mergedAt);
+        updated = await store.mirrored(acceptances, b.mirror_sha, now, b.mergedAt === undefined ? undefined : mergedAt);
       }
       const lag = b.lagSeconds && typeof b.lagSeconds === "object" ? b.lagSeconds as Record<string, unknown> : null;
       console.log({ event: "accept_mirrored", files: seqs.length, updated, sha: b.mirror_sha, already: b.already === true,

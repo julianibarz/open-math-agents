@@ -499,6 +499,7 @@ test(`provisional same-path receipts pay only the first landing: ${order}`, asyn
     assert.equal((await report([order[1]])).body.updated, 1);
   }
   const winner = order === "together" ? 1 : order[0];
+  assert.equal((await report([3 - winner])).body.updated, 0, "a known duplicate remains closed");
   assert.deepEqual(await owed(), [[winner, MIRROR]]);
   assert.equal((await views(f)).status.would_credit_last_hour.credited, 1);
   const awards = [], creditSink = f.creditSink;
@@ -827,6 +828,41 @@ test("r10-7: mixed versions: an older mirror's replay updates 0 rows, and the ve
     assert.deepEqual({...f.db.prepare("SELECT q.state, q.credit, q.landed_sha, q.landed_at, a.mirror_state, a.mirror_sha, a.credited_at FROM sub_queue q JOIN sub_accept a USING (seq)").get()}, before);
   }
   assert.equal(f.profile().points, 19);
+});
+
+for (const initial of [null, "owed"])
+test(`a pending mirror credit settles once across retries (credit=${initial})`, async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[6], true);
+  await f.accept();
+  const ids = mirrorAcceptances(f.db, [1]);
+  t.mock.timers.setTime(Date.parse(LANDED));
+  // A finalized landing is waiting for its accounting decision.
+  f.db.prepare("UPDATE sub_accept SET mirror_state = 'done', mirror_sha = ?, mirror_at = ? WHERE seq = 1").run(MIRROR, LANDED);
+  f.db.prepare("UPDATE sub_queue SET credit = ? WHERE seq = 1").run(initial);
+  const report = () => queue("mirrored", {seqs:[1], acceptances:ids, mirror_sha:MIRROR, mergedAt:LANDED});
+  assert.equal((await views(f)).receipt.status, "landed, credit pending");
+  assert.equal((await f.store.receiptForCredit(1)).pathCredited, false);
+  assert.deepEqual(await owed(), []);
+  assert.equal(f.profile().points, 12);
+
+  t.mock.timers.setTime(Date.parse(LANDED) + 60_000);
+  assert.equal((await report()).body.updated, 1);
+  assert.equal((await report()).body.updated, 0);
+  assert.deepEqual(await owed(), [[1, MIRROR]]);
+  assert.equal(f.db.prepare("SELECT landed_at FROM sub_queue WHERE seq = 1").get().landed_at, LANDED);
+  await pay(MIRROR, false); // acknowledgement delayed
+  assert.equal(f.profile().points, 19);
+  assert.deepEqual(await owed(), [[1, MIRROR]]);
+  assert.equal((await views(f)).receipt.status, "landed, credit pending");
+  await pay(MIRROR);
+  assert.equal((await views(f)).receipt.status, "credited");
+  assert.equal((await report()).body.updated, 0);
+  assert.equal((await verdict(MIRROR)).body.already_credited, true);
+  assert.deepEqual(await owed(), []);
+  assert.equal(f.profile().points, 19);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM oma_desk_solutions WHERE pr_url = ?").get(LINK).n, 1);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM oma_desk_events WHERE detail = ?").get(LINK).n, 1);
 });
 
 test("r10-8: a duplicate the mirror latched without credit is never answered credited, in either mode", async t => {

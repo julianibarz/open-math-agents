@@ -52,11 +52,12 @@ export function mirrorLandingTime(value: unknown, now: Date): string | null {
   return Number.isFinite(at) && at <= now.getTime() ? new Date(at).toISOString() : null;
 }
 // Evaluate the supplied identities once per statement, then look up rows by their primary keys (up to 2000 rows).
-const MIRROR_ACCEPTANCES = `SELECT a.seq FROM json_each(?1) mi CROSS JOIN sub_accept a ON a.seq = json_extract(mi.value, '$.seq')
-  WHERE a.mirror_state = 'pending' AND json_extract(mi.value, '$.claim') IS a.claim
+const MIRROR_IDENTITIES = `SELECT a.seq FROM json_each(?1) mi CROSS JOIN sub_accept a ON a.seq = json_extract(mi.value, '$.seq')
+  WHERE json_extract(mi.value, '$.claim') IS a.claim
     AND json_extract(mi.value, '$.hzKeyId') IS a.hz_key_id
     AND json_extract(mi.value, '$.hzSeq') IS a.hz_seq
     AND json_extract(mi.value, '$.acceptedAt') = a.accepted_at`;
+const MIRROR_ACCEPTANCES = `${MIRROR_IDENTITIES} AND a.mirror_state = 'pending'`;
 /** SQL: the queue row q (an alias of sub_queue) is still provisional: accepted under final credit at the mirror
  *  (OMA_ACCEPT_CREDIT_FINAL), never credited (sub_accept.credited_at NULL) and still waiting or latched without credit.
  *  Main writes credited_at with every acceptance, so no row main makes is ever provisional: with final credit off,
@@ -2916,7 +2917,18 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       AND NOT EXISTS (SELECT 1 FROM sub_receipts earlier INDEXED BY sub_receipts_path
         WHERE earlier.path = (SELECT path FROM sub_receipts WHERE seq = sub_queue.seq)
           AND earlier.seq < sub_queue.seq AND earlier.seq IN (${landed}))))`;
+    // Older Workers could record the mirror without assigning ownership. Only a matching, dated
+    // report can finish that decision. Reuse the normal ownership checks in this atomic batch.
+    const reconcile = mergedAt === undefined ? [] : [this.db.prepare(`UPDATE sub_accept SET mirror_state = 'pending'
+      WHERE seq IN (${MIRROR_IDENTITIES}) AND mirror_state = 'done' AND mirror_sha = ?2
+        AND credited_at IS NULL AND (outcome IS NULL OR outcome = 'credited') AND ${ACCEPT_CREDITABLE("sub_accept.seq")}
+        AND julianday(accepted_at) <= julianday(?3) AND julianday(?3) <= julianday(mirror_at)
+        AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted'
+          AND q.landed_at IS NULL AND q.landed_sha IS NULL AND (q.credit IS NULL OR q.credit = 'owed'))`).bind(ids, sha, landedAt)];
+    // After assignment, only a duplicate has neither a score time nor a credit record.
+    const duplicate = "credited_at IS NULL AND q.landed_at IS NULL AND q.credit IS NULL";
     const res = await this.db.batch([
+      ...reconcile,
       this.db.prepare(`UPDATE sub_queue SET landed_sha = ?2,
         landed_at = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN COALESCE(landed_at, ?4) ELSE ?4 END,
         credit = CASE WHEN ${ACCEPT_RECORDED_CREDIT("sub_queue")} THEN credit ELSE 'owed' END,
@@ -2934,11 +2946,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       this.db.prepare(`UPDATE sub_queue SET credit_due = NULL, updated_at = ?3
         WHERE seq IN (${landed}) AND state = 'accepted' AND credit = 'owed' AND credit_due IS NOT NULL AND ${ACCEPT_NOT_KILLED}
           AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.mirror_state = 'pending')`).bind(ids, sha, at, landedAt),
-      this.db.prepare(`UPDATE sub_accept SET mirror_sha = ?2, mirror_state = 'done', mirror_at = ?3, updated_at = ?3,
-        credited_at = COALESCE(credited_at, (SELECT q.landed_at FROM sub_queue q
-          WHERE q.seq = sub_accept.seq AND q.credit IS NOT NULL))
-        WHERE seq IN (${landed}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}
-          AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted')`).bind(ids, sha, at, landedAt),
+      this.db.prepare(`UPDATE sub_accept SET mirror_sha = ?2, mirror_state = 'done', mirror_at = COALESCE(mirror_at, ?3), updated_at = ?3,
+        credited_at = COALESCE(credited_at, CASE WHEN q.credit IS NOT NULL THEN q.landed_at END),
+        outcome = CASE WHEN ${duplicate} THEN 'duplicate' ELSE outcome END,
+        outcome_sha = CASE WHEN ${duplicate} THEN ?2 ELSE outcome_sha END,
+        outcome_at = CASE WHEN ${duplicate} THEN ?3 ELSE outcome_at END
+        FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted'
+          AND sub_accept.seq IN (${landed}) AND mirror_state = 'pending' AND ${ACCEPT_NOT_KILLED}`).bind(ids, sha, at, landedAt),
     ]);
     const updated = changes(res.at(-1)!);
     if (updated) this.countsMem = null;
@@ -3218,11 +3232,11 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const row = await this.db.prepare(`${CREDIT_SELECT} WHERE q.seq = ?`).bind(seq)
       .first<QueueRow & { landed_at?: string | null; credit: CreditState["credit"] | null }>();
     if (!row) return null;
-    // A FINAL duplicate has a completed mirror but no latched score time. Ownership was decided in mirrored();
-    // never compare other receipts here, since a later landing must not suppress the original owner's payment.
+    // Only an explicit ownership decision is a duplicate. An older Worker may have recorded
+    // the mirror without deciding credit, and a later landing cannot decide it retroactively.
     const pathCredited = row.state === "accepted" && row.landed_at === null
       && !!(await this.db.prepare(`SELECT 1 FROM sub_accept a WHERE a.seq = ?
-        AND a.mirror_state = 'done' AND a.mirror_sha IS NOT NULL AND a.credited_at IS NULL`).bind(seq).first());
+        AND a.mirror_state = 'done' AND a.mirror_sha IS NOT NULL AND a.credited_at IS NULL AND a.outcome = 'duplicate'`).bind(seq).first());
     // a body in the bucket that cannot be read now: none (bodyUnavailable), never an empty one in its place
     const { rows: [x], missing } = await this.fillBodies([row]);
     return { ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null, landedAt: x.landed_at ?? null, credit: x.credit, pathCredited, ...(missing.size ? { bodyUnavailable: true as const } : {}) };
