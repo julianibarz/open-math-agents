@@ -1,0 +1,149 @@
+diff -ruN a/.github/workflows/batch-pr.yml b/.github/workflows/batch-pr.yml
+--- a/.github/workflows/batch-pr.yml
++++ b/.github/workflows/batch-pr.yml
+@@ -50,6 +50,7 @@
+   # none) re-checks about one checking-server accept in N on the runner (tools/site_batch_remote.sh). Set in the same
+   # change as the Worker's OMA_ACCEPT_SHADOW (cloudflare.config.ts); OMA_ACCEPT_CREDIT stays "0".
+   SITE_ACCEPT_SHADOW: ${{ vars.SITE_ACCEPT_SHADOW || '0' }}
++  SITE_UNREAD_REST: ${{ vars.SITE_UNREAD_REST || '1' }}   # (0: an open batch a claim's map could not read is not asked of the REST API, tools/batch_lib.sh unread_rest_paths)
+   RECHECK_ONE_IN: ${{ vars.RECHECK_ONE_IN || '0' }}
+ concurrency:
+   group: ${{ inputs.lane && format('batch-pr-{0}', inputs.lane) || 'batch-pr' }}
+diff -ruN a/.github/workflows/test.yml b/.github/workflows/test.yml
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -427,7 +427,7 @@
+       - *get-tree
+       - *open-tree   # (bash, git, jq and python only: no Node here)
+       - name: The site's queue landed by the batch job (tools/site_batch.sh against a mock site)
+-        run: bash tests/test_site_batch.sh
++        run: bash tests/test_site_batch.sh && bash tests/test_site_unread_rest.sh
+       - name: Opt-in site landing coalescing (local bare origins)
+         run: bash tests/test_site_land_coalesce.sh
+       - name: This run's one read of the repository (.github/read_tree.sh, a Git that refuses reads)
+diff -ruN a/tests/test_site_unread_rest.sh b/tests/test_site_unread_rest.sh
+--- a/tests/test_site_unread_rest.sh
++++ b/tests/test_site_unread_rest.sh
+@@ -0,0 +1,51 @@
++#!/usr/bin/env bash
++# The open batches a claim's map could not read, asked of the REST API (tools/batch_lib.sh unread_rest_paths,
++# tools/site_batch.sh): one read whole holds only its own files' receipts; anything not read whole as before; the limits;
++# the switch. Offline: gh replaced by jq over local answers. Run: bash tests/test_site_unread_rest.sh
++set -uo pipefail
++here=$(cd "$(dirname "$0")/.." && pwd)
++T=$(mktemp -d) && [[ -d $T ]] || exit 1; trap 'rm -rf "$T"' EXIT
++FAILS=0; fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
++mkdir -p "$T/bin" "$T/pr"
++# gh api repos/o/r/pulls/<n>[/files?per_page=100&page=<p>] --jq <filter>: $T/pr/<n>.json, $T/pr/<n>.<p>.json; $T/down.<n>: refused
++cat > "$T/bin/gh" <<STUB
++#!/usr/bin/env bash
++echo "\$2" >> "$T/calls"
++p=\$2; n=\${p#repos/o/r/pulls/}; n=\${n%%/*}; [[ ! -e $T/down.\$n ]] || exit 1
++if [[ \$p == */files* ]]; then pg=\${p##*page=}; f=$T/pr/\$n.\$pg.json; else f=$T/pr/\$n.json; fi
++[[ -e \$f ]] || exit 1; jq -r "\${@: -1}" "\$f"
++STUB
++chmod +x "$T/bin/gh"; export PATH="$T/bin:$PATH" REPO=o/r
++source "$here/tools/batch_lib.sh" || { echo "cannot load tools/batch_lib.sh"; exit 1; }
++pr() {  # <n> <count> <files...>: its answers, 100 files a page
++  local n=$1 c=$2; shift 2; echo "{\"changed_files\": $c}" > "$T/pr/$n.json"
++  local all=("$@") pg=1 i
++  for (( i = 0; i == 0 || i < ${#all[@]}; i += 100 )); do
++    printf '%s\n' "${all[@]:i:100}" | jq -R . | jq -s 'map({filename: .})' > "$T/pr/$n.$pg.json"; pg=$(( pg + 1 ))
++  done
++}
++go() { : > "$T/calls"; N=$(unread_rest_paths "$T/missing" "$T/qp" "$T/mv" "$T/oqp" "$T/omv"); }
++printf '%s\n' 11 12 13 > "$T/missing"; printf '11\tproofs/desc.lean\n20\tproofs/other.lean\n' > "$T/qp"; printf '%s\n' 12 21 > "$T/mv"
++pr 11 2 proofs/a.lean proofs/b.lean; pr 12 1 proofs/c.lean
++many=(); for k in $(seq 150); do many+=("proofs/m$k.lean"); done; pr 13 150 "${many[@]}"
++go; [[ $N == 3 ]] || fail "three read: $N"
++grep -qx $'11\tproofs/a.lean' "$T/oqp" && grep -qx $'11\tproofs/b.lean' "$T/oqp" && ! grep -q 'desc.lean' "$T/oqp" || fail "its description replaced by its files: $(cat "$T/oqp")"
++grep -qx $'20\tproofs/other.lean' "$T/oqp" || fail "a batch the map read: kept"
++[[ $(grep -c $'^13\t' "$T/oqp") == 150 ]] || fail "two pages: $(grep -c $'^13\t' "$T/oqp")"
++[[ $(cat "$T/omv") == 21 ]] || fail "moved: only those not read: $(cat "$T/omv")"
++cmp -s <(printf '11\tproofs/desc.lean\n20\tproofs/other.lean\n') "$T/qp" || fail "the input changed"
++pr 11 3 proofs/a.lean proofs/b.lean; go; ! grep -q $'^11\t' "$T/oqp" || [[ $(grep $'^11\t' "$T/oqp") == $'11\tproofs/desc.lean' ]] || fail "a list that does not count up: used"
++grep -qx $'11\tproofs/desc.lean' "$T/oqp" || fail "not read whole: its description kept"
++pr 11 301 proofs/a.lean; go; grep -qx $'11\tproofs/desc.lean' "$T/oqp" && ! grep -q "pulls/11/files" "$T/calls" || fail "over 300 files: read, or used"
++pr 11 0; go; grep -qx $'11\tproofs/desc.lean' "$T/oqp" || fail "no files: used"
++pr 11 2 proofs/a.lean proofs/b.lean; touch "$T/down.12"; go; [[ $N == 2 ]] && grep -qx 12 "$T/omv" || fail "a refused call: as before ($N, $(cat "$T/omv"))"; rm "$T/down.12"
++SITE_UNREAD_REST=0 go; [[ $N == 0 && ! -s $T/calls ]] && cmp -s "$T/qp" "$T/oqp" && cmp -s "$T/mv" "$T/omv" || fail "SITE_UNREAD_REST=0: not the inputs as they are"
++SITE_UNREAD_REST_MAX=1 go; [[ $N == 1 ]] && ! grep -q 'pulls/12' "$T/calls" || fail "SITE_UNREAD_REST_MAX: $N"
++: > "$T/missing"; go; [[ $N == 0 && ! -s $T/calls ]] && cmp -s "$T/qp" "$T/oqp" || fail "none unread"
++rm -f "$T/qp" "$T/mv"; printf '%s\n' 11 > "$T/missing"; go; [[ $N == 1 ]] && grep -qx $'11\tproofs/a.lean' "$T/oqp" && [[ ! -s $T/omv ]] || fail "no description list, no moved list"
++# the wiring: the claim's hold reads the lists unread_rest_paths wrote
++S=$here/tools/site_batch.sh
++grep -q 'rest_read=$(unread_rest_paths "$BC/open-paths.missing" "$BC/open-queue.paths" "$BC/open-paths.moved" "$BC/open-queue.paths.held" "$BC/open-paths.moved.held")' "$S" || fail "site_batch.sh: the call"
++grep -q '"$BC/open-paths.moved.held" "$BC/open-queue.paths.held" "$BC/open-$kind")' "$S" || fail "site_batch.sh: the hold reads them"
++if (( FAILS )); then echo "test_site_unread_rest: $FAILS failure(s)"; exit 1; fi
++echo "test_site_unread_rest: all passed"
+diff -ruN a/tools/batch_lib.sh b/tools/batch_lib.sh
+--- a/tools/batch_lib.sh
++++ b/tools/batch_lib.sh
+@@ -1347,6 +1347,44 @@
+ # open_unread_firsts <map> <queue>: "<n> <its author> <m>": the first unread batch, and the first one by anyone else (0:
+ # none); nothing when every batch was read; 1 when that cannot be told. An unread batch not in the queue: author "-".
+ # With an <map>.expired: the same three of the unread ones that are not in it, after them (0 - 0: all are).
++# unread_rest_paths <map>.missing <queue.paths> <moved> <out paths> <out moved>: the files of the open batches the map could not
++# read (Git refused, 429, or the time for heads ran out), asked of the REST API instead (its own budget, not Git's): each one
++# read whole, of at most 300 files (GitHub's pulls/<n>/files), is written to <out paths> as "<number>\t<path>" lines in place of
++# what its description lists, and dropped from <out moved>, so it holds only the receipts of its own files, as a batch the map
++# read. One not read whole (a failed call, over 300 files, a list that does not count up): as before, its description or
++# every later receipt. At most SITE_UNREAD_REST_MAX (20) batches, within SITE_UNREAD_REST_SECONDS (90); SITE_UNREAD_REST=0:
++# none (copies of the inputs). 26 Dec, site-2: claims of 141 and 101 receipts had 54 and 86 deferred by unread batches, and
++# landed nothing. Prints the number read.
++unread_rest_paths() {
++  local miss=$1 qp=$2 mv=$3 oqp=$4 omv=$5 n=0 t0 u count page got names got_list=" "
++  cp -f "$qp" "$oqp" 2>/dev/null || : > "$oqp"; cp -f "$mv" "$omv" 2>/dev/null || : > "$omv"
++  [[ ${SITE_UNREAD_REST:-1} != 0 && -s $miss ]] || { echo 0; return 0; }
++  local max=${SITE_UNREAD_REST_MAX:-20} secs=${SITE_UNREAD_REST_SECONDS:-90}
++  [[ $max =~ ^[0-9]{1,3}$ ]] || max=20; [[ $secs =~ ^[0-9]{1,4}$ ]] || secs=90
++  t0=$(date +%s); : > "$oqp.rest"
++  while read -r u _; do
++    [[ $u =~ ^[1-9][0-9]{0,8}$ && $got_list != *" $u "* ]] || continue
++    (( n < 10#$max && $(date +%s) - t0 < 10#$secs )) || break
++    count=$(timeout 30 gh api "repos/$REPO/pulls/$u" --jq '.changed_files' 2>/dev/null) || continue
++    [[ $count =~ ^[0-9]+$ ]] && (( count >= 1 && count <= 300 )) || continue
++    names=""
++    for page in 1 2 3; do
++      got=$(timeout 30 gh api "repos/$REPO/pulls/$u/files?per_page=100&page=$page" --jq '.[].filename' 2>/dev/null) || { names=""; break; }
++      names+=${got:+$got$'\n'}
++      (( $(grep -c . <<< "$got") == 100 )) || break
++    done
++    [[ -n $names ]] && (( $(sort -u <<< "$names" | grep -c .) == count )) || continue
++    sort -u <<< "$names" | grep . | awk -v u="$u" '{ print u "\t" $0 }' >> "$oqp.rest"
++    got_list+="$u "; n=$(( n + 1 ))
++  done < "$miss"
++  if (( n )); then
++    awk -F'\t' -v r="$got_list" 'BEGIN { split(r, a, " "); for (i in a) d[a[i]] = 1 } !($1 in d)' "$qp" 2>/dev/null > "$oqp.t" || : > "$oqp.t"
++    cat "$oqp.rest" >> "$oqp.t" && mv -f "$oqp.t" "$oqp"
++    awk -v r="$got_list" 'BEGIN { split(r, a, " "); for (i in a) d[a[i]] = 1 } !($1 in d)' "$mv" 2>/dev/null > "$omv" || : > "$omv"
++  fi
++  rm -f "$oqp.rest" "$oqp.t"
++  echo "$n"
++}
+ open_unread_firsts() {
+   [[ -s $1.missing ]] || return 0
+   awk -v ex="$([[ ! -s $1.expired ]] || echo "$1.expired")" '
+diff -ruN a/tools/site_batch.sh b/tools/site_batch.sh
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -2681,6 +2681,10 @@
+ #   The site holds no receipt behind it either: the next claims name it (dead_batches, tools/batch_lib.sh).
+ [[ -f $BC/open-queue.paths ]] || : > "$BC/open-queue.paths"   # none: every unread batch holds every later receipt
+ [[ -f $BC/open-paths.moved ]] || : > "$BC/open-paths.moved"   # (none: every unread batch as its description says)
++# (the unread ones asked of the REST API first, tools/batch_lib.sh unread_rest_paths: each read whole holds only its own
++# files' receipts; SITE_UNREAD_REST=0: as before)
++rest_read=$(unread_rest_paths "$BC/open-paths.missing" "$BC/open-queue.paths" "$BC/open-paths.moved" "$BC/open-queue.paths.held" "$BC/open-paths.moved.held") || rest_read=0
++[[ ${rest_read:-0} == 0 ]] || log "claim $CLAIM: $rest_read unread batches read over REST: each holds only its own files' receipts"
+ missing_holds=0
+ for kind in missing nohead; do
+   [[ -s $BC/open-paths.$kind ]] || continue
+@@ -2695,7 +2699,7 @@
+        FILENAME == ARGV[2] { listed[$1] = 1; has[$1 SUBSEP $2] = 1; next }
+        $1 != me && ($2 !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$/ || $2 <= at) && (!($3 in listed) || ($3 in mv) || (($3, p) in has)) { if (!($3 in e)) { print $3; done = 1; exit } if (old == "") old = $3 }
+        END { if (!done && old != "") print old " expired" }' \
+-      "$BC/open-paths.moved" "$BC/open-queue.paths" "$BC/open-$kind")
++      "$BC/open-paths.moved.held" "$BC/open-queue.paths.held" "$BC/open-$kind")
+     [[ -n $m_pr ]] || continue
+     hold_hours=${SITE_MISSING_HOLD_HOURS:-120}; [[ $hold_hours =~ ^[0-9]+$ ]] || hold_hours=120; hold_hours=$(( 10#$hold_hours ))
+     m_old=0; [[ $m_pr != *" expired" ]] || { m_old=1; m_pr=${m_pr% expired}; }
