@@ -1,0 +1,85 @@
+diff -ruN A/.github/check_source.py B/.github/check_source.py
+--- a/.github/check_source.py
++++ b/.github/check_source.py
+@@ -58,7 +58,8 @@
+ MOST_FILES = 300  # GitHub gives no more in one comparison
+ NOT_WHOLE = (KeyError, ValueError, RuntimeError, OSError, EOFError, zipfile.BadZipFile, tarfile.TarError, zlib.error)
+ SHORT = 60  # for what a check can do without
+-SPLITS, SPLIT_SINCE = [2], 0.0  # failed comparisons of main asked in halves, and when the first failed (changes)
++SPLITS, SPLIT_SINCE = [4], 0.0  # failed comparisons of main asked in halves, and when the first failed (changes)
++SPLIT_PATIENCE = 12  # for a comparison that can still be split: GitHub's 500 for a pair is its answer, asked once more
+ LEAN_SECONDS = 240  # for the saved copy of Lean, 3.3 GB: both tries
+ PARTS, PART_BYTES = 8, 67108864  # downloaded at a time, and the size of one
+ LEAN_FOLDERS = ("elan", "fc/.lake")  # what it holds
+@@ -284,17 +285,22 @@
+     if not budget:
+         raise Unreadable("main has changed too much since the saved list")
+     budget.pop()
++    global SPLIT_SINCE
++    splittable = (os.environ.get("OMA_COMPARE_SPLIT", "") != "0" and SPLITS[0] > 0
++                  and (not SPLIT_SINCE or time.monotonic() - SPLIT_SINCE <= 240))
+     try:
+-        answer = api_json(f"compare/{base}...{head}", patience=SHORT)
++        answer = api_json(f"compare/{base}...{head}", patience=SPLIT_PATIENCE if splittable else SHORT)
+     except Unreadable as error:
+         # GitHub's comparison of one pair can fail while its neighbours answer at once (26 Dec 09:35-10:20Z: HTTP 500
+         # after 7.5 s, or 422, for a saved list 4-49 min old; the next commit of main answered in 1 s). Then the same
+         # files are asked in two halves, split at a commit of main's own line between them, within the same budget.
+         # OMA_COMPARE_SPLIT=0 (repository variable): as before, the first failed comparison ends the list.
+         # Only GitHub's own failure (5xx, 422, no answer), never a refusal (403, 404, 429: asked again above, or not to be
+-        # asked more); at most SPLITS[0] (2) splits a run, none begun later than 240 s after the first failure: a
+-        # comparison failing everywhere costs a few more reads, never the run's time.
+-        global SPLIT_SINCE
++        # asked more); at most SPLITS[0] (4) splits a run, none begun later than 240 s after the first failure: a
++        # comparison failing everywhere costs a few more reads, never the run's time. While one can still be split, a
++        # comparison is asked with SPLIT_PATIENCE (12 s: once more after a 500), not SHORT: the halves answer sooner than
++        # the same pair asked again (26 Dec 10:20Z: that pair still failed after one split; 4 splits at 12 s cover more
++        # in half the time, LtS's simulation).
+         what = str(error)
+         refused = re.search(r"HTTP (\d{3})", what) and not re.search(r"HTTP (5\d\d|422)\b", what)
+         SPLIT_SINCE = SPLIT_SINCE or time.monotonic()
+diff -ruN A/tests/test_check_source.py B/tests/test_check_source.py
+--- a/tests/test_check_source.py
++++ b/tests/test_check_source.py
+@@ -643,12 +643,17 @@
+                 self.rejected({STEP: PROOF}, "already proved: proofs/fixture.lean is on main")
+                 self.assertNotIn("commits", self.github.calls)
+                 self.assertIn("branches/main", self.github.calls)
+-        # Every comparison failing: two splits at most, then main's own list, as before
++        # A comparison that can still be split is asked once more at most (12 s), not for a minute
++        self.github.faults = [{"path": r"^compare/\w+\.\.\.main$", "code": 500, "body": b"{}", "times": 10 ** 6}]
++        self.rejected({STEP: PROOF}, "already proved: proofs/fixture.lean is on main")
++        whole = [c for c in self.github.calls if c.startswith("compare/") and c.endswith("...main")]
++        self.assertIn(len(whole), (1, 2), self.github.calls)
++        # Every comparison failing: four splits at most, then main's own list, as before
+         self.github.faults = [{"path": r"^compare/", "code": 500, "body": b"{}", "times": 10 ** 6}]
+         self.rejected({STEP: PROOF}, "already proved: proofs/fixture.lean is on main")
+         self.assertIn("branches/main", self.github.calls)
+-        self.assertIn(len({c for c in self.github.calls if c.startswith("compare/")}), range(3, 6))
+-        self.assertEqual(self.github.calls.count("commits"), 2)
++        self.assertIn(len({c for c in self.github.calls if c.startswith("compare/")}), range(3, 10))
++        self.assertIn(self.github.calls.count("commits"), range(2, 5))
+         # Off (OMA_COMPARE_SPLIT=0): the first failed comparison ends the list
+         self.vars["vars.OMA_COMPARE_SPLIT"] = "0"
+         self.github.faults = [{"path": r"^compare/\w+\.\.\.main$", "code": 500, "body": b"{}", "times": 10 ** 6}]
+@@ -657,6 +662,20 @@
+         self.assertNotIn("commits", self.github.calls)
+         self.assertEqual({c for c in self.github.calls if c.startswith("compare/")}, {c for c in self.github.calls if c.endswith("...main")})
+ 
++    def test_a_comparison_failing_on_long_ranges_is_split_down(self):
++        # (26 Dec 10:20Z: one split was not enough) GitHub fails every comparison of more than two commits: three splits
++        base = git(self.repo, "rev-parse", "main").decode().strip()
++        for part in range(7):
++            self.commit({f"proofs/long{part}.lean": f"{part}\n"}, "main")
++        self.commit({"proofs/fixture.lean": PROOF}, "main")
++        line = [base] + git(self.repo, "rev-list", "--reverse", f"{base}..main").decode().split()
++        bad = [f"{line[i]}\\.\\.\\.{line[j]}" for i in range(len(line)) for j in range(i + 3, len(line))]
++        bad += [f"{line[i]}\\.\\.\\.main" for i in range(len(line) - 3)]
++        self.github.faults = [{"path": "^compare/(" + "|".join(bad) + ")$", "code": 500, "body": b"{}", "times": 10 ** 6}]
++        self.rejected({STEP: PROOF}, "already proved: proofs/fixture.lean is on main")
++        self.assertNotIn("branches/main", self.github.calls)
++        self.assertGreaterEqual(self.github.calls.count("commits"), 3)
++
+     def test_a_link_stays_text(self):
+         target = "../../../etc/passwd"
+         self.run_job({STEP: ("link", target)})
