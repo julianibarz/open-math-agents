@@ -1,0 +1,200 @@
+diff --git a/lib/deskholds.ts b/lib/deskholds.ts
+index 5ac89bd..35e4262 100644
+--- a/lib/deskholds.ts
++++ b/lib/deskholds.ts
+@@ -1,5 +1,5 @@
+ import { siteHoldLong, submitLive, submitStore } from "@/lib/submitenv";
+-import { cachedJSON } from "@/lib/edgecache";
++import { cachedJSON, inBackground } from "@/lib/edgecache";
+ import type { DeskHold } from "@/lib/submitcore";
+ import { acceptHolds } from "@/lib/acceptholds";
+ import { longHoldCuts, SITE_HOLD_LONG_MS, SITE_HOLD_MS, siteHolds, type LongHold } from "@/lib/taken-core";
+@@ -83,7 +83,7 @@ export function setLongHoldForTests(mode: "on" | "count" | "off", cut: Map<strin
+ let FINAL: { at: number; acc: boolean; holds: Record<string, DeskHold>; truncated?: boolean } | null = null;
+ 
+ /** (tests) */
+-export function forgetDeskHolds() { WINDOW.clear(); FINAL = null; LONG = null; LONG_MODE = "off"; LONG_READING = null; COUNT_LOG = { at: 0, would: 0, asked: 0 }; }
++export function forgetDeskHolds() { WINDOW.clear(); FINAL = null; LONG = null; LONG_MODE = "off"; LONG_READING = null; LONG_FAIL_AT = 0; COUNT_LOG = { at: 0, would: 0, asked: 0 }; }
+ 
+ function windowHold(path: string, by: string, capped: ReadonlySet<string>, now: number, long = currentLongHold(now)): DeskHold | null | undefined {
+   const w = WINDOW.get(path);
+@@ -100,11 +100,21 @@ export function knownHold(path: string, by: string, capped: ReadonlySet<string>,
+ }
+ /** The handles' cuts for the long hold, refreshed every LONG_TTL_S in the BACKGROUND (review r1 P1: never inside the
+  * request's budget, so a slow or failing read can never make a 503 nor spend the budget of the holds' own reads): the
+- * request goes on with the cuts it has; none yet (a new isolate): no long hold for that request (the 24-hour rule). */
+-let LONG_READING: Promise<void> | null = null;
++ * request goes on with the cuts it has; none yet (a new isolate): no long hold for that request (the 24-hour rule).
++ * Review r2 P1s: the read runs in the request's waitUntil (edgecache inBackground), so it is not dropped with the
++ * response; the in-flight mark carries its start, and a mark older than LONG_STALE_MS is taken as dropped all the same
++ * (a promise the runtime dropped never settles, so its finally never clears the mark); and it starts only once this
++ * isolate's store is initialised (store.initialized), after the request's own reads, so it never owns store.init().
++ * A failed or truncated read waits LONG_TTL_S before the next try (r2 P2: no rescan on every request). */
++let LONG_READING: { p: Promise<void>; at: number } | null = null;
++let LONG_FAIL_AT = 0;
+ export const LONG_READ_MS = 5000;
++const LONG_STALE_MS = 2 * LONG_READ_MS + 5000;
+ function refreshLongCuts(store: NonNullable<ReturnType<typeof submitStore>>, now: number) {
+-  if (LONG_READING || (LONG && now - LONG.at <= LONG_TTL_S * 1000)) return LONG_READING;
++  if (LONG_READING && now - LONG_READING.at <= LONG_STALE_MS) return LONG_READING.p;
++  if (LONG && now - LONG.at <= LONG_TTL_S * 1000) return null;
++  if (now - LONG_FAIL_AT < LONG_TTL_S * 1000) return null;
++  if (!store.initialized) return null;
+   const step = Math.floor(now / (LONG_TTL_S * 1000)) * LONG_TTL_S * 1000;
+   let timer: ReturnType<typeof setTimeout> | undefined;
+   const read = cachedJSON(`desk-long-cuts:v1:${step}`, LONG_TTL_S, async () => {
+@@ -116,16 +126,20 @@ function refreshLongCuts(store: NonNullable<ReturnType<typeof submitStore>>, now
+     console.log(`desk long hold (${LONG_MODE}): ${r.rows.length} receipts past 24 h in the queue, ${kept.length} would hold after the cap of ${cut.size} handles`);
+     return { at: step, cut: Object.fromEntries(cut) };
+   });
+-  LONG_READING = Promise.race([read, new Promise<null>((res) => { timer = setTimeout(() => res(null), LONG_READ_MS); })])
++  read.catch(() => {});
++  const mark: { p: Promise<void>; at: number } = { p: Promise.resolve(), at: now };
++  mark.p = Promise.race([read, new Promise<null>((res) => { timer = setTimeout(() => res(null), LONG_READ_MS); })])
+     .then((v) => {
+       if (v) LONG = { at: Math.min(Date.now(), Number(v.at) || Date.now()), cut: new Map(Object.entries(v.cut as Record<string, number>).map(([k, n]) => [k, Number(n)])) };
+-    }, () => { /* kept as it was: without cuts, no long hold */ })
+-    .finally(() => { clearTimeout(timer); LONG_READING = null; });
+-  read.catch(() => {});
+-  return LONG_READING;
++      else LONG_FAIL_AT = Date.now();
++    }, () => { LONG_FAIL_AT = Date.now(); /* kept as it was: without cuts, no long hold */ })
++    .finally(() => { clearTimeout(timer); if (LONG_READING === mark) LONG_READING = null; });
++  LONG_READING = mark;
++  inBackground(mark.p, "desk long cuts");
++  return mark.p;
+ }
+ /** (tests) the background read of the cuts, to wait for it */
+-export const longCutsSettled = () => LONG_READING ?? Promise.resolve();
++export const longCutsSettled = () => LONG_READING?.p ?? Promise.resolve();
+ // (SITE_HOLD_LONG "count": the candidates "on" would hold, summed and logged at most once a minute per isolate, r1 P2)
+ let COUNT_LOG = { at: 0, would: 0, asked: 0 };
+ 
+@@ -150,7 +164,6 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
+   // SITE_HOLD_LONG: the window reaches back SITE_HOLD_LONG_MS ("on" applies it, "count" only logs it)
+   LONG_MODE = siteHoldLong();
+   const longWin = LONG_MODE !== "off";
+-  if (longWin && by) void refreshLongCuts(store, now);
+   const acc = b.acc ?? false;
+   if (!FINAL || FINAL.acc !== acc || now - FINAL.at > FINAL_TTL_S * 1000) {
+     try {
+@@ -182,8 +195,10 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
+       }
+     } catch { /* unknown: not held */ }
+   }
+-  // (a path read for the other window length does not count, review r1 P2)
+-  if (!FINAL && !ps.some((p) => WINDOW.get(p)?.long === longWin)) return null;   // (nothing could be read: the queue cannot tell)
++  // (after the request's own reads, so the store is initialised by them, never by the background read: review r2 P1)
++  if (longWin && by) void refreshLongCuts(store, now);
++  // (a path read for the other window length does not count, review r1 P2; nor one read too long ago, r2 P2)
++  if (!FINAL && !ps.some((p) => { const w = WINDOW.get(p); return w?.long === longWin && now - w.at <= PATH_TTL_MS; })) return null;   // (nothing could be read: the queue cannot tell)
+   // strict (r1 P1-D reverse): every part must be known: the final holds (within their use limit) and the window of each
+   // path asked about; a part that could not be read is "cannot tell", never "not held"
+   // strict (r4, Jannes's 20,001st pending mirror): the final holds are read up to a limit (submitstore deskFinalHolds,
+@@ -199,7 +214,8 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
+     if (e && siteHolds(e, by, now, capped, long)) out.set(p, e);
+   }
+   // SITE_HOLD_LONG "count": the paths asked about that "on" would hold and today's rule does not, logged
+-  if (LONG_MODE === "count" && by && LONG) {
++  // (cuts as fresh as "on" would need them, r2 P2)
++  if (LONG_MODE === "count" && by && LONG && now - LONG.at <= 2 * LONG_TTL_S * 1000) {
+     const would = { cut: LONG.cut };
+     let n = 0;
+     for (const p of ps) {
+diff --git a/lib/submitstore.ts b/lib/submitstore.ts
+index 6e4298b..18ea80a 100644
+--- a/lib/submitstore.ts
++++ b/lib/submitstore.ts
+@@ -745,6 +745,8 @@ export const DEPENDENT_WAIT_RE = /^its ((?:statements|reductions)\/[A-Za-z0-9_.'
+ export const ORDER_HOLD_SECONDS = 3600, ORDER_HOLD_SCAN = 5000, ORDER_HOLD_WEEK_MARGIN = 2 * 3600, HOLD_CHUNK = 500;
+ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+   private ready: Promise<void> | null = null;
++  /** init() has finished in this isolate (lib/deskholds.ts starts its background read only then, never init itself) */
++  initialized = false;
+   private ledgerReady: Promise<void> | null = null;
+   private countsMem: { at: number; counts: Record<string, number> } | null = null;
+   private countsLoading: Promise<Record<string, number>> | null = null;
+@@ -819,7 +821,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+         try { await this.db.prepare(`ALTER TABLE main_sync_hist ADD COLUMN ${c} ${def}`).run(); }
+         catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
+       }
+-    })().then(() => undefined, (e) => { this.ready = null; throw e; });
++    })().then(() => { this.initialized = true; }, (e) => { this.ready = null; throw e; });
+     return this.ready;
+   }
+   async head() {
+diff --git a/tests/desk-site-held.test.mjs b/tests/desk-site-held.test.mjs
+index e8c77d7..9d91765 100644
+--- a/tests/desk-site-held.test.mjs
++++ b/tests/desk-site-held.test.mjs
+@@ -35,18 +35,20 @@ const STUBS = {
+       if (S().queueDelay) return new Promise((r) => setTimeout(() => r(f()), S().queueDelay)); return Promise.resolve(f()); };
+     const q = () => Object.entries(S().queue ?? {});
+     export const submitStore = () => ({
++      initialized: S().uninit !== true,
+       deskFinalHolds: (acc) => go(() => ({ holds: new Map(q().filter(([, e]) => e.accepted || e.checked)), truncated: S().truncated === true })),
+       receiptSeqAtOrAfter: () => go(() => 1),
+       deskWindowHolds: (paths, from, since, shortSince) => go(() => { S().shortSince = shortSince;
+         return new Map(paths.filter((p) => { const e = S().queue?.[p]; return e && (Array.isArray(e) || (!e.accepted && !e.checked && e.receivedAt >= since)); })
+         .map((p) => [p, Array.isArray(S().queue[p]) ? S().queue[p].filter((e) => e.receivedAt >= since) : [S().queue[p]]])); }),
+       // SITE_HOLD_LONG: every queued receipt of [since, before), with its handle and number (longRows adds more)
+-      deskLongHoldRows: (since, before) => go(() => { if (S().longRows === null) throw new Error("down"); if (S().longHang) return new Promise(() => {});
++      deskLongHoldRows: (since, before) => go(() => { S().longReads = (S().longReads ?? 0) + 1; if (S().longRows === null) throw new Error("down"); if (S().longHang) return new Promise(() => {});
+         return { rows: [...q().flatMap(([, e]) => (Array.isArray(e) ? e : [e])), ...(S().longRows ?? [])]
+         .filter((e) => !e.accepted && !e.checked && e.receivedAt >= since && e.receivedAt < before).map((e) => ({ handle: e.handle, seq: e.seq })), truncated: false }; }),
+     }), submitLive = async () => S().live !== false, deskFailOpen = () => S().failOpen === true,
+     siteHoldLong = () => (["on", "count"].includes(S().longHold) ? S().longHold : "off");`,
+-  "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
++  "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();
++    export const inBackground = (p, label) => { globalThis.__deskStub.background = (globalThis.__deskStub.background ?? 0) + 1; };`,
+   "@/lib/acceptholds": `export const acceptHolds = () => (globalThis.__deskStub.accHang ? new Promise(() => {}) : Promise.resolve(globalThis.__deskStub.acc !== false));`,
+   "@/lib/biology-openprs": `export const getOpenPrs = async () => new Map();`,
+   "@/lib/flags": `export const BIOLOGY_ENABLED = false, PHYSICS_ENABLED = false, CS_ENABLED = false, CHEMISTRY_ENABLED = false;`,
+@@ -121,7 +123,7 @@ const reset = (queue = {}, extra = {}) => {
+   state.onMain = []; state.live = true; state.queueDown = false; state.queueHang = false; state.capped = []; state.queueReads = 0; state.failOpen = false; state.statsDelay = 0; state.truncated = false;
+   state.queueDelay = 0; state.indexDelay = 0; state.indexDown = false; state.moreSteps = []; state.acc = true; state.accHang = false; state.crowd = undefined; state.event = undefined;
+   state.claims = []; state.claimDelay = 0; state.heldClaims = 0; state.deadEndsDelay = 0; state.detailDelay = 0;
+-  state.longHold = "off"; state.longRows = []; state.longHang = false;
++  state.longHold = "off"; state.longRows = []; state.longHang = false; state.uninit = false; state.longReads = 0; state.background = 0;
+   state.queue = Object.fromEntries(Object.entries(queue).map(([id, e]) => [`proofs/${id}.lean`, e]));
+   Object.assign(state, extra);
+ };
+@@ -509,6 +511,38 @@ test("SITE_HOLD_LONG (r1 P1): the cuts' read hanging or failing never makes a 50
+   }
+ });
+ 
++test("SITE_HOLD_LONG (r2 P1): the cuts' read runs in the request's waitUntil, and only once the store is initialised", async () => {
++  reset({ [STEP_A]: recent() }, { longHold: "on", uninit: true });
++  assert.equal((await ask(`problem=${STEP_A}`)).status, 409);
++  assert.equal(state.longReads, 0, "never started by a request whose store is not initialised (it would own init)");
++  state.uninit = false;
++  await ask(`problem=${STEP_B}`); await longCutsSettled();
++  assert.equal(state.longReads, 1);
++  assert.equal(state.background, 1, "handed to waitUntil (inBackground)");
++});
++
++test("SITE_HOLD_LONG (r2 P1): a read the runtime dropped (never settles) does not stop later refreshes", async () => {
++  reset({ [STEP_A]: recent() }, { longHold: "on", longHang: true });
++  await ask(`problem=${STEP_B}`);
++  assert.equal(state.longReads, 1);
++  await ask(`problem=${STEP_B}`);
++  assert.equal(state.longReads, 1, "one read in flight at a time");
++  const real = Date.now;
++  try {
++    Date.now = () => real() + 20_000;   // past the in-flight mark's limit (2 x LONG_READ_MS + 5 s)
++    state.longHang = false;
++    await ask(`problem=${STEP_B}`); await longCutsSettled();
++    assert.equal(state.longReads, 2, "the stale mark is taken as dropped: a new read starts");
++  } finally { Date.now = real; }
++});
++
++test("SITE_HOLD_LONG (r2 P2): a failed cuts read waits LONG_TTL_S before the next try (no read on every request)", async () => {
++  reset({ [STEP_A]: recent() }, { longHold: "on", longRows: null });
++  await ask(`problem=${STEP_B}`); await longCutsSettled();
++  await ask(`problem=${STEP_B}`); await longCutsSettled();
++  assert.equal(state.longReads, 1);
++});
++
+ test("reset() puts every knob back: a delay or a list of steps of one test never reaches the next", () => {
+   reset({}, { queueDelay: 5, indexDelay: 5, moreSteps: [1] });
+   reset();
