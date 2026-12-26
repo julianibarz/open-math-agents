@@ -572,7 +572,7 @@ export async function ensureAcceptSchema(db: D1Like) {
     try { await db.batch([db.prepare("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT"),
       db.prepare(`UPDATE sub_accept SET credited_at = COALESCE(
         (SELECT q.landed_at FROM sub_queue q WHERE q.seq = sub_accept.seq), accepted_at)
-        WHERE credited_at IS NULL AND (mirror_state = 'done' OR (mirror_state = 'pending'
+        WHERE credited_at IS NULL AND (mirror_state = 'done' OR (mirror_state IN ('pending', 'parked')
           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.credit IS NOT NULL AND q.landed_at IS NOT NULL))
           OR (would_credit = 1 AND refuse_reason LIKE 'mirror:%'
           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.credit IS NOT NULL)))`)]); }
