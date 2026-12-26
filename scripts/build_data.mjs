@@ -12,6 +12,7 @@
 //   public/map-squares.json, map-titles.json: the same in two files, the squares first (lib/mapdata.ts)
 // Run after scripts/build_statements.mjs. Usage: node scripts/build_data.mjs
 import { oneByteJson } from "./onebyte.mjs";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -394,8 +395,14 @@ fs.writeFileSync(path.join(ROOT, "data", "gen", "settled_ids.json"), JSON.string
     const ids = Object.keys(statements).filter((id) => id.startsWith("mo-"));
     if (ids.some((id) => blob(id) === null)) throw new Error("statement holds: a mo-* statement has no file under statements/");
     const prizes = J("content", "prizes.json").prizes ?? {};
+    // (the checked-out commit's time: a statement merged after it is not in `known`; without git, the build's time)
+    let treeAt = built;
+    try {
+      const t = execFileSync("git", ["log", "-1", "--format=%cI", "HEAD"], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      if (Number.isFinite(Date.parse(t)) && Date.parse(t) <= Date.parse(built)) treeAt = new Date(Date.parse(t)).toISOString();
+    } catch { /* no git here */ }
     holds = statementHolds({ ids, blob, history, community: J("content", "community_review.json"), open: J("content", "open_review.json"),
-      prize: (id) => Object.hasOwn(prizes, id), built });
+      prize: (id) => Object.hasOwn(prizes, id), built, treeAt });
   } else console.warn("statement holds: no statements/ and no data/history.json here: list marked not ok (the Worker holds every mo-* statement)");
   fs.writeFileSync(path.join(ROOT, "data", "gen", "statement_holds.json"), JSON.stringify(holds));
 }

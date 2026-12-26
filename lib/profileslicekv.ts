@@ -1,7 +1,7 @@
 import "server-only";
 import { env as cfEnv } from "cloudflare:workers";
 import {
-  closuresByContributor, heldFromTable, profileSliceOf, sliceContext,
+  closuresByContributor, ESCROW_FROM, heldFromTable, heldOr, profileSliceOf, sliceContext,
   type Credit, type EscrowRow, type LedgerEntry, type ProfileSlice, type World,
 } from "@/lib/ledgercore";
 import { copyMadeAt, edgeCache, inBackground, jsonCacheRequest } from "@/lib/edgecache";
@@ -291,7 +291,12 @@ export async function readEscrowHeld(): Promise<World["held"] | null> {
   const store = kv();
   const t = store && await readBoth<Table, EscrowRow[]>(store, ESCROW, LIGHT_ESCROW, isTable, (c) => c.r, joinEscrow);
   if (!t) return null;
-  ESCROW_HELD = { t: Date.now(), at: t.at, s: t.s, held: heldFromTable(t.v) };
+  // (the Worker's switches, not only the table's: OMA_ESCROW_STORE_FROM on, a table made without it, rows of four, is not
+  // used; OMA_STATEMENT_HOLD_FROM, this deploy's holds on top of the table's)
+  const [{ escrowStoreFromEnv, statementHoldsFromEnv }, { statementHeld }] = await Promise.all([import("@/lib/holdsenv"), import("@/lib/statementholdcore")]);
+  const storeFrom = escrowStoreFromEnv();
+  if (Number.isFinite(storeFrom) && t.v.some((r) => !String(r[0]).startsWith("@") && r.length !== 7)) return null;
+  ESCROW_HELD = { t: Date.now(), at: t.at, s: t.s, held: heldOr(heldFromTable(t.v, ESCROW_FROM, storeFrom), statementHeld(await statementHoldsFromEnv())) };
   return ESCROW_HELD.held;
 }
 /** When the table readEscrowHeld last gave was made. */

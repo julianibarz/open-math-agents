@@ -9,7 +9,7 @@ import physicsResults from "@/content/physics/results.json";
 import physicsBaselines from "@/content/physics/baselines.json";
 import csResults from "@/content/cs/results.json";
 import { COMPENSATION_FILES } from "@/lib/compensation";
-import { statementHoldFrom, statementHoldMap, type HoldMap, type StatementHolds } from "@/lib/statementholdcore";
+import { escrowStoreFromEnv, statementHoldsFromEnv } from "@/lib/holdsenv";
 
 export * from "@/lib/ledgercore";
 
@@ -222,37 +222,7 @@ export function readLedger(): Promise<Ledger> {
   return run;
 }
 
-/** OMA_STATEMENT_HOLD_FROM (lib/statementholdcore.ts): statement -> hold start; empty (off) unless the Worker sets an ISO date. */
-// (the build's list, data/gen/statement_holds.json, is loaded only while the switch is on: off, nothing is read. A
-// "r"/"e" state starts at the first deploy that carried it: its `built`, kept in KV under the state's key, so a later
-// deploy never moves it, and every isolate of one deploy gives the same start. A missing list fails closed.)
-let STATEMENT_HOLDS: { from: number; map: HoldMap } | null = null;
-const STATEMENT_SEEN = "ledger:v1:stmtseen";
-export const statementHoldsFromEnv = async (): Promise<HoldMap> => {
-  let from = NaN;
-  try { from = statementHoldFrom((cfEnv as unknown as { OMA_STATEMENT_HOLD_FROM?: unknown } | undefined)?.OMA_STATEMENT_HOLD_FROM); } catch { /* off */ }
-  if (STATEMENT_HOLDS && Object.is(STATEMENT_HOLDS.from, from)) return STATEMENT_HOLDS.map;
-  let data: StatementHolds | null = null, seen: Record<string, number> = {}, added = false;
-  if (Number.isFinite(from)) {
-    try { data = ((await import("@/data/gen/statement_holds.json")) as { default: StatementHolds }).default; } catch (e) { console.error("statement holds", e); }
-    const kept = await kv()?.get(STATEMENT_SEEN, { type: "json", cacheTtl: 60 }).catch(() => null);
-    if (kept && typeof kept === "object") seen = kept as Record<string, number>;
-  }
-  const map = statementHoldMap(data, from, (key, built) => {
-    const at = seen[key];
-    if (Number.isFinite(at)) return at;
-    seen[key] = built;
-    added = true;
-    return built;
-  });
-  if (added) await kv()?.put(STATEMENT_SEEN, JSON.stringify(seen)).catch(() => undefined);
-  STATEMENT_HOLDS = { from, map };
-  return map;
-};
-/** OMA_ESCROW_STORE_FROM (lib/ledgercore.ts escrowStoreFrom): NaN, off, unless the Worker sets an ISO date. */
-export const escrowStoreFromEnv = () => {
-  try { return escrowStoreFrom((cfEnv as unknown as { OMA_ESCROW_STORE_FROM?: unknown } | undefined)?.OMA_ESCROW_STORE_FROM); } catch { return NaN; }
-};
+export { escrowStoreFromEnv, statementHoldsFromEnv } from "@/lib/holdsenv";
 
 let WORLD: { key: string; at: number; world: World } | null = null;
 // (the longest steps read known, and the share of it under which a read counts as partial: getWorld. A new isolate
@@ -313,7 +283,8 @@ export async function holdingWorld(): Promise<World | null> {
   // (OMA_STATEMENT_HOLD_FROM too: its holds need no ledger)
   const storeFrom = escrowStoreFromEnv(), statements = await statementHoldsFromEnv();
   if (!Number.isFinite(storeFrom) && !statements.size) return null;
-  return computeWorld([], getProblem, new Map(), REPO, ESCROW_FROM, physics(), COMPENSATION, undefined, storeFrom, statements);
+  // (no compensation: whether a step's is held cannot be told without the ledger, so none is added, as without this)
+  return computeWorld([], getProblem, new Map(), REPO, ESCROW_FROM, physics(), [], undefined, storeFrom, statements);
 }
 
 /** Drops this isolate's ledger, shards and credits (about 150 MB), after the cron's renewal (lib/db.ts renewLedgerMerges):

@@ -66,11 +66,29 @@ test("the build's list: never read (from the date), read (no hold), flagged, and
     "mo-11": ["2026-12-21", "r", "key"],                                   // read, then a prize set
   });
   assert.equal(out.built, BUILT);
+  assert.equal(statementHolds({ ...args, treeAt: "2026-12-25T09:00:00.000Z" }).treeAt, "2026-12-25T09:00:00.000Z");
   assert.equal(out.known, "mo-1 mo-10 mo-11 mo-2 mo-3 mo-4 mo-5 mo-6 mo-7 mo-8 mo-9");
   // the same data, the same list; another reading changes the key (a new state, a new start)
   assert.deepEqual(statementHolds({ ...args, prize: (id) => id === "mo-11" }), out);
-  const again = statementHolds({ ...args, prize: (id) => id === "mo-11", community: { ...args.community, read: { ...args.community.read, "mo-7": { ...reading("b7"), needs_second: "b7", by: [...reading("b7").by, { who: "writer", id: 7, sure: true, blob: "b7", date: "2026-12-24" }] } } } });
-  assert.notEqual(again.s["mo-7"][2], out.s["mo-7"][2]);
+  // the key names what made it count: an author's or an unsure reading, an edit, a flag leave it (the start stays);
+  // a confirmed statement flagged later is "r" (it counted), not "f"
+  const more = (id, x) => ({ ...args.community.read[id], by: [...args.community.read[id].by, x] });
+  const withRead = (id, rec, extra = {}) => statementHolds({ ...args, prize: (i) => i === "mo-11", ...extra, community: { ...args.community, ...(extra.community ?? {}), read: { ...args.community.read, [id]: rec } } });
+  assert.equal(withRead("mo-7", { ...more("mo-7", { who: "writer", id: 7, sure: true, blob: "b7", date: "2026-12-24" }), needs_second: "b7" }).s["mo-7"][2], out.s["mo-7"][2]);
+  assert.equal(withRead("mo-8", more("mo-8", { who: "bo", id: 12, sure: false, blob: "b8", date: "2026-12-24" })).s["mo-8"][2], out.s["mo-8"][2]);
+  const edited = statementHolds({ ...args, prize: (id) => id === "mo-11", blob: (id) => (id === "mo-4" ? "b4newer" : blobs[id] ?? null) });
+  assert.deepEqual([edited.s["mo-4"][1], edited.s["mo-4"][2]], ["e", out.s["mo-4"][2]]);
+  const flaggedNow = statementHolds({ ...args, prize: (id) => id === "mo-11", community: { ...args.community, flagged: { ...args.community.flagged, "mo-4": {} } } });
+  assert.deepEqual([flaggedNow.s["mo-4"][1], flaggedNow.s["mo-4"][2]], ["r", out.s["mo-4"][2]]);
+  const checked = statementHolds({ ...args, prize: (id) => id === "mo-11", community: { ...args.community, checked: { "mo-1": {} }, flagged: { ...args.community.flagged, "mo-1": {} } } });
+  assert.equal(checked.s["mo-1"][1], "r");
+  // released, then held again for something new (a new reading of a new version, then an edit): a new key, a new start
+  const reread = withRead("mo-4", more("mo-4", { who: "ann", id: 11, sure: true, blob: "b4new", date: "2026-12-24" }));
+  assert.equal(reread.s["mo-4"], undefined);
+  const again = statementHolds({ ...args, prize: (id) => id === "mo-11", blob: (id) => (id === "mo-4" ? "b4newer" : blobs[id] ?? null),
+    community: { ...args.community, read: { ...args.community.read, "mo-4": more("mo-4", { who: "ann", id: 11, sure: true, blob: "b4new", date: "2026-12-24" }) } } });
+  assert.equal(again.s["mo-4"][1], "e");
+  assert.notEqual(again.s["mo-4"][2], out.s["mo-4"][2]);
   // the rule is enough(): a reading by an author, or of another version, does not count
   assert.equal(enough(reading("b3", [["writer", 7, true]]), false, "b3"), false);
   assert.equal(enough(reading("b3"), false, "other"), false);

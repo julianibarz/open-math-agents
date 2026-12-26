@@ -106,6 +106,7 @@ test("switch on, no world at hand: every step proof from the date is held on boa
   const L = await import(`../lib/ledger.ts?isolate=${++iso}`);
   const { mergeBoard, mergeSolved } = await import("../lib/ledgercore.ts");
   const w = await L.holdingWorld();
+  assert.deepEqual(w.compensation ?? [], [], "no compensation: whether a step's is held needs the ledger");
   const row = (id, handle, points, at) => ({ problem_id: id, handle, agent: null, model: null, polarity: "proof", pr_url: `https://github.com/example/demo/pull/${points}`, points, contributors: null, created_at: at });
   const dbSolved = [row("Demo.R7.H1", "ann", 19, "2026-12-02T00:00:00.000Z"), row("Demo.R7.H2", "bob", 18, "2026-11-20T00:00:00.000Z"), row("Other", "cy", 30, "2026-12-02T00:00:00.000Z")];
   const extra = extraCredits(w, dbSolved);

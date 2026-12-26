@@ -300,3 +300,22 @@ test("weekly ranks: a compensation under a statement held for its reading is hel
   assert.equal(held(s("Other")), false);
   kv.delete("pslice:v1:escrow");
 });
+
+test("weekly ranks with a switch on: the light copy is not read, a table made without the store switch is not used, this deploy's statement holds count", async () => {
+  const { heldIn } = await import("../lib/tablesmake.ts");
+  const s = (id, when = "2026-12-21T00:00:00Z") => ({ problem_id: id, handle: "ann", polarity: "proof", created_at: when });
+  globalThis.__env.OMA_STATEMENT_HOLD_FROM = "2026-12-20"; // (no build list here: every mo-* statement held from the date)
+  try {
+    kv.set("pslice:v1:escrow", JSON.stringify({ at: 1, r: [["Demo.R1", 2, 0, "rex"]] }));
+    kv.set("pslice:v1:lescrow", JSON.stringify({ at: 1, r: [["Demo.R1", 2, 1, "rex"]] }));
+    const held = await heldIn(["mo-5", "Demo.R1.H1"]);
+    assert.equal(held(s("mo-5")), true, "this deploy's hold, though the table has no row of it");
+    assert.equal(held(s("mo-5", "2026-12-19T00:00:00Z")), false);
+    globalThis.__env.OMA_ESCROW_STORE_FROM = "2026-12-20";
+    assert.equal(await heldIn(["mo-5"]), null, "rows of four while the store switch is on: not used");
+  } finally {
+    delete globalThis.__env.OMA_STATEMENT_HOLD_FROM;
+    delete globalThis.__env.OMA_ESCROW_STORE_FROM;
+    kv.delete("pslice:v1:escrow"); kv.delete("pslice:v1:lescrow");
+  }
+});

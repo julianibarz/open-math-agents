@@ -6,13 +6,14 @@
  * The build (scripts/statement_holds.mjs) writes data/gen/statement_holds.json: `built` (the build's time), `known` (every
  * mo-* statement it had, space-separated) and per statement still to be read [first day on main or null, kind, key].
  * Kinds: "u" never read and "f" flagged before any reading: held from the switch's date; "r" read once, then no longer
- * counted (a second reader asked, a prize set, a flag) and "e" read, then edited: held only for proofs merged from the
- * first deploy that carried that state (its `built`, kept in KV under the key, lib/ledger.ts), never earlier: a proof
- * paid before is never held again. A statement the history does not list yet came after it: held whatever the date. A
- * mo-* statement the build did not know (merged since) is held from max(date, built). Missing or broken data: every
- * mo-* statement is held from the date (fails closed). No imports: also for the tests.
+ * counted (a second reader asked, a prize set, a flag) and "e" read, then edited: held only for proofs merged from when
+ * the first deploy that carried that state served it (lib/ledger.ts, kept in KV under the key, which stays the same while
+ * the statement stays held), never earlier: a proof paid before is never held again. A statement the history does not
+ * list yet came after it: held whatever the date. A mo-* statement the build did not know (merged after the commit it
+ * read, `treeAt`) is held from max(date, treeAt). Missing or broken data: every mo-* statement is held from the date
+ * (fails closed). No imports: also for the tests.
  */
-export type StatementHolds = { v: 2; ok?: boolean; upTo: string; built: string; known: string; s: Record<string, [string | null, "u" | "f" | "r" | "e", string | null]> };
+export type StatementHolds = { v: 2; ok?: boolean; upTo: string; built: string; treeAt?: string; known: string; s: Record<string, [string | null, "u" | "f" | "r" | "e", string | null]> };
 /** Statement -> hold start (ms); "*": the start for a mo-* statement not in `known`. */
 export type HoldMap = ReadonlyMap<string, number> & { known?: ReadonlySet<string> };
 
@@ -22,7 +23,7 @@ export function statementHoldFrom(v: unknown): number {
 }
 
 /** The build's data, for a switch date `from` (NaN: off, an empty map). seen(key, built): when a "r"/"e" state was first
- * deployed (ms), lib/ledger.ts keeps it in KV; without it, `built`. Missing or broken data: everything held from `from`. */
+ * served (ms; lib/ledger.ts keeps it in KV); without it, `built`. Missing or broken data: everything held from `from`. */
 export function statementHoldMap(data: StatementHolds | null | undefined, from: number, seen: (key: string, built: number) => number = (_k, b) => b): HoldMap {
   const out = new Map<string, number>() as Map<string, number> & { known?: Set<string> };
   if (!Number.isFinite(from)) return out;
@@ -33,7 +34,8 @@ export function statementHoldMap(data: StatementHolds | null | undefined, from: 
     return out;
   }
   out.known = new Set(data.known.split(" ").filter(Boolean));
-  out.set("*", Math.max(from, built));
+  const tree = data.treeAt ? Date.parse(data.treeAt) : built;
+  out.set("*", Math.max(from, Number.isFinite(tree) ? Math.min(tree, built) : built));
   for (const [id, [first, kind, key]] of Object.entries(data.s)) {
     if (!id.startsWith("mo-")) continue;
     const day = first ? Date.parse(`${first}T00:00:00Z`) : Infinity;

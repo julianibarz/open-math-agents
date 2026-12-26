@@ -1424,7 +1424,7 @@ async function profileMeanwhile(handle: string): Promise<Profile | null> {
   const points = new Map(rows.map((s) => [s.problem_id, s.points]));
   const table = await K.readEscrowHeld();
   // (OMA_STATEMENT_HOLD_FROM on: the statement hold too, which the table would carry)
-  const { statementHoldsFromEnv } = await import("@/lib/ledger"), { statementHeld } = await import("@/lib/statementholdcore");
+  const { statementHoldsFromEnv } = await import("@/lib/holdsenv"), { statementHeld } = await import("@/lib/statementholdcore");
   const stmt = table ? null : statementHeld(await statementHoldsFromEnv());
   const step = (s: { problem_id: string; created_at: string }) => STEP_RE.test(s.problem_id) && Date.parse(s.created_at) >= ESCROW_FROM && !points.get(s.problem_id);
   const held = table ?? (stmt ? Object.assign((s: Parameters<typeof step>[0]) => stmt(s) || step(s), { why: stmt.why }) : step);
@@ -1467,7 +1467,7 @@ async function profileFromSlice(handle: string): Promise<{ value: Profile | null
   // Without a step proof with points in the database's profile or a compensation, the escrow holds nothing (held is
   // false for any other id).
   // (OMA_STATEMENT_HOLD_FROM on: any proof may be held, so the table is always read then)
-  const { statementHoldsFromEnv } = await import("@/lib/ledger");
+  const { statementHoldsFromEnv } = await import("@/lib/holdsenv");
   const held = needsEscrow(p?.solutions) || hasCompensation(handle) || (await statementHoldsFromEnv()).size ? await K.readEscrowHeld() : noneHeld;
   if (!held) return null;
   const value = applyProfileSlice(p, handle, s.slice, held, compensationList()), asked = p !== null;

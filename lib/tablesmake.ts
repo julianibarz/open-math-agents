@@ -4,7 +4,7 @@ import { BADGES_KEY, badgesKeep, deskOnline, LABS_KEEP, LABS_KEY, LABS_TTL, CRON
 import { globalCopyAt, kvJsonKey, renewGlobal } from "@/lib/edgecache";
 import { COMPARE_ENABLED, RANKINGS_ENABLED } from "@/lib/flags";
 import { statementOf } from "@/lib/statementholdcore";
-import { COMPENSATION_PREFIX, compensationHeld, heldFromTable, prKey, type Credit, type EscrowRow, type World } from "@/lib/ledgercore";
+import { COMPENSATION_PREFIX, compensationHeld, ESCROW_FROM, heldFromTable, heldOr, prKey, type Credit, type EscrowRow, type World } from "@/lib/ledgercore";
 import type { Accepted } from "@/lib/profileslice";
 import { ESCROW, LIGHT_ESCROW } from "@/lib/profileslicekv";
 import { STEP_RE } from "@/lib/steps";
@@ -124,7 +124,11 @@ export async function heldIn(ids: string[]): Promise<((s: Parameters<World["held
   // (OMA_STATEMENT_HOLD_FROM: the rows of their statements too, and the one for statements the build did not know)
   const statements = [...new Set(ids.map((id) => `@${statementOf(id)}`)), "@*"];
   const tables: World["held"][] = [];
-  for (const key of [ESCROW, LIGHT_ESCROW]) {
+  // (either switch on: the light copy, made only with both off, is not read; a table made without OMA_ESCROW_STORE_FROM
+  // is not used while it is on; this deploy's statement holds on top of the table's)
+  const [{ escrowStoreFromEnv, statementHoldsFromEnv }, { statementHeld }] = await Promise.all([import("@/lib/holdsenv"), import("@/lib/statementholdcore")]);
+  const storeFrom = escrowStoreFromEnv(), stmt = statementHeld(await statementHoldsFromEnv());
+  for (const key of Number.isFinite(storeFrom) || stmt ? [ESCROW] : [ESCROW, LIGHT_ESCROW]) {
     const t = await kv()?.get(key, { type: "text", cacheTtl: 60 });
     if (typeof t !== "string" || !t.endsWith("]}")) continue;
     const rows: EscrowRow[] = [];
@@ -136,7 +140,8 @@ export async function heldIn(ids: string[]): Promise<((s: Parameters<World["held
       const i = t.indexOf(`[${JSON.stringify(id)},`);
       if (i >= 0) rows.push(JSON.parse(t.slice(i, t.indexOf("]", i) + 1)));
     }
-    tables.push(heldFromTable(rows));
+    if (Number.isFinite(storeFrom) && /\[("(?:[^"\\]|\\.)*"),\d+,\d+,"(?:[^"\\]|\\.)*"\]/.test(t)) continue;
+    tables.push(heldOr(heldFromTable(rows, ESCROW_FROM, storeFrom), stmt));
   }
   return tables.length ? (s) => tables.every((held) => held(s)) : null; // (released in either: a release is for good)
 }

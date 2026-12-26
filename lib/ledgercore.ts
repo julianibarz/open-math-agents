@@ -728,9 +728,10 @@ const stepCount = (ids: string[]) => ids.reduce((n, id) => Math.max(n, Number(/\
 
 /** `held` of a world from its escrowTable alone: the same answer for any solution (the escrow looks only at the step's
  * reduction: its number of steps, whether its tree is released, its author). */
-export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM): Held {
+export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM, storeFromNow = NaN): Held {
   const byId = new Map<string, Exclude<EscrowRow, StatementRow>>(), statementRows: StatementRow[] = [];
-  let storeFrom = NaN; // (OMA_ESCROW_STORE_FROM: its date, from any row of seven)
+  // (OMA_ESCROW_STORE_FROM: its date, from any row of seven; else the Worker's own, for rows that have no reduction in them)
+  let storeFrom = storeFromNow;
   for (const r of rows) {
     if (isStatementRow(r)) { statementRows.push(r); continue; }
     byId.set(r[0], r);
@@ -742,6 +743,15 @@ export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM): Held
   const byStatement = (s: Payable) => { const from = holdStart(statements, s.problem_id); return from !== undefined && Date.parse(s.created_at) >= from; };
   return Object.assign((s: Payable) => byStatement(s) || escrow(s), {
     why: (s: Payable) => (byStatement(s) && !(s.polarity === "disproof" && escrow(s)) ? "statement" as const : null),
+  });
+}
+/** A table's predicate with the Worker's own statement holds on top (lib/statementholdcore.ts statementHeld): a table
+ * written by an earlier deploy may lack a hold this one has. Held in either is held (a release in the table holds on
+ * until the statement's next table; a start never moves earlier, so nothing paid is held again). */
+export function heldOr(held: Held, stmt: ((s: Payable) => boolean) | null): Held {
+  if (!stmt) return held;
+  return Object.assign((s: Payable) => held(s) || stmt(s), {
+    why: (s: Payable) => held.why?.(s) ?? (!held(s) && stmt(s) ? "statement" as const : null),
   });
 }
 function escrowFromRows(byId: Map<string, Exclude<EscrowRow, StatementRow>>, escrowFrom: number, storeFrom = NaN): (s: Payable) => boolean {
