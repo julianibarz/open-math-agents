@@ -353,26 +353,28 @@ def correction_id(pid):
     if not m or pid in PROBLEMS or is_extra(pid):
         return None
     base, k = m[1], int(m[2])   # (one suffix: a base may itself end in -c<k>)
+    # (the base is a problem of the catalogue or one waiting for a statement: never an edition, never a statement
+    # file no listing knows)
+    if not (base in PROBLEMS or is_extra(base)):
+        return None
     return base, k, base if k == 2 else f"{base}-c{k - 1}"
 
 
 def corrected_problem(pid):
-    c = correction_id(pid)
-    if not c:
-        return False
-    root = c[0]
-    while correction_id(root):   # (an earlier edition: its own base)
-        root = correction_id(root)[0]
-    return root in PROBLEMS or is_extra(root)
+    return correction_id(pid) is not None
 
 
 def correction_issues(pid, source):
-    c, lines = correction_id(pid), source.splitlines()
+    # (lines as lib/corrections.ts splits them: at \n only, an optional \r before it)
+    c, lines = correction_id(pid), re.split(r"\r?\n", source)
     if not c:
         return (["-- corrects: is only allowed on a correction ID (-c2 through -c99)"]
                 if any(re.match(r"^[ \t]*--[ \t]*corrects[ \t]*:", line) for line in lines) else [])
     base, k, parent = c
     issues = []
+    if base in TWIN:
+        # (a twin listing settles both ids; an edition is not in it, so a maintainer corrects these by hand)
+        issues.append(f"{base} has a twin in data/twins.json ({TWIN[base]}): its statement is corrected by a maintainer, not here")
     if not lines or lines[0] != f"-- corrects: {parent}":
         issues.append(f"first line must be exactly -- corrects: {parent}")
     if not Path(f"statements/{parent}.lean").is_file():
