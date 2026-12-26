@@ -156,4 +156,10 @@ test("joined tables: the same date joins releases; another setting or date is no
   // another date: not joined
   const other = seven(); for (const r of other) { r[6] = r[6] + 1; if (r[0] === "Demo.R2") r[4] = 1; }
   assert.equal(joinEscrow(seven(), other).find((r) => r[0] === "Demo.R2")[4], 0);
+  // a row the newer copy lacks is not taken from a copy of the other setting, whichever way the switch was turned
+  const released = (t) => t.map((r) => (r[0] === "Demo.R1" ? r : [...r.slice(0, 2), 1, ...r.slice(3)]));
+  assert.ok(!joinEscrow(seven().filter((r) => r[0] !== "Demo.R2"), released(four())).some((r) => r[0] === "Demo.R2"));
+  assert.ok(joinEscrow(seven().filter((r) => r[0] !== "Demo.R2"), released(four())).every((r) => r.length === 7));
+  assert.ok(joinEscrow(four().filter((r) => r[0] !== "Demo.R2"), seven()).every((r) => r.length === 4));
+  assert.ok(!joinEscrow(four().filter((r) => r[0] === "Demo.R1"), released(seven())).some((r) => r[0] !== "Demo.R1"));
 });

@@ -91,15 +91,15 @@ export function joinSlices(newer: SliceJSON, older: SliceJSON): SliceJSON {
 /** The same for the escrow table: a tree released in either copy is released (a release is for good). Changes the rows of `newer`. */
 export function joinEscrow(newer: EscrowRow[], older: EscrowRow[]): EscrowRow[] {
   const by = new Map(newer.map((r) => [r[0], r]));
-  // (OMA_ESCROW_STORE_FROM: rows of seven from another setting of the switch, or another date, are not joined into a
-  // table of this one: a newer table of four leaves out the store's own rows and reads the ledger's as rows of four)
+  // (OMA_ESCROW_STORE_FROM: only rows of the same setting of the switch, and the same date, are joined: a row of four
+  // and a row of seven do not say the same release, whichever way the switch was turned)
   const off = newer.length > 0 && newer[0].length === 4, date = newer[0]?.length === 7 ? newer[0][6] : undefined;
   for (const o of older) {
-    if (o.length === 7 && (off ? o[5] && !o[3] : date !== undefined && o[6] !== date)) continue;
+    if (off ? o.length !== 4 : date !== undefined && (o.length !== 7 || o[6] !== date)) continue;
     const r = by.get(o[0]);
-    if (!r) newer.push(off && o.length === 7 ? [o[0], o[1], o[2], o[3]] : o);
+    if (!r) newer.push(o);
     else {
-      if (o[2] && !(off && o.length === 7)) r[2] = 1; // (a row of seven's third field is the release before the date)
+      if (o[2]) r[2] = 1;
       if (r.length === 7 && o.length === 7 && o[4]) r[4] = 1; // (its release counting store reductions: for good too)
     }
   }
