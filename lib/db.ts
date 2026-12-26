@@ -1045,17 +1045,21 @@ function publishSlices(b: LedgerBase) {
  * read, or the merge failed). Not cached here: every caller goes through ledgerCached. */
 async function withLedger<T>(key: string, raw: () => Promise<T>, merge: (v: T, b: LedgerBase) => T): Promise<{ value: T; ok: boolean }> {
   const [v, b] = await Promise.all([raw(), ledgerBase()]);
-  if (!b) {
-    // (a hold switch on: never the database's rows as they are, which pay what is held; the last good copy, kept by
-    // cachedIfOk's callers, or an error)
+  // (a hold switch on: never the database's rows as they are, which pay what is held; the last good copy, kept by
+  // cachedIfOk's callers, or an error)
+  const holdsOn = async () => {
     const { escrowStoreFromEnv, statementHoldsClosed } = await import("@/lib/holdsenv");
-    if (Number.isFinite(escrowStoreFromEnv()) || statementHoldsClosed().size) throw new Error("ledger: no base while a hold switch is on");
+    return Number.isFinite(escrowStoreFromEnv()) || statementHoldsClosed().size > 0;
+  };
+  if (!b) {
+    if (await holdsOn()) throw new Error("ledger: no base while a hold switch is on");
     return { value: v, ok: false };
   }
   try {
     return { value: merge(v, b), ok: !b.part };
   } catch (e) {
     console.error("ledger merge", key, e);
+    if (await holdsOn()) throw e;
     return { value: v, ok: false };
   }
 }

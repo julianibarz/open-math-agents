@@ -40,8 +40,9 @@ export function statementHolds({ ids, blob, history, readings, community, open, 
     const once = confirmed(id) || counted.length > 0 || marked.length > 0;
     const key = () => {
       const sure = by.filter((x) => x?.sure === true && counted.includes(x.blob) && enough({ ...weak, by: [x] }, false, x.blob)).map((x) => `${x.id}:${x.blob}`);
-      // (the marks only once there are some: the keys of records without them stay as they were)
-      const k = [id, [...new Set(sure)].sort(), confirmed(id), ...(marked.length ? [marked] : [])];
+      // (with marks, they alone name what made it count (they are never erased): clearing or changing the readings
+      // keeps the key, so a statement held all along keeps its start; without marks, the sure readings, as before)
+      const k = marked.length ? [id, confirmed(id), marked] : [id, [...new Set(sure)].sort(), confirmed(id)];
       return createHash("sha256").update(JSON.stringify(k)).digest("hex").slice(0, 20);
     };
     if (flagged(id)) { s[id] = once ? [f, "r", key()] : [f, "f", null]; continue; }

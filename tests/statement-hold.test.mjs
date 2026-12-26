@@ -274,3 +274,18 @@ test("first_read_at: readings cleared (a flag, sure to not sure, a reader's new 
   // a bad mark (not a blob, not a time) counts for nothing
   assert.equal(statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([], { x: "2026-12-22", [B]: "soon" }) } } }).s["mo-3"][1], "u");
 });
+
+test("first_read_at: while a statement stays held, clearing or changing its readings keeps the key (the start never jumps forward)", () => {
+  const B1 = "a".repeat(40), B2 = "c".repeat(40), mark = { [B1]: "2026-12-22T00:00:00Z" };
+  const args = { ids: ["mo-3"], blob: () => B2, history, built: BUILT, open: {}, community: {} };
+  const rec = (by) => ({ ...reading(B1, by), first_read_at: mark });
+  const k1 = statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([["ann", 11, true, B1]]) } } }).s["mo-3"];
+  const k2 = statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([["ann", 11, false, B2]]) } } }).s["mo-3"];
+  const k3 = statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([]) } }, community: { flagged: { "mo-3": {} } } }).s["mo-3"];
+  assert.equal(k1[1], "e");
+  assert.equal(k2[2], k1[2], "a reader's new unsure line for the edit");
+  assert.equal(k3[2], k1[2], "readings cleared on a flag");
+  // a new version read once adds a mark: a new key (released in between, a new episode later)
+  const k4 = statementHoldsOf({ ...args, readings: { read: { "mo-3": { ...rec([]), first_read_at: { ...mark, [B2]: "2026-12-24T00:00:00Z" } } } }, community: { flagged: { "mo-3": {} } } }).s["mo-3"];
+  assert.notEqual(k4[2], k1[2]);
+});
