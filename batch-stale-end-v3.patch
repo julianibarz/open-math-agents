@@ -1,0 +1,189 @@
+diff -ruN a/.github/workflows/batch-pr.yml b2/.github/workflows/batch-pr.yml
+--- a/.github/workflows/batch-pr.yml
++++ b2/.github/workflows/batch-pr.yml
+@@ -1135,6 +1135,10 @@
+           REPO: ${{ github.repository }}
+           PR: ${{ inputs.pr || '' }}
+           LANES_REST: ${{ vars.LANES_REST || '1' }}   # (0: a batch is read with Git alone, tools/lane_rest.sh)
++          # main's clone kept STALE (could not be brought up to date at setup): the loop ends once main-clone gives out a
++          # newer one, and its restart starts from it (tools/batch_lib.sh stale_clone_newer; variable BATCH_STALE_END=0: off)
++          BATCH_STALE_COPY: ${{ (steps.ws_reuse.outputs.stale == '1' || steps.mirror_cache_use.outputs.stale == '1' || steps.co_cache_use.outputs.stale == '1') && '1' || '0' }}
++          BATCH_STALE_END: ${{ (vars.MAIN_CLONE_ARTIFACT || '1') != '0' && (vars.BATCH_STALE_END || '1') || '0' }}   # (no artifact taken: nothing to restart for)
+           # Git's own stall limit for this step (repository variables; empty, the default: off, as before): a Git transfer
+           # here (fetch or push, the loop's batches and site claims alike) that moves fewer than BATCH_GIT_LOW_SPEED_LIMIT
+           # bytes a second, on average over BATCH_GIT_LOW_SPEED_TIME seconds, ends with "Operation too slow" and is handled
+@@ -1386,7 +1390,8 @@
+           PR: ${{ inputs.pr || '' }}
+         run: |
+           start=$(cat "$RUNNER_TEMP/work-start" 2>/dev/null || echo 0)
+-          if [[ -z $PR ]] && (( $(date +%s) - start < 1800 )); then
++          # (a loop that ended for a newer clone of main, tools/batch_lib.sh stale_clone_newer, is restarted at once)
++          if [[ -z $PR && ! -s $RUNNER_TEMP/stale-end ]] && (( $(date +%s) - start < 1800 )); then
+             echo "the loop ended within 30 minutes: not restarted (the schedule starts the next)"; exit 0
+           fi
+           # until 293 minutes after the job started (its limit is 300); each call is cut off after 60 seconds
+diff -ruN a/.github/workflows/test.yml b2/.github/workflows/test.yml
+--- a/.github/workflows/test.yml
++++ b2/.github/workflows/test.yml
+@@ -220,7 +220,7 @@
+         run: bash tests/test_batch_list.sh && bash tests/test_open_share.sh && bash tests/test_open_heads.sh && bash tests/test_open_map_main.sh && bash tests/test_open_map_throttle.sh && bash tests/test_open_map_rest.sh && bash tests/test_open_map_hold.sh && bash tests/test_batch_discovery.sh && bash tests/test_batch_early.sh && bash tests/test_batch_heads.sh && bash tests/test_batch_merge_heads.sh && bash tests/test_batch_pr.sh
+       - name: The open batches' map on a main read over REST, and its kept file lists (.github/batch-map-rest-main; off unless it holds exactly "on")
+         id: map_main
+-        run: bash tests/test_batch_map_rest_main.sh && bash tests/test_batch_map_rest_main_stale.sh && bash tests/test_batch_map_kept_stale.sh && bash tests/test_batch_map_whole.sh   # (the first one runs test_batch_map_rest_main_backoff.py and test_batch_map_kept.sh too)
++        run: bash tests/test_batch_map_rest_main.sh && bash tests/test_batch_map_rest_main_stale.sh && bash tests/test_batch_map_kept_stale.sh && bash tests/test_batch_map_whole.sh && bash tests/test_batch_stale_end.sh   # (the first one runs test_batch_map_rest_main_backoff.py and test_batch_map_kept.sh too)
+       - name: Report which step failed
+         if: failure()
+         run: echo "::error title=failed steps::discovery=${{ steps.discovery.outcome }} map_main=${{ steps.map_main.outcome }}"
+diff -ruN a/tests/test_batch_stale_end.sh b2/tests/test_batch_stale_end.sh
+--- a/tests/test_batch_stale_end.sh
++++ b2/tests/test_batch_stale_end.sh
+@@ -0,0 +1,67 @@
++#!/usr/bin/env bash
++# A loop job that kept a STALE copy of main ends once main-clone.yml gives out a newer clone (tools/batch_lib.sh
++# stale_clone_newer, tools/batch_pr.sh --loop, batch-pr.yml): when, how often it asks, what it believes, the switch, and
++# the restart at once. Offline: gh replaced by jq over local answers. Run: bash tests/test_batch_stale_end.sh
++set -uo pipefail
++here=$(cd "$(dirname "$0")/.." && pwd)
++T=$(mktemp -d) && [[ -d $T ]] || exit 1; trap 'rm -rf "$T"' EXIT
++FAILS=0; fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
++mkdir -p "$T/bin"
++# gh api <path> --jq <filter>: the answer in $T/artifacts.json or $T/run.<id>.json, through jq; $T/down: refused
++cat > "$T/bin/gh" <<STUB
++#!/usr/bin/env bash
++echo "\$*" >> "$T/calls"; [[ ! -e $T/down ]] || exit 1
++case "\$2" in
++  *actions/artifacts\?*) f=$T/artifacts.json ;;
++  *actions/runs/*) f=$T/run.\${2##*/}.json ;;
++  *) exit 1 ;;
++esac
++[[ -e \$f ]] || exit 1; jq -r "\${@: -1}" "\$f"
++STUB
++chmod +x "$T/bin/gh"; export PATH="$T/bin:$PATH" REPO=o/r
++source "$here/tools/batch_lib.sh" || { echo "cannot load tools/batch_lib.sh"; exit 1; }
++iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
++NOW=$(date +%s)
++art() {  # <made> <run> [head_repository_id] [expired]
++  echo '{"name": "oma-ws-clone", "expired": '"${4:-false}"', "created_at": "'"$(iso "$1")"'", "workflow_run": {"id": '"$2"', "head_branch": "main", "repository_id": 1, "head_repository_id": '"${3:-1}"'}}'
++}
++arts() { { echo '{"artifacts": ['; local first=1; for a in "$@"; do (( first )) || echo ,; first=0; echo "$a"; done; echo ']}'; } > "$T/artifacts.json"; }
++run() { echo '{"path": "'"${3:-.github/workflows/main-clone.yml}"'", "head_branch": "main", "conclusion": '"$2"'}' > "$T/run.$1.json"; }
++ask() { : > "$T/calls"; RC=0; STALE_CHECKED=${CHECKED:-0} stale_clone_newer 2> "$T/err" || RC=$?; }
++export STALE_SINCE=$(( NOW - 3600 ))
++run 50 '"success"'; run 51 null; run 52 '"failure"'; run 53 '"success"' .github/workflows/other.yml
++arts "$(art $(( NOW - 600 )) 50)" "$(art $(( NOW - 7200 )) 9)"
++BATCH_STALE_COPY=0 ask; (( RC == 1 )) && [[ ! -s $T/calls ]] || fail "a fresh copy: ends, or asks GitHub"
++export BATCH_STALE_COPY=1
++ask; (( RC == 0 )) && grep -q 'the loop ends' "$T/err" || fail "stale, a newer clone of a successful run: goes on ($(cat "$T/err"))"
++BATCH_STALE_END=0 ask; (( RC == 1 )) && [[ ! -s $T/calls ]] || fail "BATCH_STALE_END=0: still asks or ends"
++CHECKED=$(( NOW - 30 )) ask; (( RC == 1 )) && [[ ! -s $T/calls ]] || fail "asked again within 600 s"
++CHECKED=$(( NOW - 30 )) BATCH_STALE_CHECK_SECONDS=10 ask; (( RC == 0 )) || fail "BATCH_STALE_CHECK_SECONDS"
++STALE_SINCE= ask; (( RC == 1 )) && [[ ! -s $T/calls ]] || fail "no loop start: ends"
++arts "$(art $(( NOW - 7200 )) 50)"; ask; (( RC == 1 )) && grep -q 'no newer clone' "$T/err" || fail "only an older clone: ends"
++arts "$(art $(( NOW - 600 )) 51)" "$(art $(( NOW - 7200 )) 50)"; ask; (( RC == 1 )) && grep -q 'no newer clone' "$T/err" || fail "the newer clone's run still running: ends"
++arts "$(art $(( NOW - 600 )) 52)"; ask; (( RC == 1 )) || fail "the newer clone's run failed: ends"
++arts "$(art $(( NOW - 600 )) 53)"; ask; (( RC == 1 )) || fail "a newer artifact of that name from another workflow: ends"
++arts "$(art $(( NOW - 600 )) 50 2)"; ask; (( RC == 1 )) || fail "a newer artifact from a fork's run: ends"
++arts "$(art $(( NOW - 600 )) 50 1 true)"; ask; (( RC == 1 )) || fail "an expired newer artifact: ends"
++arts "$(art $(( NOW - 600 )) 51)" "$(art $(( NOW - 900 )) 50)"; ask; (( RC == 0 )) || fail "the newest is not finished, the one before it is newer and good: goes on"
++arts "$(art $(( NOW - 600 )) 51)" "$(art $(( NOW - 7200 )) 50)"; ask; (( RC == 1 )) || fail "the good one is older than the job: ends"
++five=(); for k in 1 2 3 4 5; do five+=("$(art $(( NOW - 100 * k )) 51)"); done; arts "${five[@]}" "$(art $(( NOW - 900 )) 50)"; ask; (( RC == 1 )) && [[ $(grep -c 'actions/runs/' "$T/calls") == 5 ]] || fail "five asked about at most ($(grep -c 'actions/runs/' "$T/calls"))"
++arts "$(art $(( NOW - 600 )) 50)"; touch "$T/down"; ask; (( RC == 1 )) || fail "GitHub silent: ends"; rm "$T/down"
++echo 'not json' > "$T/artifacts.json"; ask; (( RC == 1 )) || fail "an answer that cannot be read: ends"
++# the wiring: the loop asks at each pass and between batches, ends without a claim or a wait, and is restarted at once
++L=$here/tools/batch_pr.sh; Y=$here/.github/workflows/batch-pr.yml
++grep -q 'STALE_SINCE=$(cat "${RUNNER_TEMP:-/nonexistent}/job-start" 2>/dev/null)' "$L" && grep -q 'STALE_CHECKED=0; stale_stop=0' "$L" || fail "the loop's start"
++[[ $(grep -c 'if stale_clone_newer; then stale_stop=1;' "$L") == 3 ]] && grep -q '(( stale_stop )) || ! stale_clone_newer || stale_stop=1' "$L" || fail "asked at each pass, after the first claim, between batches, after each landing"
++grep -q '(( ! stale_stop )) || break' "$L" || fail "a site claim or an idle wait after it"
++grep -q 'date +%s > "$RUNNER_TEMP/stale-end"' "$L" || fail "the restart's mark"
++python3 -I - "$Y" <<'PY' || fail "batch-pr.yml"
++import sys, yaml
++steps = yaml.safe_load(open(sys.argv[1]))["jobs"]["batch"]["steps"]; s = {x.get("id") or x.get("name"): x for x in steps}
++e = s["work"]["env"]
++assert e["BATCH_STALE_COPY"] == "${{ (steps.ws_reuse.outputs.stale == '1' || steps.mirror_cache_use.outputs.stale == '1' || steps.co_cache_use.outputs.stale == '1') && '1' || '0' }}"
++assert e["BATCH_STALE_END"] == "${{ (vars.MAIN_CLONE_ARTIFACT || '1') != '0' && (vars.BATCH_STALE_END || '1') || '0' }}"
++assert "! -s $RUNNER_TEMP/stale-end ]] && (( $(date +%s) - start < 1800 ))" in s["Start the next loop"]["run"]
++PY
++if (( FAILS )); then echo "test_batch_stale_end: $FAILS failure(s)"; exit 1; fi
++echo "test_batch_stale_end: all passed"
+diff -ruN a/tools/batch_lib.sh b2/tools/batch_lib.sh
+--- a/tools/batch_lib.sh
++++ b2/tools/batch_lib.sh
+@@ -3515,3 +3515,31 @@
+       mv -f "$k" "$f" || rm -f "$k"
+   } 9>> "$f.lock"
+ }
++
++# stale_clone_newer: 0 when this job kept a STALE copy of main (batch-pr.yml: main's clone could not be brought up to date,
++# BATCH_STALE_COPY=1) and main-clone.yml has given out a newer one since STALE_SINCE (epoch s: the job's start, before it
++# took its copy): the loop then ends and its restart starts from that clone. A job reads its copy once, at setup: 26 Dec,
++# the jobs of 05:09Z kept the 25 Dec copy, every read of main failed for 300 s, and main-clone's recovery at 06:11Z reached
++# none of them until they ended at 08:40-09:08Z. Asked at most every BATCH_STALE_CHECK_SECONDS (600) after the first time;
++# BATCH_STALE_END=0: never. Of the artifacts made since STALE_SINCE, newest first, the first five are asked about; anything
++# not known (a read that fails, a run not finished or not successful): not newer, the loop goes on as before. (A clone made
++# between the job's start and its take is the one it took: one needless restart, the next run's start being later.)
++stale_clone_newer() {
++  [[ ${BATCH_STALE_COPY:-0} == 1 && ${BATCH_STALE_END:-1} != 0 && ${STALE_SINCE:-} =~ ^[0-9]+$ ]] || return 1
++  local every=${BATCH_STALE_CHECK_SECONDS:-600} now made run path k=0
++  [[ $every =~ ^[0-9]{1,5}$ ]] || every=600
++  now=$(date +%s); (( now - ${STALE_CHECKED:-0} >= 10#$every )) || return 1
++  STALE_CHECKED=$now
++  while read -r made run; do
++    k=$(( k + 1 )); (( k <= 5 )) || break
++    path=$(timeout 60 gh api "repos/$REPO/actions/runs/$run" --jq '"\(.path | sub("@(refs/heads/)?main$"; "")) \(.head_branch) \(.conclusion)"' 2>/dev/null) || path=""
++    if [[ $path == ".github/workflows/main-clone.yml main success" ]]; then
++      echo "$(date -u +%H:%M:%S) main's copy kept STALE, and main-clone gave out a newer one at $(date -u -d "@$made" +%H:%M:%S) (run $run): the loop ends, its restart starts from it" >&2
++      return 0
++    fi
++  done < <(timeout 60 gh api "repos/$REPO/actions/artifacts?name=oma-ws-clone&per_page=20" --jq \
++    '.artifacts[] | select(.name == "oma-ws-clone" and .expired == false and .workflow_run.head_branch == "main" and .workflow_run.head_repository_id == .workflow_run.repository_id) | "\(.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) \(.workflow_run.id)"' 2>/dev/null |
++    grep -E '^[0-9]+ [0-9]+$' | awk -v s="$STALE_SINCE" '$1 > s' | sort -k1,1nr)
++  echo "$(date -u +%H:%M:%S) main's copy kept STALE: no newer clone of a successful main-clone run since $(date -u -d "@$STALE_SINCE" +%H:%M:%S) ($k asked about)" >&2
++  return 1
++}
+diff -ruN a/tools/batch_pr.sh b2/tools/batch_pr.sh
+--- a/tools/batch_pr.sh
++++ b2/tools/batch_pr.sh
+@@ -339,7 +339,12 @@
+       rm -f "$BC.open-paths.tagged" "$BC.open-paths.recheck" "$BC.open-paths.recheck.ls" "$BC.open-paths.expired" "$BC.open-paths.main"
+       rm -f "$BC.open-paths.recheck.rest."*
+     }
++    # (tools/batch_lib.sh stale_clone_newer: since the job's start, before its copy was taken (each runner's own, minutes apart at most); asked
++    # first at the loop's start, then at most every 10 minutes: at each pass, between batches, after each pass's landing)
++    STALE_SINCE=$(cat "${RUNNER_TEMP:-/nonexistent}/job-start" 2>/dev/null) && [[ $STALE_SINCE =~ ^[0-9]{10}$ ]] || STALE_SINCE=$(date +%s)
++    STALE_CHECKED=0; stale_stop=0
+     while (( $(date +%s) < end )); do
++      if stale_clone_newer; then stale_stop=1; break; fi
+       if (( ! first_pass && end - $(date +%s) < pass_min_left )); then
+         echo "$(date -u +%H:%M:%S) under ${pass_min_left}s of the loop left: no new pass" >&2; break
+       fi
+@@ -411,6 +416,7 @@
+       # (the first pass's extra claim, before its batches; shard 0 sweeping alone takes no batch, so its pass's own
+       # claim below is enough)
+       if (( first_pass )); then first_pass=0; (( sweep_only )) || site_pass; pass_start=$(date +%s); fi   # (the batches still get their pass)
++      if stale_clone_newer; then stale_stop=1; end=$(date +%s); fi   # (shard 0 sweeping alone and NOLOCAL take no batch)
+       if (( NOLOCAL )); then echo "$(date -u +%H:%M:%S) $nolocal_msg: no batch checked in this pass" >&2; fi
+       (( NOLOCAL )) || while read -r n author _opened; do
+         li=$(( li + 1 )); isblk=$(( li <= BLOCKERS ))
+@@ -433,6 +439,7 @@
+         [[ -z ${author:-} || -z ${this_pass[${author,,}]:-} ]] || continue
+         [[ -z ${author:-} ]] || this_pass[${author,,}]=1
+         (( $(date +%s) < end )) || break
++        if stale_clone_newer; then stale_stop=1; end=$(date +%s); break; fi
+         # the pass is over (BATCH_PASS_MINUTES, once a batch was taken): the group lands, the queue is read again
+         # (and not before one batch in the order as before was taken: blockers that ran past the whole pass do not end it)
+         if (( did && ord_taken && $(date +%s) - pass_start >= pass_len )); then
+@@ -454,10 +461,14 @@
+       done < "$BC.order"
+       (( held_n == 0 )) || echo "$(date -u +%H:%M:%S) $held_n batches wait for the next pass: an earlier open batch from another author (#$held_by) could not be read yet (filing order)" >&2
+       land_group
++      (( stale_stop )) || ! stale_clone_newer || stale_stop=1
++      (( ! stale_stop )) || break   # (no site claim, no idle wait: the loop ends for a newer clone)
+       site_pass
+       (( did )) || sleep "${BATCH_IDLE_SLEEP:-120}"
+     done
+     land_group
++    # (ended for a newer clone: batch-pr.yml's Start the next loop restarts it at once, not only after 30 minutes)
++    if (( stale_stop )) && [[ -n ${RUNNER_TEMP:-} ]]; then date +%s > "$RUNNER_TEMP/stale-end" || true; fi
+     exit 0 ;;
+   --land-group)  # batches the loop checked (their saved state in $BC.<n>) land in ONE push: each one's commit (the head
+                  # as second parent, as alone) on top of the one before; then each is credited and reported as alone
