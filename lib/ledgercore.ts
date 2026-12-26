@@ -361,6 +361,8 @@ const isResultCredit = (id: string) => id.startsWith(PHYSICS_PREFIX) || id.start
 export const COMPENSATION_PREFIX = "compensation:";
 /** The kind of a compensation record for a proof the reduction cap left uncredited (compensationRecords). */
 export const CAP_FORGOTTEN = "cap-forgotten";
+/** A site-lane landing's receipt as a cap-forgotten record's pr (no pull request): "receipt:<seq>". */
+const RECEIPT_RE = /^receipt:[1-9][0-9]{0,11}$/;
 export const isCompensation = (id: string) => id.startsWith(COMPENSATION_PREFIX);
 export type CompensationRecord = Record<string, unknown>;
 /** A valid compensation record (compensationRecords): its credit, the compensated problem and the merged proof's time. */
@@ -391,8 +393,11 @@ export function compensationRows(comp: CompensationCredit[], handle: string, hel
     const h = r.credit.points > 0 && compensationHeld(held, r);
     const pts = capPaid(r, paid?.get(r.problem));
     return { problem_id: r.problem, pr_url: r.credit.pr_url, points: h ? 0 : pts, ...(h ? { held: pts } : {}), created_at: r.credit.created_at };
-  }).sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : Number(prKey(b.pr_url)) - Number(prKey(a.pr_url))));
+  }).sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1
+    : compOrder(b.pr_url) - compOrder(a.pr_url) || (a.problem_id < b.problem_id ? -1 : a.problem_id > b.problem_id ? 1 : 0)));
 }
+/** A compensation credit's pull request or receipt number, for a total order (its pr_url: <pull url>[#...], or receipt:<seq>). */
+const compOrder = (url: string) => { const m = /\/pull\/(\d+)(?:#|$)|^receipt:(\d+)$/.exec(url); return m ? Number(m[1] ?? m[2]) : 0; };
 const COMPENSATION_MAX = 500;
 const PROBLEM_ID_RE = /^[A-Za-z0-9_.'\-]{1,300}$/;
 
@@ -405,21 +410,27 @@ export function compensationRecords(records: CompensationRecord[], repo: string)
     if (!r || typeof r !== "object") continue;
     const handle = typeof r.handle === "string" && HANDLE_RE.test(r.handle) ? r.handle : null;
     const problem = typeof r.problem === "string" && PROBLEM_ID_RE.test(r.problem) ? r.problem : null;
-    const pr = Number(r.pr), landedPr = Number(r.landed_pr), points = Number(r.points);
+    const cap = r.kind === CAP_FORGOTTEN;
+    // (a cap-forgotten record names its merged proof: a pull request, which several records of different steps may
+    // share (a batch landing), or "receipt:<seq>", a site-lane landing with no pull request; landed_pr is the same value.
+    // Every other record is an earlier filer's: pr < landed_pr, numbers, once per pull request.)
+    const receipt = cap && typeof r.pr === "string" && RECEIPT_RE.test(r.pr) ? r.pr : null;
+    const pr = receipt ? 0 : Number(r.pr), landedPr = receipt ? 0 : Number(r.landed_pr), points = Number(r.points);
     const at = Date.parse(String(r.at ?? "")), landed = Date.parse(String(r.landed_at ?? ""));
-    // (a cap-forgotten record is its own merged proof: landed_pr = pr; every other record is an earlier filer: pr < landed_pr)
-    const order = r.kind === CAP_FORGOTTEN ? pr !== landedPr : pr >= landedPr;
-    if (!handle || !problem || !Number.isInteger(pr) || pr <= 0 || !Number.isInteger(landedPr) || landedPr <= 0 || order) continue;
+    const proof = receipt ? r.landed_pr === receipt : Number.isInteger(pr) && pr > 0 && (cap ? pr === landedPr : Number.isInteger(landedPr) && pr < landedPr);
+    if (!handle || !problem || !proof) continue;
     if (!Number.isInteger(points) || points < 1 || points > COMPENSATION_MAX || !Number.isFinite(at) || !Number.isFinite(landed) || at < EARLIEST) continue;
     const key = `${problem} ${handle.toLowerCase()}`;
-    if (keys.has(key) || prs.has(pr)) continue; // once per (person, problem) and per pull request
+    if (keys.has(key) || (!cap && prs.has(pr))) continue; // once per (person, problem); an earlier filer's once per pull request
     keys.add(key);
-    prs.add(pr);
+    if (!cap) prs.add(pr);
     out.push({
-      problem, landedAt: new Date(landed).toISOString(), ...(r.kind === CAP_FORGOTTEN ? { cap: true } : {}),
+      problem, landedAt: new Date(landed).toISOString(), ...(cap ? { cap: true } : {}),
       credit: {
         problem_id: COMPENSATION_PREFIX + problem, handle, agent: "compensation", model: null, polarity: "proof",
-        pr_url: `https://github.com/${repo}/pull/${pr}`, points, contributors: null, created_at: new Date(at).toISOString(), first: true,
+        // (a cap-forgotten one: its pull request and step, as a batch landing's credit links its file; a receipt: no link)
+        pr_url: receipt ?? (cap ? `https://github.com/${repo}/pull/${pr}#${problem}` : `https://github.com/${repo}/pull/${pr}`),
+        points, contributors: null, created_at: new Date(at).toISOString(), first: true,
       },
     });
   }

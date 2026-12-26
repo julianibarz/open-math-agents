@@ -21,7 +21,7 @@ ledger and every profile. A record:
 
 - is a credit of its own (`compensation:<step>`): never a first solve, never marks the step
   solved, never changes or lowers another credit;
-- counts once per (account, step) and once per pull request, whatever the files repeat;
+- counts once per (account, step), whatever the files repeat (an earlier filer's record also once per pull request);
 - is undone only by removing it.
 
 This change lets a record of kind `cap-forgotten` name its own merged pull request
@@ -44,13 +44,17 @@ the other credit and the recorded first solve stay); the dry run lists those lin
 with their extra points. The same (step, account) pair is still skipped.
 `--sha256` must match the file, so the list applied is the list that was reviewed.
 `--credited` (required with `--apply`) is a saved answer of the site's public solved list,
-taken just before; a (step, account) or pull request credited there is skipped, and so is
+taken just before; a (step, account) credited there is skipped (an earlier filer's line also when its pull request is), and so is
 a line without `published_pr` for a step credited there to anyone (that step is registered,
 so it is not a proof the cap left unpaid, and it would be paid twice). A `dup` group is
 held while the whole list has more than one line in it, skipped or malformed ones included. Compensation records already on main are always
 checked.
 
-Rules: one credit per (step, account) and per pull request; skip anything already
+Rules: one credit per (step, account). `pr` is the merged pull request or, for a site-lane
+landing with no pull request, `receipt:<seq>`; several lines (different steps or accounts)
+may share one pull request, as a batch landing carries many proofs. Each record's credit links
+`<pull request>#<step>`, or `receipt:<seq>` as it is (unique per step and account); an earlier filer's line (`published_pr`)
+still counts once per pull request. Skip anything already
 credited (never a top-up); the owner's points (1..500) are used as given; `mode hold`
 keeps a line back; a `dup` group is held unless it resolves to one line. The dry run
 prints totals per account and every held or skipped line with its reason. `--apply`

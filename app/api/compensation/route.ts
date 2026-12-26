@@ -9,17 +9,19 @@ import { COMPENSATION_FILES } from "@/lib/compensation";
  * page (getProfile). tools/comment_filed_early.py posts its comment only once this says live (and not held), so a
  * person is never told about points the site does not show yet. Public, read-only, cached 60 s.
  */
-type Rec = { handle?: unknown; problem?: unknown; pr?: unknown; points?: unknown };
+type Rec = { handle?: unknown; problem?: unknown; pr?: unknown; points?: unknown; kind?: unknown };
 const RECORDS = COMPENSATION_FILES as Rec[];
 const H = { "Cache-Control": "public, max-age=60", "Access-Control-Allow-Origin": "*" };
 
 export async function GET(req: Request) {
   const pr = Number(new URL(req.url).searchParams.get("pr"));
   if (!Number.isInteger(pr) || pr <= 0) return NextResponse.json({ error: "bad_request", hint: "?pr=<number>" }, { status: 400, headers: H });
-  const rec = RECORDS.find((r) => Number(r.pr) === pr);
+  // (an earlier filer's record first: one per pull request. Cap-forgotten records may share a batch pull request:
+  // the first one is answered, its row found by pull request and step, as its credit links <pull request>#<step>.)
+  const rec = RECORDS.find((r) => Number(r.pr) === pr && r.kind !== "cap-forgotten") ?? RECORDS.find((r) => Number(r.pr) === pr);
   if (!rec || typeof rec.handle !== "string") return NextResponse.json({ pr, record: false }, { status: 404, headers: H });
   const p = await getProfile(rec.handle).catch(() => null);
-  const row = p?.compensation?.find((c) => prKey(c.pr_url) === String(pr)) ?? null;
+  const row = p?.compensation?.find((c) => c.problem_id === rec.problem && (prKey(c.pr_url) === String(pr) || c.pr_url.endsWith(`/pull/${pr}#${rec.problem}`))) ?? null;
   return NextResponse.json({
     pr, record: true, handle: rec.handle, problem: rec.problem, points: Number(rec.points),
     live: Boolean(row), shown: row?.points ?? null, held: row?.held ?? 0,

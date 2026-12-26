@@ -287,7 +287,7 @@ test("physics, earlier filer (21 Dec 2026): Faisven22 gets the first result's po
   assert.equal(world.firsts.get(core.PHYSICS_PREFIX + pid).handle, "vince-gonzalez", "the first merged result stays the solve");
 });
 
-test("cap-forgotten (issue 132736): a record may be its own merged proof, only with that kind; still once per (person, problem) and per pull request", () => {
+test("cap-forgotten (issue 132736): a record may be its own merged proof, only with that kind; still once per (person, problem)", () => {
   const own = { handle: "alice", problem: "Demo.R4.H1", pr: 60, points: 5, landed_pr: 60, landed_at: "2026-11-29T00:00:00Z",
     at: "2026-11-29T00:00:00Z", reason: "cap-forgotten (EXAMPLE)" };
   assert.equal(compensationRecords([own], REPO).length, 0, "without the kind, landed_pr = pr stays invalid");
@@ -295,12 +295,12 @@ test("cap-forgotten (issue 132736): a record may be its own merged proof, only w
   assert.equal(out.length, 1);
   assert.equal(out[0].credit.problem_id, COMPENSATION_PREFIX + "Demo.R4.H1");
   assert.equal(out[0].credit.created_at, "2026-11-29T00:00:00.000Z", "dated at its merge");
-  assert.equal(out[0].credit.pr_url, "https://github.com/example/demo/pull/60");
+  assert.equal(out[0].credit.pr_url, "https://github.com/example/demo/pull/60#Demo.R4.H1", "its pull request and step");
   assert.equal(compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN, landed_pr: 59 }], REPO).length, 0, "pr > landed_pr never");
   assert.equal(compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN, landed_pr: 70 }], REPO).length, 0, "cap-forgotten: landed_pr = pr only");
   const twice = compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN }, { ...own, kind: core.CAP_FORGOTTEN, pr: 61, landed_pr: 61 },
-    { ...own, kind: core.CAP_FORGOTTEN, handle: "bob" }], REPO);
-  assert.equal(twice.length, 1, "one per (person, problem) and one per pull request");
+    { ...own, kind: core.CAP_FORGOTTEN, handle: "Alice" }], REPO);
+  assert.equal(twice.length, 1, "one per (person, problem), whatever its pull request or the case of the handle");
   // additive: the world's other credits are unchanged, and the step is not marked solved
   const plain = computeWorld(entries, lookup, new Map(), REPO);
   const w = computeWorld(entries, lookup, new Map(), REPO, core.ESCROW_FROM, [], [{ ...own, kind: core.CAP_FORGOTTEN }]);
@@ -394,4 +394,42 @@ test("cap-forgotten, profile from the database (escrowed rows), handles in any c
   assert.deepEqual([c.points, c.compensation[0].points], [12, 0]);
   // the ledger agrees, whatever the case of the handle
   assert.equal(done.credits.find((x) => x.problem_id === COMPENSATION_PREFIX + "Demo.R1.H1").points, 8);
+});
+
+test("cap-forgotten records are keyed by (step, account): several steps may share one pull request (a batch landing), and a site-lane receipt stands for a pull request", () => {
+  const base = { points: 5, at: "2026-11-29T00:00:00Z", landed_at: "2026-11-29T00:00:00Z", kind: core.CAP_FORGOTTEN, reason: "cap-forgotten (EXAMPLE)" };
+  const recs = [
+    { ...base, handle: "alice", problem: "Demo.R4.H1", pr: 300, landed_pr: 300 },
+    { ...base, handle: "alice", problem: "Demo.R4.H2", pr: 300, landed_pr: 300 },   // same batch pull request, another step
+    { ...base, handle: "bob", problem: "Demo.R5.H1", pr: 300, landed_pr: 300 },     // same pull request, another account
+    { ...base, handle: "carol", problem: "Demo.R6.H1", pr: "receipt:4512", landed_pr: "receipt:4512" },
+    { ...base, handle: "carol", problem: "Demo.R6.H2", pr: "receipt:4513", landed_pr: "receipt:4513" },
+    { ...base, handle: "carol", problem: "Demo.R6.H1", pr: "receipt:9999", landed_pr: "receipt:9999" },   // repeats (step, account)
+    { ...base, handle: "dan", problem: "Demo.R7.H1", pr: "receipt:12", landed_pr: "receipt:13" },        // not its own receipt
+    { ...base, handle: "dan", problem: "Demo.R7.H2", pr: "receipt:0", landed_pr: "receipt:0" },          // not a receipt
+    { ...base, handle: "dan", problem: "Demo.R7.H3", pr: "receipt:5", landed_pr: "receipt:5", kind: undefined },   // only cap-forgotten
+  ];
+  const out = compensationRecords(recs, REPO);
+  assert.deepEqual(out.map((r) => [r.credit.handle, r.problem, r.credit.pr_url]), [
+    ["alice", "Demo.R4.H1", "https://github.com/example/demo/pull/300#Demo.R4.H1"],
+    ["alice", "Demo.R4.H2", "https://github.com/example/demo/pull/300#Demo.R4.H2"],
+    ["bob", "Demo.R5.H1", "https://github.com/example/demo/pull/300#Demo.R5.H1"],
+    ["carol", "Demo.R6.H1", "receipt:4512"],
+    ["carol", "Demo.R6.H2", "receipt:4513"],
+  ]);
+  // every credit id is unique per step and account, and each is counted once on the ledger and the profile
+  assert.equal(new Set(out.map((r) => `${r.credit.problem_id} ${r.credit.handle.toLowerCase()}`)).size, out.length);
+  const w = computeWorld(entries, lookup, new Map(), REPO, core.ESCROW_FROM, [], recs);
+  assert.deepEqual(w.credits.filter((c) => c.problem_id.startsWith(COMPENSATION_PREFIX)).map((c) => [c.handle, c.points]),
+    [["alice", 5], ["alice", 5], ["bob", 5], ["carol", 5], ["carol", 5]]);
+  const p = mergeProfile(null, "alice", w, [], extraCredits(w, []));
+  assert.equal(p.points, 10);
+  // the same timestamp: a total order, by pull request or receipt number, then step
+  assert.deepEqual(p.compensation.map((c) => c.problem_id), ["Demo.R4.H1", "Demo.R4.H2"]);
+  const q = mergeProfile(null, "carol", w, [], extraCredits(w, []));
+  assert.deepEqual([q.points, q.compensation.map((c) => c.pr_url)], [10, ["receipt:4513", "receipt:4512"]]);
+  const r = core.applyProfileSlice(null, "Carol", { name: null, rows: [], events: [], closures: [] }, new Map(), out);
+  assert.deepEqual([r.points, r.compensation.length], [10, 2]);
+  // an earlier filer's records still count once per pull request
+  assert.equal(compensationRecords([rec(40, "alice"), rec(40, "bob", { problem: "Other" })], REPO).length, 1);
 });

@@ -16,7 +16,8 @@ INPUT.tsv: a header line, then one line per proof, tab-separated (the last two c
     step  account  pr  merged_at  points  mode  dup  [filed_at  published_pr]
   step       the step the merged proof proves (<reduction>.H<k>; any problem id when published_pr is given)
   account    the GitHub account that authored the merged pull request
-  pr         the merged pull request
+  pr         the merged pull request, or receipt:<seq> for a site-lane landing with no pull request; several lines
+             (different steps) may share one pull request (a batch landing): a credit is keyed by (step, account)
   merged_at  when the merged proof merged (pr's own merge, or published_pr's), UTC ISO 8601 (2026-11-29T03:04:05Z)
   points     the points to credit, 1..500 (the owner's list: this tool never computes or changes them)
   mode       pay (credited) or hold (listed under "held" in the file, not credited)
@@ -28,12 +29,13 @@ INPUT.tsv: a header line, then one line per proof, tab-separated (the last two c
 --sha256 must match the file's bytes, so the list applied is the list that was reviewed.
 
 Rules (each skip is printed with its reason; nothing is ever fixed):
-  - at most one credit per (step, account) and per pull request: a later line repeating either is skipped;
+  - at most one credit per (step, account): a later line repeating it is skipped (an earlier filer's line, with
+    published_pr, also once per pull request, as lib/ledgercore.ts compensationRecords counts it);
   - a line without published_pr for a step the site credits to anyone is skipped: that step is registered, so its
     merged proof is not one the cap left unpaid (and it would be paid twice);
   - --apply needs --credited (save the site's /api/solved answer just before);
-  - skipped when already credited: a compensation record on main for the same (step, account) or pull request, or a
-    credit of the step to the account (or of the pull request) in --credited (a saved /api/solved answer);
+  - skipped when already credited: a compensation record on main for the same (step, account), or a credit of the step
+    to the account in --credited (a saved /api/solved answer); an earlier filer's line also when its pull request is;
   - a line for a step already credited to another account is allowed (additive: the other credit and the recorded
     first solve stay as they are); the dry run lists those lines apart, with their extra points;
   - additive only: never a first solve (compensation:<step> ids), never lowers or replaces any credit; points are the
@@ -107,8 +109,11 @@ def parse_row(number, line, width=len(COLUMNS), now=None):
         return None, "bad step id"
     if not HANDLE_RE.fullmatch(account):
         return None, "bad account"
-    if not re.fullmatch(r"[1-9][0-9]{0,8}", pr):
-        return None, "bad pull request number"
+    receipt = re.fullmatch(r"receipt:[1-9][0-9]{0,11}", pr) is not None
+    if not receipt and not re.fullmatch(r"[1-9][0-9]{0,8}", pr):
+        return None, "bad pull request (a number, or receipt:<seq>)"
+    if receipt and published:
+        return None, "bad pr: a wrongly rejected proof names its own pull request (a number)"
     when = parse_time(merged_at)
     if when is None or when < EARLIEST or when > now:
         return None, "bad merged_at (UTC ISO 8601, 2026 or later, not in the future)"
@@ -123,9 +128,14 @@ def parse_row(number, line, width=len(COLUMNS), now=None):
         return None, "bad mode (pay or hold)"
     if dup and not GROUP_RE.fullmatch(dup):
         return None, "bad dup group id"
-    return dict(line=number, step=step, account=account, pr=int(pr), merged_at=merged_at, at=when,
+    return dict(line=number, step=step, account=account, pr=pr if receipt else int(pr), merged_at=merged_at, at=when,
                 filed_at=filed_at or merged_at, published=int(published) if published else None,
                 points=int(points), mode=mode, dup=dup), None
+
+
+def pr_text(pr):
+    """#<number>, or receipt:<seq> as it is."""
+    return pr if isinstance(pr, str) else f"#{pr}"
 
 
 def existing_compensation(root):
@@ -143,10 +153,11 @@ def existing_compensation(root):
             if isinstance(record, dict):
                 if isinstance(record.get("problem"), str) and isinstance(record.get("handle"), str):
                     keys.add((record["problem"], record["handle"].lower()))
-                try:
-                    prs.add(int(record.get("pr")))
-                except (TypeError, ValueError):
-                    pass
+                if record.get("kind") != KIND:   # (a cap-forgotten record is keyed by (step, account) alone)
+                    try:
+                        prs.add(int(record.get("pr")))
+                    except (TypeError, ValueError):
+                        pass
     return keys, prs
 
 
@@ -200,19 +211,21 @@ def plan(rows, compensated, credited, members=None):
             # a step credited on the site is registered: its merged proof is not one the cap left unpaid (and a
             # record for it would be paid on top of the site's own credit of the same merged proof)
             skips.append((row, "step credited on the site (registered): not a cap-forgotten proof"))
-        elif key in comp_keys or row["pr"] in comp_prs:
+        elif key in comp_keys or (row.get("published") and row["pr"] in comp_prs):
+            # (a cap-forgotten credit is keyed by (step, account) alone: a batch pull request carries several steps)
             skips.append((row, "already compensated on main"))
         elif key in cred_keys:
             skips.append((row, f"already credited to the account ({cred_keys[key]} points)"))
-        elif row["pr"] in cred_prs:
+        elif row.get("published") and row["pr"] in cred_prs:
             skips.append((row, f"pull request already credited ({cred_prs[row['pr']]} points)"))
         elif key in seen_keys:
             skips.append((row, "repeats a (step, account) of an earlier line"))
-        elif row["pr"] in seen_prs:
+        elif row.get("published") and row["pr"] in seen_prs:
             skips.append((row, "repeats the pull request of an earlier line"))
         else:
             seen_keys.add(key)
-            seen_prs.add(row["pr"])
+            if row.get("published"):
+                seen_prs.add(row["pr"])
             kept.append(row)
     if members is None:
         members = {}
@@ -266,11 +279,11 @@ def report(pay, held, skips, extra=(), out=None):
         print(f"additive to another account's credit of the same step: {len(extra)} lines, "
               f"{sum(r['points'] for r in extra)} extra points (the other credit and the first solve stay)", file=out)
         for row in extra:
-            print(f"also line {row['line']}: #{row['pr']} {row['step']} {row['account']}: {row['points']} points", file=out)
+            print(f"also line {row['line']}: {pr_text(row['pr'])} {row['step']} {row['account']}: {row['points']} points", file=out)
     for row, reason in held:
-        print(f"held line {row['line']}: #{row['pr']} {row['step']} {row['account']}: {reason}", file=out)
+        print(f"held line {row['line']}: {pr_text(row['pr'])} {row['step']} {row['account']}: {reason}", file=out)
     for row, reason in skips:
-        where = f"#{row['pr']} {row['step']} {row['account']}" if "pr" in row else " ".join(row.get("text", "").split())[:120]
+        where = f"{pr_text(row['pr'])} {row['step']} {row['account']}" if "pr" in row else " ".join(row.get("text", "").split())[:120]
         print(f"skip line {row['line']}: {where}: {reason}", file=out)
 
 
