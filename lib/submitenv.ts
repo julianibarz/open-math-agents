@@ -215,6 +215,11 @@ export function mainIndexMaxAgeMs(): number {
 export function deskFailOpen(): boolean {
   return String((env as unknown as { DESK_FAIL_OPEN?: unknown }).DESK_FAIL_OPEN ?? "").trim() === "1";
 }
+/** SITE_HOLD_LONG (lib/taken-core.ts SITE_HOLD_LONG_MS): "on", "count" (log only), or "off" (anything else or unset). */
+export function siteHoldLong(): "on" | "count" | "off" {
+  const v = String((env as unknown as { SITE_HOLD_LONG?: unknown }).SITE_HOLD_LONG ?? "").trim();
+  return v === "on" || v === "count" ? v : "off";
+}
 /** The door's own switch (cloudflare.config.ts): SUBMIT_FAIL_OPEN = "1" receipts what it could not check, as before 21 Dec. */
 export function submitFailOpen(): boolean {
   return String((env as unknown as { SUBMIT_FAIL_OPEN?: unknown }).SUBMIT_FAIL_OPEN ?? "").trim() === "1";
