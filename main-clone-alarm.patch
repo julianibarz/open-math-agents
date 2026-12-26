@@ -1,0 +1,99 @@
+diff -ruN a/.github/main_clone.sh b/.github/main_clone.sh
+--- a/.github/main_clone.sh
++++ b/.github/main_clone.sh
+@@ -15,6 +15,8 @@
+ #   drop   this workflow's artifacts beyond this run's and the last usable one, once this run's is listed
+ #   day    the caches' save of the day (oma-ws-v1-*), what a job starts from without an artifact: is a new one due, and is
+ #          there room (output key)
++#   alarm  after a run that failed (JOB): an error line, and one message on ALERT_WEBHOOK (a Discord webhook) when the
++#          run before it failed too, or the newest artifact of a successful run is over ALARM_HOURS (3) old. Exit 0
+ set -uo pipefail
+ WS=${WS:-/mnt/oma/ws}; NAME=oma-ws-clone; REF=refs/remotes/origin/main; P=$WS/.git/objects/pack
+ out() { [[ -n ${GITHUB_OUTPUT:-} ]] && echo "$1" >> "$GITHUB_OUTPUT"; return 0; }
+@@ -244,4 +246,32 @@
+   out "key=oma-ws-v1-$today"; say "a save of the day is due: $size bytes at most, caches dropped for it: $n"
+ }
+ 
+-case ${1:-} in take|pause|goal|steps|check|drop|day) "$1" ;; clean) left; rm -rf -- "${WS:?}" ;; tar) tar_ ;; *) echo "usage: main_clone.sh take|clean|pause|goal|steps|check|tar|drop|day" >&2; exit 2 ;; esac
++# (25 Dec 10:06Z to 26 Dec 04:14Z: 32 runs failed in a row, unseen, and the batch jobs started from a main 15-19 h old)
++alarm() {
++  local why=() prev line run made age
++  [[ ${JOB:-} != success ]] || return 0
++  prev=$(timeout -k 10 "$(cap 60)" gh api "repos/$REPO/actions/workflows/main-clone.yml/runs?branch=main&status=completed&per_page=10" --jq \
++    '[.workflow_runs[] | select(.id != ('"${RUN_ID:-0}"' | tonumber) and .conclusion != "cancelled" and .conclusion != "skipped")][0].conclusion // ""') || prev=""
++  [[ $prev == success || -z $prev ]] || why+=("this run and the one before it failed")
++  made=""
++  while read -r line; do
++    run=${line##* }
++    if ours "$run" done; then made=$(cut -d' ' -f3 <<< "$line"); break; fi
++  done < <(list | head -n 5)
++  if [[ $made =~ ^[0-9]+$ ]]; then
++    age=$(( ($(date +%s) - made) / 60 )); (( age <= ${ALARM_HOURS:-3} * 60 )) || why+=("the newest clone given out is $(( age / 60 )) h $(( age % 60 )) min old")
++  else
++    why+=("no clone given out by a successful run is listed")
++  fi
++  (( ${#why[@]} )) || { say "this run failed; the run before it did not, and the newest clone is recent: no alarm"; return 0; }
++  local msg="main-clone: $(IFS=';'; echo "${why[*]}" | sed 's/;/; /g'); the batch jobs start from an old main until it is given out again"
++  echo "::error title=main-clone alarm::$msg"
++  [[ -z ${GITHUB_STEP_SUMMARY:-} ]] || echo "$msg" >> "$GITHUB_STEP_SUMMARY"
++  if [[ -n ${ALERT_WEBHOOK:-} ]]; then
++    python3 -I -c 'import json, sys; print(json.dumps({"content": "Left to Solve: " + sys.argv[1] + " (" + sys.argv[2] + ")", "allowed_mentions": {"parse": []}}))' \
++      "$msg" "${GITHUB_SERVER_URL:-https://github.com}/$REPO/actions/runs/${RUN_ID:-}" |
++      timeout -k 5 20 curl -sS -m 15 -o /dev/null -X POST -H "Content-Type: application/json" --data-binary @- "$ALERT_WEBHOOK" || say "the alert webhook did not answer"
++  fi
++  return 0
++}
++case ${1:-} in take|pause|goal|steps|check|drop|day|alarm) "$1" ;; clean) left; rm -rf -- "${WS:?}" ;; tar) tar_ ;; *) echo "usage: main_clone.sh take|clean|pause|goal|steps|check|tar|drop|day|alarm" >&2; exit 2 ;; esac
+diff -ruN a/.github/workflows/main-clone.yml b/.github/workflows/main-clone.yml
+--- a/.github/workflows/main-clone.yml
++++ b/.github/workflows/main-clone.yml
+@@ -180,3 +180,15 @@
+         with:
+           path: /mnt/oma/ws/.git   # (batch-pr.yml's path, to the letter: a cache is found by its key and its path)
+           key: ${{ steps.day.outputs.key }}
++      # Last: an alarm when main's clone keeps failing (vars.MAIN_CLONE_ALARM=1; off otherwise). After a failed run: one
++      # error line, and one message on the alert webhook, when the run before it failed too or the newest clone given out
++      # is over 3 hours old (main_clone.sh alarm). A lost chain runs nothing: the schedule finds it again.
++      - name: Alarm
++        if: ${{ !cancelled() && vars.MAIN_CLONE_ALARM == '1' && job.status != 'success' }}
++        continue-on-error: true
++        timeout-minutes: 3
++        env:
++          GH_TOKEN: ${{ github.token }}
++          JOB: ${{ job.status }}
++          ALERT_WEBHOOK: ${{ secrets.MAIN_CLONE_ALERT_WEBHOOK || secrets.MAIN_SYNC_ALERT_WEBHOOK }}
++        run: bash boot/.github/main_clone.sh alarm
+diff -ruN a/tests/test_main_clone.sh b/tests/test_main_clone.sh
+--- a/tests/test_main_clone.sh
++++ b/tests/test_main_clone.sh
+@@ -271,5 +271,30 @@
+ echo "1 x y" >> "$T/caches"; day; [[ -z $(val key) && $(wc -l < "$T/caches") == 3 ]] || fail "7: a list that cannot be read"
+ touch "$T/gh-down"; day; [[ -z $(val key) ]] || fail "7: GitHub silent"; rm "$T/gh-down"
+ 
++# 8. the alarm (main-clone.yml's last step, vars.MAIN_CLONE_ALARM=1)
++printf '#!/usr/bin/env bash\necho "$*" >> "%s"; cat >> "%s"; echo >> "%s"\n' "$T/hook.args" "$T/hook" "$T/hook" > "$T/bin/curl"; chmod +x "$T/bin/curl"
++J=j; alarm() { rm -f "$T/hook" "$T/hook.args"; run alarm ALERT_WEBHOOK=https://hook.example/x "$@"; (( RC == 0 )) || fail "8: exit $RC"; }
++prev() { echo '{"workflow_runs": [{"id": 100, "conclusion": "failure"}, {"id": 99, "conclusion": "cancelled"}, {"id": 98, "conclusion": "'"$1"'"}]}' > "$T/runs.json"; }
++good_run 80; echo ".github/workflows/main-clone.yml main workflow_dispatch o/r o/r failure" > "$T/run.81"
++fresh() { printf '%s\n' "9 1 $(( NOW - 300 )) 81" "8 1 $(( NOW - ${1:-3600} )) 80" > "$T/list"; }
++prev failure; fresh; alarm JOB=success; [[ ! -e $T/hook && ! -s $T/gh.calls ]] || fail "8: a run that succeeded: no alarm"
++prev success; fresh; alarm JOB=failure; [[ ! -e $T/hook ]] && ! grep -q '::error' "$T/out" || fail "8: one failure, a recent clone: no alarm ($(cat "$T/out"))"
++prev failure; fresh; alarm JOB=failure; grep -q 'this run and the one before it failed' "$T/hook" && grep -q '::error title=main-clone alarm::' "$T/out" && ! grep -q 'h .* min old' "$T/hook" || fail "8: two failures in a row ($(cat "$T/out" "$T/hook" 2>&1))"
++grep -q '"allowed_mentions": {"parse": \[\]}' "$T/hook" && grep -q 'actions/runs/100' "$T/hook" && grep -q 'https://hook.example/x' "$T/hook.args" || fail "8: the message: $(cat "$T/hook" "$T/hook.args")"
++prev success; fresh $(( 4 * 3600 )); alarm JOB=failure; grep -q 'the newest clone given out is 4 h 0 min old' "$T/hook" && ! grep -q 'before it failed' "$T/hook" || fail "8: a clone 4 h old, the newer one of a failed run left out ($(cat "$T/hook" 2>&1))"
++prev success; fresh $(( 4 * 3600 )); alarm JOB=failure ALARM_HOURS=5; [[ ! -e $T/hook ]] || fail "8: ALARM_HOURS"
++prev success; : > "$T/list"; alarm JOB=failure; grep -q 'no clone given out by a successful run' "$T/hook" || fail "8: none listed"
++prev failure; fresh; touch "$T/gh-down"; alarm JOB=failure; grep -q 'no clone given out' "$T/hook" || fail "8: GitHub silent: still an alarm ($(cat "$T/out"))"; rm "$T/gh-down"
++prev failure; fresh; rm -f "$T/hook"; run alarm JOB=failure; (( RC == 0 )) && [[ ! -e $T/hook ]] && grep -q '::error title=main-clone alarm::' "$T/out" || fail "8: no webhook: the error line alone"
++python3 -I - "$here" <<'PY' || fail "8: the step"
++import sys, yaml
++here = sys.argv[1]
++steps = yaml.safe_load(open(f"{here}/.github/workflows/main-clone.yml"))["jobs"]["refresh"]["steps"]
++a = steps[-1]
++assert a["name"] == "Alarm" and a["run"] == "bash boot/.github/main_clone.sh alarm" and a["continue-on-error"] is True
++assert a["if"] == "${{ !cancelled() && vars.MAIN_CLONE_ALARM == '1' && job.status != 'success' }}"
++assert a["env"]["JOB"] == "${{ job.status }}" and "secrets.MAIN_CLONE_ALERT_WEBHOOK" in a["env"]["ALERT_WEBHOOK"]
++PY
++
+ if (( FAILS )); then echo "test_main_clone: $FAILS failure(s)"; exit 1; fi
+ echo "test_main_clone: all passed"
