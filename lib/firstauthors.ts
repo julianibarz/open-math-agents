@@ -1,9 +1,9 @@
 import "server-only";
-import FIRST from "@/content/first_authors.json";
+import FIRST from "@/content/compensation/first-author-refused.json";
 import { creditForPr } from "@/lib/ledger";
 import { firstAuthorMention, parseFirstAuthors, type FirstAuthorMention } from "@/lib/firstauthors-core";
 
-/** content/first_authors.json, read at build time (bundled), checked once. */
+/** content/compensation/first-author-refused.json (also paid as compensations, lib/compensation.ts), bundled, checked once. */
 const LIST = parseFirstAuthors(FIRST);
 
 /** The problem page's mention of a first author refused by our mistake (lib/firstauthors-core.ts), or null. Reads the ledger only

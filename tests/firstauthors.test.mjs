@@ -1,6 +1,6 @@
-// First authors of wrongly refused statements (content/first_authors.json, lib/firstauthors-core.ts, components/FirstAuthor.tsx,
+// First authors of wrongly refused statements (content/compensation/first-author-refused.json, lib/firstauthors-core.ts, components/FirstAuthor.tsx,
 // NEXT_PUBLIC_FIRST_AUTHOR): the join with the ledger, the merged-only rule, and what the page shows with the switch on and off.
-// Display only, no points. Needs typescript and react (npm install); no network.
+// The mention only; the points are the compensation's (tests/firstauthor-comp.test.mjs). Needs typescript and react (npm install); no network.
 // Run: node --experimental-strip-types --no-warnings --test tests/firstauthors.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,22 +15,24 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
 
 // A fixture: problem X refused twice by mistake, then published from PR 101; problem Y's PR is not merged.
-const FIXTURE = { entries: [
-  { problem: "X", first_account: "@ada", filed_at: "2026-11-02", published_pr: 101 },
-  { problem: "X", first_account: "bob", filed_at: "2026-11-05T10:00:00Z", published_pr: 101 },
-  { problem: "Y", first_account: "cy", filed_at: "2026-11-03", published_pr: 102 },
-  { problem: "Z", first_account: "dee", filed_at: "2026-11-04", published_pr: 103 },
-  { problem: "W", first_account: "eve", filed_at: "2026-11-04", published_pr: 104 },
-  { problem: "V", first_account: "fay", filed_at: "2026-11-04", published_pr: 105 },
-  { problem: "U", first_account: "gus", filed_at: "2026-11-04", published_pr: 106 },
-  { problem: "T", first_account: "hal", filed_at: "2026-11-04", published_pr: 107 },
-  { problem: "bad id/..", first_account: "x", filed_at: "2026-11-04", published_pr: 1 },
-  { problem: "S", first_account: "not a handle", filed_at: "2026-11-04", published_pr: 1 },
-  { problem: "S", first_account: "ok", filed_at: "yesterday", published_pr: 1 },
-  { problem: "S", first_account: "ok", filed_at: "2026-11-04", published_pr: 0 },
-  { problem: "S", first_account: "ok", filed_at: "2026-02-31", published_pr: 1 },
-  { problem: "S", first_account: "ok", filed_at: "2026-11-04", published_pr: "1" },
-  { problem: "S", first_account: "ok", filed_at: "2026-11-04", published_pr: true },
+const FIXTURE = { records: [
+  { kind: "first-author-refused", problem: "X", first_account: "@ada", filed_at: "2026-11-02", published_pr: 101 },
+  { kind: "first-author-refused", problem: "X", first_account: "bob", filed_at: "2026-11-05T10:00:00Z", published_pr: 101 },
+  { kind: "first-author-refused", problem: "Y", first_account: "cy", filed_at: "2026-11-03", published_pr: 102 },
+  { kind: "first-author-refused", problem: "Z", first_account: "dee", filed_at: "2026-11-04", published_pr: 103 },
+  { kind: "first-author-refused", problem: "W", first_account: "eve", filed_at: "2026-11-04", published_pr: 104 },
+  { kind: "first-author-refused", problem: "V", first_account: "fay", filed_at: "2026-11-04", published_pr: 105 },
+  { kind: "first-author-refused", problem: "U", first_account: "gus", filed_at: "2026-11-04", published_pr: 106 },
+  { kind: "first-author-refused", problem: "T", first_account: "hal", filed_at: "2026-11-04", published_pr: 107 },
+  { kind: "first-author-refused", problem: "bad id/..", first_account: "x", filed_at: "2026-11-04", published_pr: 1 },
+  { kind: "first-author-refused", problem: "S", first_account: "not a handle", filed_at: "2026-11-04", published_pr: 1 },
+  { kind: "first-author-refused", problem: "S", first_account: "ok", filed_at: "yesterday", published_pr: 1 },
+  { kind: "first-author-refused", problem: "S", first_account: "ok", filed_at: "2026-11-04", published_pr: 0 },
+  { kind: "first-author-refused", problem: "S", first_account: "ok", filed_at: "2026-02-31", published_pr: 1 },
+  { kind: "first-author-refused", problem: "S", first_account: "ok", filed_at: "2026-11-04", published_pr: "1" },
+  { kind: "first-author-refused", problem: "S", first_account: "ok", filed_at: "2026-11-04", published_pr: true },
+  { problem: "Q", first_account: "zed", filed_at: "2026-11-04", published_pr: 1 },        // no kind: another compensation
+  { kind: "first-author-refused", problem: "R", first_account: "yan", filed_at: "2026-11-04", published_pr: null }, // not published yet
   null,
 ] };
 const stmt = (pr, id, handle = "pat") => ({ pr, kind: "statement", id, path: `statements/${id}.lean`, handle });
@@ -50,11 +52,11 @@ test("the file's entries are checked one by one; a malformed one is dropped", ()
   assert.deepEqual(list[0], { problem: "X", first_account: "ada", filed_at: "2026-11-02", published_pr: 101 });
   assert.equal(list[1].filed_at, "2026-11-05");
   assert.deepEqual(parseFirstAuthors(null), []);
-  assert.deepEqual(parseFirstAuthors({ entries: "no" }), []);
+  assert.deepEqual(parseFirstAuthors({ records: "no" }), []);
 });
 
 test("join: a problem's entries, the earliest filed first", () => {
-  const list = parseFirstAuthors({ entries: [FIXTURE.entries[1], FIXTURE.entries[0], FIXTURE.entries[2]] });
+  const list = parseFirstAuthors({ records: [FIXTURE.records[1], FIXTURE.records[0], FIXTURE.records[2]] });
   assert.deepEqual(firstAuthorsFor(list, "X").map((e) => e.first_account), ["ada", "bob"]);
   assert.deepEqual(firstAuthorsFor(list, "nothing"), []);
 });
@@ -115,11 +117,12 @@ test("the switch: NEXT_PUBLIC_FIRST_AUTHOR, off by default; the page shows the m
   assert.doesNotMatch(read(".github/workflows/deploy-cloudflare.yml"), /NEXT_PUBLIC_FIRST_AUTHOR/, "not turned on by the deploy");
 });
 
-test("display only: the file is read by lib/firstauthors.ts alone, and it is well formed", () => {
+test("one list: the mention and the compensation read the same file, and nothing else reads it", () => {
   const files = (dir) => fs.readdirSync(path.join(ROOT, dir), { recursive: true }).filter((f) => /\.(ts|tsx|mjs|js)$/.test(f)).map((f) => path.join(dir, f));
   const src = ["app", "lib", "components", "scripts", "worker"].filter((d) => fs.existsSync(path.join(ROOT, d))).flatMap(files);
-  assert.deepEqual(src.filter((f) => /first_authors\.json"/.test(read(f))), ["lib/firstauthors.ts"]);
-  const raw = JSON.parse(read("content/first_authors.json"));
-  assert.ok(Array.isArray(raw.entries));
-  assert.equal(parseFirstAuthors(raw).length, raw.entries.length, "every entry of the file is well formed");
+  assert.deepEqual(src.filter((f) => /first-author-refused\.json"/.test(read(f))).sort(), ["lib/compensation.ts", "lib/firstauthors.ts"]);
+  assert.equal(fs.existsSync(path.join(ROOT, "content/first_authors.json")), false);
+  const raw = JSON.parse(read("content/compensation/first-author-refused.json"));
+  assert.ok(Array.isArray(raw.records));
+  assert.equal(parseFirstAuthors(raw).length, raw.records.filter((r) => r.published_pr != null).length, "every published record is mentioned");
 });

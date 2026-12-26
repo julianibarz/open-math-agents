@@ -1,4 +1,0 @@
-{
-  "about": "First authors of statements refused by the site's mistake and published later from another pull request (lib/firstauthors.ts). Display only, no points: the problem page shows \"First submitted by @first_account on filed_at, refused by our mistake\" next to the published statement's author, whose credit stays unchanged, only once published_pr is merged and the ledger attributes the statement of that problem to it. Shown with NEXT_PUBLIC_FIRST_AUTHOR=1 only. problem: the statement id (statements/<problem>.lean); first_account: a GitHub handle; filed_at: an ISO day; published_pr: the pull request that published the statement.",
-  "entries": []
-}

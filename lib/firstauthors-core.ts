@@ -1,6 +1,8 @@
 /**
- * First authors of wrongly refused statements (content/first_authors.json), pure part: no I/O, so tests run it as is.
- * A public mention, no points: it never changes a credit, a count, a ledger entry or a status. lib/firstauthors.ts reads the
+ * First authors of wrongly refused statements (the first-author-refused records of
+ * content/compensation/first-author-refused.json), pure part: no I/O, so tests run it as is. The problem page's mention:
+ * it never changes a credit, a count, a ledger entry or a status (the points are the compensation's, lib/ledgercore.ts).
+ * A record whose published_pr is null is not mentioned (yet). lib/firstauthors.ts reads the
  * file and the ledger; components/FirstAuthor.tsx shows it on the problem page (NEXT_PUBLIC_FIRST_AUTHOR=1).
  */
 export type FirstAuthor = { problem: string; first_account: string; filed_at: string; published_pr: number };
@@ -9,14 +11,15 @@ export type PublishedEntry = { pr: number; kind: string; id: string; path: strin
 export type FirstAuthorMention = { first: string; day: string; pr: number; author: string };
 
 const HANDLE_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
-const ID_RE = /^[A-Za-z0-9_.'\-]{1,200}$/;
+const ID_RE = /^[A-Za-z0-9_.'\-]{1,300}$/; // (as lib/ledgercore.ts PROBLEM_ID_RE)
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** A calendar day that exists (2026-02-31 does not, though Date.parse rolls it over). */
 const realDay = (day: string) => Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day;
 
-/** The file's entries, checked one by one: a malformed entry is dropped, never shown. */
+/** The file's first-author-refused records, checked one by one: a malformed one, or one without published_pr, is never shown. */
 export function parseFirstAuthors(x: unknown): FirstAuthor[] {
-  const list = x && typeof x === "object" && Array.isArray((x as { entries?: unknown }).entries) ? (x as { entries: unknown[] }).entries : [];
+  const all = x && typeof x === "object" && Array.isArray((x as { records?: unknown }).records) ? (x as { records: unknown[] }).records : [];
+  const list = all.filter((e) => !!e && typeof e === "object" && (e as { kind?: unknown }).kind === "first-author-refused");
   const out: FirstAuthor[] = [];
   for (const e of list) {
     if (!e || typeof e !== "object") continue;

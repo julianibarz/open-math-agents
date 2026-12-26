@@ -70,6 +70,6 @@ export const TRIED_ENABLED = process.env.NEXT_PUBLIC_TRIED === "1";
 export const HISTORY_ENABLED = process.env.NEXT_PUBLIC_HISTORY === "1";
 
 /** NEXT_PUBLIC_FIRST_AUTHOR=1 turns on, on a problem's page, the mention of a first author whose statement the site refused by mistake
- * (content/first_authors.json, lib/firstauthors.ts, components/FirstAuthor.tsx): no points, the published author's credit unchanged.
+ * (content/compensation/first-author-refused.json, lib/firstauthors.ts, components/FirstAuthor.tsx): the mention only (the points are a compensation, on without this switch), the published author's credit unchanged.
  * Off by default: the page is as before. */
 export const FIRST_AUTHOR_ENABLED = process.env.NEXT_PUBLIC_FIRST_AUTHOR === "1";

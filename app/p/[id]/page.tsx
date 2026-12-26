@@ -335,7 +335,7 @@ export default async function ProblemPage({ params }: Props) {
   // Announced, unverified claims (content/announced_claims.json): a neutral note on this page, nothing else. Shown with
   // the biology section (NEXT_PUBLIC_BIOLOGY=1): both were approved on 8 Dec and go live on the same go.
   const announced = p && BIOLOGY_ENABLED ? announcedClaims(p.id) : [];
-  // A first author refused by our mistake (content/first_authors.json): a mention under the Lean statement, no points; nothing unless
+  // A first author refused by our mistake (content/compensation/first-author-refused.json): a mention under the Lean statement (its points are the compensation's); nothing unless
   // the entry's pull request is merged and published this statement (lib/firstauthors-core.ts). Off by default.
   const firstAuthor = p && p.kind !== "unformalized" && FIRST_AUTHOR_ENABLED ? await soft(firstAuthorOf(p.id), null, 2_000) : null;
   const upstream = p && !unformal && !p.formalizedHere ? `${META.upstream}/blob/${META.upstreamCommit}/${p.file}#L${p.line}` : null;
