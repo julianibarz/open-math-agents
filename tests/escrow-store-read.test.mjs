@@ -1,5 +1,6 @@
 // OMA_ESCROW_STORE_FROM on (lib/ledger.ts getWorld): no world is built from a failed, empty or partial read of the
-// store's steps. The last world is kept, else getWorld fails as a failed ledger read does; no total goes down.
+// store's steps: getWorld fails as a failed ledger read does (lib/db.ts ledgerBase keeps its last base and publishes
+// nothing); a new isolate checks its first read against the mark kept in KV. No total goes down.
 // Run: node --experimental-strip-types --no-warnings --test tests/escrow-store-read.test.mjs
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -71,13 +72,13 @@ test("switch on: the steps read fails, is empty, is short, then works; no world 
   const good = await L.getWorld(async () => rows);
   const g = view(good);
   assert.equal(g.world.cy ?? 0, 0, "Demo.R2.H1 held: Demo.R2.H2 open in the store");
-  // the ledger changes; the steps read then fails, is empty, then is short: the last world is kept each time
+  // the same ledger: its world, without a read
+  assert.equal(await L.getWorld(async () => { throw new Error("down"); }), good);
+  // the ledger changes; the steps read then fails, is empty, then is short: no world for it (the caller keeps its own)
   putLedger(kv, [...list, e(5, "proofs/Other.lean", "dee", "2026-12-03T00:00:00.000Z")], "b");
   for (const bad of [async () => { throw new Error("down"); }, async () => [], async () => rows.slice(0, 2)]) {
     now += 61_000;
-    const w = await L.getWorld(bad);
-    assert.equal(w, good);
-    notLower(g, view(w));
+    await assert.rejects(L.getWorld(bad), /steps read unusable/);
   }
   // it works again: a new world, nothing lower
   now += 61_000;
@@ -85,6 +86,11 @@ test("switch on: the steps read fails, is empty, is short, then works; no world 
   assert.notEqual(back, good);
   notLower(g, view(back));
   assert.deepEqual(view(back).table, g.table.concat(view(back).table.slice(g.table.length)));
+  // a new isolate: its first read is checked against the mark the first one kept
+  assert.equal(kv.data.get("ledger:v1:stepsmark"), "4");
+  const L2 = await import(`../lib/ledger.ts?isolate=${++iso}`);
+  await assert.rejects(L2.getWorld(async () => rows.slice(0, 3)), /steps read unusable/);
+  notLower(g, view(await L2.getWorld(async () => rows)));
 });
 
 test("switch off: as before, a failed steps read still builds a world", async () => {
