@@ -1,0 +1,97 @@
+diff -ruN c/tests/test_merger_step_wait.sh d/tests/test_merger_step_wait.sh
+--- a/tests/test_merger_step_wait.sh
++++ b/tests/test_merger_step_wait.sh
+@@ -116,10 +116,10 @@
+ check "-e $T/w/order_hold.flag" "STEP_WAIT_UNREAD_HOURS"
+ touch "$T/fail.pulls"; r=$(SWITCH=own run at 1 pass); rm -f "$T/fail.pulls"
+ check "\"$r\" == *'no verdict, retried later'* && \"$r\" != *landed* && \"$r\" != *'no ('* && -e $T/w/turn" "merge turn, a read fails: no verdict, its file turn kept"
+-check "\"\$(cat $T/w/stepwait.unread)\" == reductions/erdos-1.R2.lean" "merge turn, a read fails: noted for the bound (stepwait.unread)"
++check "\"\$(cat $T/w/stepwait.unread)\" == reductions/erdos-1.R2.lean && ! -e $T/w/stepwait.read" "merge turn, a read fails: noted for the bound (stepwait.unread)"
+ touch "$T/fail.pulls"; r=$(SWITCH=own HELD="500 reductions/erdos-1.R2.lean 2000000000 $(( $(date -u +%s) - 7 * 3600 )) 77" run at 1 pass); rm -f "$T/fail.pulls"
+ check "\"$r\" == *'no (1)'* && ! -e $T/w/turn" "merge turn, reads failing for over 6 h: filed early as before, the turn not kept (bounded)"
+-r=$(SWITCH=own run at 1 pass); check "\"$r\" == landed" "merge turn, landed from its own: not filed early"
++r=$(SWITCH=own run at 1 pass); check "\"$r\" == landed && -e $T/w/stepwait.read" "merge turn, landed from its own: not filed early (a read answered: noted)"
+ echo '[{"number": 91, "merged_at": null, "base": {"ref": "main"}, "user": {"login": "bob"}, "created_at": "2026-12-26T09:30:00Z"}]' > "$T/pulls.json"
+ r=$(SWITCH=own run at 1 pass); check "\"$r\" == 'no (1)'" "merge turn, another author's: filed early"
+ r=$(run at 1 pass); check "\"$r\" == 'no (1)'" "merge turn, switch off: filed early, nothing asked"
+@@ -136,6 +136,7 @@
+ grep -q 'SWRC=0; SW=$(step_own_parent) || SWRC=$?' "$here/tools/verdict_one.sh" && grep -q 'rc=0; sw=$(step_own_parent) || rc=$?' "$here/tools/verdict_one.sh"
+ check "$? == 0" "set -e: step_own_parent's 1 or 2 is caught, not the end of the run"
+ ! grep -qE '=\$\(step_own_parent\); *[A-Za-z]+=\$\?' "$here/tools/verdict_one.sh"; check "$? == 0" "no bare \$(step_own_parent); rc=\$? left"
++grep -A1 'SWRC=0; SW=$(step_own_parent)' "$here/tools/verdict_one.sh" | grep -q '(( SWRC == 2 )) || : > stepwait.read'; check "$? == 0" "the wait's caller notes a read that answered"
+ r=$(bash -ec 'f() { return 2; }; SWRC=0; SW=$(f) || SWRC=$?; echo "rc=$SWRC"'); check "\"$r\" == rc=2" "the form survives set -e"
+ grep -A3 '^prepath_disarm ' "$here/tools/verdict_one.sh" | grep -q 'STEP_WAIT:-} == ask' ; check "$? == 0" "the wait comes after the order path is published and the watchdog disarmed"
+ grep -B1 '! step_pass_landed; then' "$here/tools/verdict_one.sh" | grep -q 'filed_before_prerequisite accepted'
+@@ -156,10 +157,15 @@
+ ID=4245 step_hold_save 500 abc "$W"; read -r p f t fi ri < "$ROOT/stephold/abc"; check "$fi == -" "a read answers again (open parent): the failed-read time reset"
+ rm -f "$W3/order_hold.flag"; RC=1 ID=4246 step_hold_save 500 abc "$W3"; read -r p f t fi ri < "$ROOT/stephold/abc"
+ check "$fi -ge $(( now - 5 )) && $ri == 4246" "merge turn, a failed read (no hold, no verdict): its first time saved too"
++check "$t -le $(( now + 5 )) && -e $ROOT/stephold/abc.q" "merge turn, a failed read: no wait armed (verdict() retries it, turn kept), not requeued"
+ ID=b12-abc step_hold_save 500 abc "$W3"; read -r p f t fi ri < "$ROOT/stephold/abc"; check "$ri == 4246" "a batch row: the last check-proof run kept (requeue stays possible)"
+ W4=$T/mw4; mkdir -p "$W4"; RC=1 step_hold_save 500 abc "$W4"; check "-e $ROOT/stephold/abc" "no verdict (a fault, exit 1): kept as it is"
+ touch "$W4/proof-fault.flag"; RC=0 step_hold_save 500 abc "$W4"; check "-e $ROOT/stephold/abc" "a batch row left unjudged: kept"; rm -f "$W4/proof-fault.flag"
+-touch "$W4/rerun.flag"; RC=0 step_hold_save 500 abc "$W4"; check "-e $ROOT/stephold/abc && -e $ROOT/stephold/abc.q" "a re-run asked (drain's own steps too): kept, not requeued for the wait's length"; rm -f "$W4/rerun.flag"
++touch "$W4/rerun.flag"; RC=0 step_hold_save 500 abc "$W4"; check "-e $ROOT/stephold/abc && -e $ROOT/stephold/abc.q" "a re-run asked (drain's own steps too): kept, not requeued for the wait's length"
++read -r p f t fi ri < "$ROOT/stephold/abc"; check "$fi != -" "(still in a run of failed reads)"
++touch "$W4/stepwait.read"; RC=0 step_hold_save 500 abc "$W4"; read -r p f t fi ri < "$ROOT/stephold/abc"
++check "$fi == - && $ri == 4246" "a read answered (re-run asked): the run of failed reads ends, the rest kept"; rm -f "$W4/rerun.flag" "$W4/stepwait.read"
++for g in remerge defer land-hold; do touch "$W4/$g.flag"; RC=0 step_hold_save 500 abc "$W4"; check "-e $ROOT/stephold/abc" "$g.flag (no verdict yet): kept"; rm -f "$W4/$g.flag"; done
+ rm -f "$ROOT/stephold/abc"; echo 'reductions/../x' > "$W/stepwait.path"; RC=0 step_hold_save 500 abc "$W"
+ check "! -e $ROOT/stephold/abc" "an odd path, judged: nothing kept"
+ echo reductions/erdos-1.R2.lean > "$W/stepwait.path"; step_hold_save 500 abc "$W"; check "-e $ROOT/stephold/abc" "held"
+diff -ruN c/tools/merger_loop.sh d/tools/merger_loop.sh
+--- a/tools/merger_loop.sh
++++ b/tools/merger_loop.sh
+@@ -1539,19 +1539,28 @@
+     path=""
+   fi
+   if [[ -n $path ]]; then
+-    mkdir -p "$ROOT/stephold" && printf '%s %s %s %s %s\n' "$1" "$path" "$(( now + wait ))" "$unread" "$run" > "$f.tmp" &&
++    # (no verdict at the merge turn, not held: no wait armed, so verdict() does not skip its retry, which keeps its file
++    # turn; and not asked again by step_hold_requeue, the merger retries it itself. Review, 26 Dec)
++    local until=$(( now + wait )); [[ -e $3/order_hold.flag ]] || until=$now
++    mkdir -p "$ROOT/stephold" && printf '%s %s %s %s %s\n' "$1" "$path" "$until" "$unread" "$run" > "$f.tmp" &&
+       mv -f "$f.tmp" "$f" || rm -f "$f.tmp"
+-    rm -f "$f.q"
++    if [[ -e $3/order_hold.flag ]]; then rm -f "$f.q"; else : > "$f.q"; fi
+     if [[ $unread == - ]]; then
+       echo "$(date -u +%H:%M:%S) #$1: step held for $path, asked again once it is on main (or in ${wait}s)" >> "$ROOT/vlog.txt"
+     else
+       echo "$(date -u +%H:%M:%S) #$1: step's parent unread since $(date -u -d "@$unread" +%H:%M:%S), asked again in ${wait}s" >> "$ROOT/vlog.txt"
+     fi
+   elif [[ ${RC:-1} == 0 && ! -e $3/order_hold.flag && ! -e $3/rerun.flag && ! -e $3/proof-fault.flag &&
+-          ! -e $3/writer-pending.flag && ! -e $3/stale.flag ]]; then
++          ! -e $3/writer-pending.flag && ! -e $3/stale.flag && ! -e $3/remerge.flag && ! -e $3/defer.flag &&
++          ! -e $3/land-hold.flag ]]; then
+     rm -f "$f" "$f.q"   # (judged)
+-  elif [[ -e $f && -e $3/rerun.flag ]]; then
+-    : > "$f.q"   # (its run is watched again already: not asked again for the wait's length)
++  else
++    # (kept: a read about the parent that answered, verdict_one.sh stepwait.read, ends a run of failed reads)
++    local kp kf kt ku kr
++    if [[ -e $3/stepwait.read ]] && read -r kp kf kt ku kr < "$f" 2>/dev/null && [[ $ku != - ]]; then
++      printf '%s %s %s - %s\n' "$kp" "$kf" "$kt" "$kr" > "$f.tmp" && mv -f "$f.tmp" "$f" || rm -f "$f.tmp"
++    fi
++    [[ -e $f && -e $3/rerun.flag ]] && : > "$f.q"   # (its run is watched again already: not asked again for the wait's length)
+   fi
+   [[ ! -d "$ROOT/stephold" ]] || find "$ROOT/stephold" -maxdepth 1 -type f -mmin +2880 -delete 2>/dev/null || :
+   local sw="" n=0 g; { read -r sw _ < "$ROOT/base/.github/merger-step-wait"; } 2>/dev/null || :
+diff -ruN c/tools/verdict_one.sh d/tools/verdict_one.sh
+--- a/tools/verdict_one.sh
++++ b/tools/verdict_one.sh
+@@ -1658,6 +1658,7 @@
+ # Step before its parent (.github/merger-step-wait, above): the wait, or the check again, instead of filed early
+ if [[ ${STEP_WAIT:-} == ask ]]; then
+   SWRC=0; SW=$(step_own_parent) || SWRC=$?   # (set -e: a bare $(…) failing would end the run here)
++  (( SWRC == 2 )) || : > stepwait.read   # (a read answered: the merger ends the run of failed reads, step_hold_save)
+   if (( SWRC == 0 )); then
+     step_wait "$SW"   # (ends the run, or returns when it cannot ask again: filed early as before)
+   elif (( SWRC == 2 )); then
+@@ -1668,6 +1669,7 @@
+   step_wait_on || return 1
+   local sw rc
+   rc=0; sw=$(step_own_parent) || rc=$?
++  (( rc == 2 )) || : > stepwait.read
+   if (( rc == 0 )) && [[ $sw == landed\ * ]]; then tick stepwaitpass; return 0; fi
+   if (( rc == 2 )) && ! step_unread_past; then
+     # (within the bound of failed reads, the same as for a held row: tools/merger_loop.sh keeps its first time)
