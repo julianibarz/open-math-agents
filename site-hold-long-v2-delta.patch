@@ -1,0 +1,297 @@
+diff --git a/lib/deskholds.ts b/lib/deskholds.ts
+index e45bdfb..5ac89bd 100644
+--- a/lib/deskholds.ts
++++ b/lib/deskholds.ts
+@@ -73,7 +73,8 @@ let LONG: { at: number; cut: Map<string, number> } | null = null;
+ let LONG_MODE: "on" | "count" | "off" = "off";
+ /** The long hold in force now (SITE_HOLD_LONG "on" and its cuts known), for siteHolds; else undefined (as before). */
+ export function currentLongHold(now = Date.now()): LongHold | undefined {
+-  return LONG_MODE === "on" && LONG && now - LONG.at <= 5 * LONG_TTL_S * 1000 ? { cut: LONG.cut } : undefined;
++  // (cuts at most 2 x LONG_TTL_S old: a handle that crosses the cap is capped within 20 minutes; review r1 P2)
++  return LONG_MODE === "on" && LONG && now - LONG.at <= 2 * LONG_TTL_S * 1000 ? { cut: LONG.cut } : undefined;
+ }
+ /** (tests) */
+ export function setLongHoldForTests(mode: "on" | "count" | "off", cut: Map<string, number> | null, now = Date.now()) {
+@@ -82,7 +83,7 @@ export function setLongHoldForTests(mode: "on" | "count" | "off", cut: Map<strin
+ let FINAL: { at: number; acc: boolean; holds: Record<string, DeskHold>; truncated?: boolean } | null = null;
+ 
+ /** (tests) */
+-export function forgetDeskHolds() { WINDOW.clear(); FINAL = null; LONG = null; LONG_MODE = "off"; }
++export function forgetDeskHolds() { WINDOW.clear(); FINAL = null; LONG = null; LONG_MODE = "off"; LONG_READING = null; COUNT_LOG = { at: 0, would: 0, asked: 0 }; }
+ 
+ function windowHold(path: string, by: string, capped: ReadonlySet<string>, now: number, long = currentLongHold(now)): DeskHold | null | undefined {
+   const w = WINDOW.get(path);
+@@ -97,22 +98,36 @@ const finalHold = (path: string, now: number) => (FINAL && now - FINAL.at <= 5 *
+ export function knownHold(path: string, by: string, capped: ReadonlySet<string>, now = Date.now()): DeskHold | null {
+   return finalHold(path, now) ?? windowHold(path, by, capped, now) ?? null;
+ }
+-/** The handles' cuts for the long hold (one read every LONG_TTL_S), within the budget; kept as they were when not readable. */
+-async function readLongCuts(store: NonNullable<ReturnType<typeof submitStore>>, b: Budget, now: number) {
+-  if (LONG && now - LONG.at <= LONG_TTL_S * 1000) return;
+-  try {
+-    const step = Math.floor(now / (LONG_TTL_S * 1000)) * LONG_TTL_S * 1000;
+-    const v = await within(b, () => cachedJSON(`desk-long-cuts:v1:${step}`, LONG_TTL_S, async () => {
+-      const rows = await store.deskLongHoldRows(new Date(step - SITE_HOLD_LONG_MS).toISOString(), new Date(step - SITE_HOLD_MS).toISOString());
+-      const cut = longHoldCuts(rows);
+-      // (what the long hold would keep off the desk, for SITE_HOLD_LONG "count": receipts, paths, and how many after the cap)
+-      const kept = rows.filter((r) => { const c = cut.get(r.handle.toLowerCase()); return c === undefined || r.seq <= c; });
+-      console.log(`desk long hold (${LONG_MODE}): ${rows.length} receipts past 24 h in the queue, ${new Set(kept.map((r) => r.seq)).size} would hold after the cap of ${cut.size} handles`);
+-      return { at: step, cut: Object.fromEntries(cut) };
+-    }));
+-    if (v) LONG = { at: Math.min(now, Number(v.at) || now), cut: new Map(Object.entries(v.cut as Record<string, number>).map(([k, n]) => [k, Number(n)])) };
+-  } catch { /* kept as it was: without cuts, no long hold */ }
++/** The handles' cuts for the long hold, refreshed every LONG_TTL_S in the BACKGROUND (review r1 P1: never inside the
++ * request's budget, so a slow or failing read can never make a 503 nor spend the budget of the holds' own reads): the
++ * request goes on with the cuts it has; none yet (a new isolate): no long hold for that request (the 24-hour rule). */
++let LONG_READING: Promise<void> | null = null;
++export const LONG_READ_MS = 5000;
++function refreshLongCuts(store: NonNullable<ReturnType<typeof submitStore>>, now: number) {
++  if (LONG_READING || (LONG && now - LONG.at <= LONG_TTL_S * 1000)) return LONG_READING;
++  const step = Math.floor(now / (LONG_TTL_S * 1000)) * LONG_TTL_S * 1000;
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  const read = cachedJSON(`desk-long-cuts:v1:${step}`, LONG_TTL_S, async () => {
++    const r = await store.deskLongHoldRows(new Date(step - SITE_HOLD_LONG_MS).toISOString(), new Date(step - SITE_HOLD_MS).toISOString());
++    // (more rows than the read's limit: the cuts would be wrong, so none, review r1 P2)
++    if (r.truncated) throw new Error("deskLongHoldRows: truncated");
++    const cut = longHoldCuts(r.rows);
++    const kept = r.rows.filter((x) => { const c = cut.get(x.handle.toLowerCase()); return c === undefined || x.seq <= c; });
++    console.log(`desk long hold (${LONG_MODE}): ${r.rows.length} receipts past 24 h in the queue, ${kept.length} would hold after the cap of ${cut.size} handles`);
++    return { at: step, cut: Object.fromEntries(cut) };
++  });
++  LONG_READING = Promise.race([read, new Promise<null>((res) => { timer = setTimeout(() => res(null), LONG_READ_MS); })])
++    .then((v) => {
++      if (v) LONG = { at: Math.min(Date.now(), Number(v.at) || Date.now()), cut: new Map(Object.entries(v.cut as Record<string, number>).map(([k, n]) => [k, Number(n)])) };
++    }, () => { /* kept as it was: without cuts, no long hold */ })
++    .finally(() => { clearTimeout(timer); LONG_READING = null; });
++  read.catch(() => {});
++  return LONG_READING;
+ }
++/** (tests) the background read of the cuts, to wait for it */
++export const longCutsSettled = () => LONG_READING ?? Promise.resolve();
++// (SITE_HOLD_LONG "count": the candidates "on" would hold, summed and logged at most once a minute per isolate, r1 P2)
++let COUNT_LOG = { at: 0, would: 0, asked: 0 };
+ 
+ /**
+  * The holds on these paths for `by` (siteHolds applied), reading what memory does not know within the budget. Without
+@@ -135,7 +150,7 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
+   // SITE_HOLD_LONG: the window reaches back SITE_HOLD_LONG_MS ("on" applies it, "count" only logs it)
+   LONG_MODE = siteHoldLong();
+   const longWin = LONG_MODE !== "off";
+-  if (longWin && by) await readLongCuts(store, b, now);
++  if (longWin && by) void refreshLongCuts(store, now);
+   const acc = b.acc ?? false;
+   if (!FINAL || FINAL.acc !== acc || now - FINAL.at > FINAL_TTL_S * 1000) {
+     try {
+@@ -155,7 +170,11 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
+       const since = new Date(now - back).toISOString();
+       const step = new Date(Math.floor((now - back) / WINDOW_SEQ_STEP_MS) * WINDOW_SEQ_STEP_MS).toISOString();
+       const from = await within(b, () => cachedJSON(`desk-window-seq:v1:${step}`, WINDOW_SEQ_STEP_MS / 1000, async () => ({ seq: await store.receiptSeqAtOrAfter(step) })));
+-      const rows = from ? await within(b, () => store.deskWindowHolds(need, Number(from.seq) || 1, since)) : null;
++      // (long: per path and handle the earliest of the last SITE_HOLD_MS too, not only of the long window, review r1 P1:
++      // a newer receipt of the last 24 h must still hold when the older one does not)
++      const rows = from ? await within(b, () => longWin
++        ? store.deskWindowHolds(need, Number(from.seq) || 1, since, new Date(now - SITE_HOLD_MS).toISOString())
++        : store.deskWindowHolds(need, Number(from.seq) || 1, since)) : null;
+       if (rows) {
+         if (WINDOW.size + need.length > PATH_MAX) WINDOW.clear();
+         for (const p of need) WINDOW.set(p, { at: now, list: rows.get(p) ?? [], long: longWin });
+@@ -163,7 +182,8 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
+       }
+     } catch { /* unknown: not held */ }
+   }
+-  if (!FINAL && !ps.some((p) => WINDOW.has(p))) return null;   // (nothing could be read: the queue cannot tell)
++  // (a path read for the other window length does not count, review r1 P2)
++  if (!FINAL && !ps.some((p) => WINDOW.get(p)?.long === longWin)) return null;   // (nothing could be read: the queue cannot tell)
+   // strict (r1 P1-D reverse): every part must be known: the final holds (within their use limit) and the window of each
+   // path asked about; a part that could not be read is "cannot tell", never "not held"
+   // strict (r4, Jannes's 20,001st pending mirror): the final holds are read up to a limit (submitstore deskFinalHolds,
+@@ -188,7 +208,11 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
+       if (w?.long && w.list.some((e) => siteHolds(e, by, now, capped, would))) n++;
+     }
+     b.longWould = (b.longWould ?? 0) + n;
+-    if (n) console.log(`desk long hold (count): ${n} of ${ps.length} candidates asked about would be held`);
++    COUNT_LOG.would += n; COUNT_LOG.asked += ps.length;
++    if (COUNT_LOG.would && now - COUNT_LOG.at >= 60_000) {
++      console.log(`desk long hold (count): ${COUNT_LOG.would} of ${COUNT_LOG.asked} candidates asked about would be held`);
++      COUNT_LOG = { at: now, would: 0, asked: 0 };
++    }
+   }
+   return out;
+ }
+diff --git a/lib/submitstore.ts b/lib/submitstore.ts
+index bd37412..6e4298b 100644
+--- a/lib/submitstore.ts
++++ b/lib/submitstore.ts
+@@ -2058,9 +2058,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+    * The desk's WINDOW holds (lib/deskholds.ts, B(2)): per path and per handle (any case), the earliest receipt still
+    * queued or claimed received at or after `since`, read from receipt `fromSeq` on (receiptSeqAtOrAfter: the index range
+    * sub_receipts_path (path, seq) then covers only the window, not every receipt the path ever had). The same answer for
+-   * every asker: the caller drops the asker's own and capped handles.
++   * every asker: the caller drops the asker's own and capped handles. shortSince (SITE_HOLD_LONG): per path and handle the
++   * earliest received at or after it as well, so a newer receipt still holds when the older one does not.
+    */
+-  async deskWindowHolds(paths: string[], fromSeq: number, since: string) {
++  async deskWindowHolds(paths: string[], fromSeq: number, since: string, shortSince?: string) {
+     await this.init();
+     const out = new Map<string, { seq: number; handle: string; receivedAt: string }[]>();
+     const uniq = [...new Set(paths)];
+@@ -2070,8 +2071,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+         `SELECT r.path, MIN(r.seq) AS seq, r.handle, r.received_at FROM sub_receipts r INDEXED BY sub_receipts_path
+            CROSS JOIN sub_queue q ON q.seq = r.seq
+          WHERE r.path IN (${chunk.map(() => "?").join(",")}) AND r.seq >= ? AND r.received_at >= ? AND q.state IN ('queued', 'claimed')
+-         GROUP BY r.path, lower(r.handle)`,
+-      ).bind(...chunk, fromSeq, since).all<{ path: string; seq: number; handle: string; received_at: string }>();
++         GROUP BY r.path, lower(r.handle)${shortSince === undefined ? "" : ", r.received_at >= ?"}`,
++      ).bind(...chunk, fromSeq, since, ...(shortSince === undefined ? [] : [shortSince])).all<{ path: string; seq: number; handle: string; received_at: string }>();
+       for (const x of r.results) {
+         const l = out.get(x.path) ?? [];
+         l.push({ seq: Number(x.seq), handle: x.handle, receivedAt: x.received_at });
+@@ -2086,13 +2087,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+    * its handle and number, to cap each handle's long holds. Read through sub_queue_state (state, seq): the queued and
+    * claimed rows only (about 16,000 on 26 Dec), each receipt by its primary key; no scan of the receipt log.
+    */
+-  async deskLongHoldRows(since: string, before: string) {
++  async deskLongHoldRows(since: string, before: string, limit = 60_000) {
+     await this.init();
+     const r = await this.db.prepare(
+       `SELECT r.handle, r.seq FROM sub_queue q INDEXED BY sub_queue_state CROSS JOIN sub_receipts r ON r.seq = q.seq
+-       WHERE q.state IN ('queued', 'claimed') AND r.received_at >= ? AND r.received_at < ?`,
+-    ).bind(since, before).all<{ handle: string; seq: number }>();
+-    return r.results.map((x) => ({ handle: x.handle, seq: Number(x.seq) }));
++       WHERE q.state IN ('queued', 'claimed') AND r.received_at >= ? AND r.received_at < ? LIMIT ?`,
++    ).bind(since, before, limit + 1).all<{ handle: string; seq: number }>();
++    const rows = r.results.slice(0, limit).map((x) => ({ handle: x.handle, seq: Number(x.seq) }));
++    return { rows, truncated: r.results.length > limit };
+   }
+   /**
+    * OMA_ACCEPT_CREDIT: per path, the earliest receipt in state 'accepted' (credited at the checking server's acceptance)
+diff --git a/tests/desk-site-held.test.mjs b/tests/desk-site-held.test.mjs
+index 3de2be0..e8c77d7 100644
+--- a/tests/desk-site-held.test.mjs
++++ b/tests/desk-site-held.test.mjs
+@@ -37,11 +37,13 @@ const STUBS = {
+     export const submitStore = () => ({
+       deskFinalHolds: (acc) => go(() => ({ holds: new Map(q().filter(([, e]) => e.accepted || e.checked)), truncated: S().truncated === true })),
+       receiptSeqAtOrAfter: () => go(() => 1),
+-      deskWindowHolds: (paths, from, since) => go(() => new Map(paths.filter((p) => { const e = S().queue?.[p]; return e && !e.accepted && !e.checked && e.receivedAt >= since; })
+-        .map((p) => [p, [S().queue[p]]]))),
++      deskWindowHolds: (paths, from, since, shortSince) => go(() => { S().shortSince = shortSince;
++        return new Map(paths.filter((p) => { const e = S().queue?.[p]; return e && (Array.isArray(e) || (!e.accepted && !e.checked && e.receivedAt >= since)); })
++        .map((p) => [p, Array.isArray(S().queue[p]) ? S().queue[p].filter((e) => e.receivedAt >= since) : [S().queue[p]]])); }),
+       // SITE_HOLD_LONG: every queued receipt of [since, before), with its handle and number (longRows adds more)
+-      deskLongHoldRows: (since, before) => go(() => { if (S().longRows === null) throw new Error("down"); return [...q().map(([, e]) => e), ...(S().longRows ?? [])]
+-        .filter((e) => !e.accepted && !e.checked && e.receivedAt >= since && e.receivedAt < before).map((e) => ({ handle: e.handle, seq: e.seq })); }),
++      deskLongHoldRows: (since, before) => go(() => { if (S().longRows === null) throw new Error("down"); if (S().longHang) return new Promise(() => {});
++        return { rows: [...q().flatMap(([, e]) => (Array.isArray(e) ? e : [e])), ...(S().longRows ?? [])]
++        .filter((e) => !e.accepted && !e.checked && e.receivedAt >= since && e.receivedAt < before).map((e) => ({ handle: e.handle, seq: e.seq })), truncated: false }; }),
+     }), submitLive = async () => S().live !== false, deskFailOpen = () => S().failOpen === true,
+     siteHoldLong = () => (["on", "count"].includes(S().longHold) ? S().longHold : "off");`,
+   "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
+@@ -106,7 +108,7 @@ registerHooks({
+ });
+ 
+ const { forgetOnMain } = await import("../lib/deskonmain.ts");
+-const { forgetDeskHolds } = await import("../lib/deskholds.ts");
++const { forgetDeskHolds, longCutsSettled } = await import("../lib/deskholds.ts");
+ const { GET } = await import("../app/api/desk/next/route.ts");
+ const ask = async (q) => {
+   const r = await GET(new Request(`https://example.invalid/api/desk/next?handle=agent-1&${q}`));
+@@ -119,11 +121,13 @@ const reset = (queue = {}, extra = {}) => {
+   state.onMain = []; state.live = true; state.queueDown = false; state.queueHang = false; state.capped = []; state.queueReads = 0; state.failOpen = false; state.statsDelay = 0; state.truncated = false;
+   state.queueDelay = 0; state.indexDelay = 0; state.indexDown = false; state.moreSteps = []; state.acc = true; state.accHang = false; state.crowd = undefined; state.event = undefined;
+   state.claims = []; state.claimDelay = 0; state.heldClaims = 0; state.deadEndsDelay = 0; state.detailDelay = 0;
+-  state.longHold = "off"; state.longRows = [];
++  state.longHold = "off"; state.longRows = []; state.longHang = false;
+   state.queue = Object.fromEntries(Object.entries(queue).map(([id, e]) => [`proofs/${id}.lean`, e]));
+   Object.assign(state, extra);
+ };
+ const recent = (handle = "other-1", seq = 7) => ({ seq, handle, receivedAt: ago(10) });
++// SITE_HOLD_LONG: the handles' cuts are read in the background; a first request starts the read, then it is waited for
++const warm = async () => { await ask(`problem=${STEP_B}`); await longCutsSettled(); };
+ 
+ test("a step named while another author's receipt of the last 24 h waits: 409 proof_pending; force=1 hands it out", async () => {
+   reset({ [STEP_A]: recent() });
+@@ -429,7 +433,7 @@ test("the log of a 503 tells a read out of time from one that failed, and the ti
+ 
+ test("SITE_HOLD_LONG on (26 Dec): another author's unchecked receipt of 3 days and of 6 days still holds; past 7 days, the asker's own, a capped handle's: not held", async () => {
+   for (const min of [3 * 24 * 60, 6 * 24 * 60]) {
+-    reset({ [STEP_A]: { seq: 7, handle: "other-1", receivedAt: ago(min) } }, { longHold: "on" });
++    reset({ [STEP_A]: { seq: 7, handle: "other-1", receivedAt: ago(min) } }, { longHold: "on" }); await warm();
+     const r = await ask(`problem=${STEP_A}`);
+     assert.equal(r.status, 409, String(min));
+     assert.equal(r.body.error, "proof_pending");
+@@ -439,13 +443,13 @@ test("SITE_HOLD_LONG on (26 Dec): another author's unchecked receipt of 3 days a
+     [{ [STEP_A]: { seq: 7, handle: "Agent-1", receivedAt: ago(3 * 24 * 60) } }, {}],
+     [{ [STEP_A]: { seq: 7, handle: "spammer", receivedAt: ago(3 * 24 * 60) } }, { capped: ["spammer"] }],
+   ]) {
+-    reset(q, { longHold: "on", ...extra });
++    reset(q, { longHold: "on", ...extra }); await warm();
+     assert.equal((await ask(`problem=${STEP_A}`)).status, 200, JSON.stringify(q));
+   }
+ });
+ 
+ test("SITE_HOLD_LONG on: a refused receipt (no longer queued) frees its problem at once", async () => {
+-  reset({}, { longHold: "on" });   // (the queue answers only outstanding receipts: a refused one is not in it)
++  reset({}, { longHold: "on" }); await warm();   // (the queue answers only outstanding receipts: a refused one is not in it)
+   assert.equal((await ask(`problem=${STEP_A}`)).status, 200);
+ });
+ 
+@@ -453,18 +457,19 @@ test("SITE_HOLD_LONG on: a handle with more than HANDLE_CAP (20) receipts past 2
+   const day3 = ago(3 * 24 * 60);
+   const older = Array.from({ length: 20 }, (_, i) => ({ seq: 100 + i, handle: "busy", receivedAt: day3 }));
+   // (21 receipts past 24 h: receipt 200 is the newest, past the cap; receipt 50 is the oldest, within it)
+-  reset({ [STEP_A]: { seq: 200, handle: "busy", receivedAt: day3 } }, { longHold: "on", longRows: older });
++  reset({ [STEP_A]: { seq: 200, handle: "busy", receivedAt: day3 } }, { longHold: "on", longRows: older }); await warm();
+   assert.equal((await ask(`problem=${STEP_A}`)).status, 200);
+-  reset({ [STEP_A]: { seq: 50, handle: "busy", receivedAt: day3 } }, { longHold: "on", longRows: older });
++  reset({ [STEP_A]: { seq: 50, handle: "busy", receivedAt: day3 } }, { longHold: "on", longRows: older }); await warm();
+   assert.equal((await ask(`problem=${STEP_A}`)).status, 409);
+   // (its receipts of the last 24 h hold as before, whatever its count)
+-  reset({ [STEP_A]: { seq: 300, handle: "busy", receivedAt: ago(60) } }, { longHold: "on", longRows: older });
++  reset({ [STEP_A]: { seq: 300, handle: "busy", receivedAt: ago(60) } }, { longHold: "on", longRows: older }); await warm();
+   assert.equal((await ask(`problem=${STEP_A}`)).status, 409);
+ });
+ 
+ test("SITE_HOLD_LONG count, off or anything else: a 3-day-old receipt does not hold (count only logs what on would hold)", async () => {
+   for (const longHold of ["count", "off", "yes"]) {
+     reset({ [STEP_A]: { seq: 7, handle: "other-1", receivedAt: ago(3 * 24 * 60) } }, { longHold });
++    await warm();
+     const logs = [];
+     const orig = console.log; console.log = (...a) => { logs.push(a.join(" ")); };
+     let r;
+@@ -476,12 +481,34 @@ test("SITE_HOLD_LONG count, off or anything else: a 3-day-old receipt does not h
+ });
+ 
+ test("SITE_HOLD_LONG on, the handles' cuts unreadable: the 24-hour rule alone (never a 503 for it)", async () => {
+-  reset({ [STEP_A]: { seq: 7, handle: "other-1", receivedAt: ago(3 * 24 * 60) } }, { longHold: "on", longRows: null });
++  reset({ [STEP_A]: { seq: 7, handle: "other-1", receivedAt: ago(3 * 24 * 60) } }, { longHold: "on", longRows: null }); await warm();
+   // (longRows null: the cuts' read throws)
+   const r = await ask(`problem=${STEP_A}`);
+   assert.equal(r.status, 200);
+ });
+ 
++test("SITE_HOLD_LONG (r1 P1): a newer receipt of the last 24 h of the same handle still holds when the older one does not (count, on past 7 days)", async () => {
++  for (const [longHold, oldMin] of [["count", 3 * 24 * 60], ["on", 8 * 24 * 60]]) {
++    reset({ [STEP_A]: [{ seq: 7, handle: "other-1", receivedAt: ago(oldMin) }, { seq: 70, handle: "other-1", receivedAt: ago(60) }] }, { longHold });
++    await warm();
++    assert.equal((await ask(`problem=${STEP_A}`)).status, 409, longHold);
++    assert.ok(state.shortSince, "the window read asks for the last 24 h too");
++  }
++});
++
++test("SITE_HOLD_LONG (r1 P1): the cuts' read hanging or failing never makes a 503 nor delays the holds (count and on)", async () => {
++  for (const longHold of ["count", "on"]) {
++    for (const extra of [{ longHang: true }, { longRows: null }]) {
++      reset({ [STEP_A]: recent() }, { longHold, ...extra });
++      const t = Date.now();
++      const r = await ask(`problem=${STEP_A}`);
++      assert.equal(r.status, 409, JSON.stringify([longHold, extra]));
++      assert.ok(Date.now() - t < 3000, "not waiting for the cuts");
++      assert.equal((await ask(`problem=${STEP_B}`)).status, 200);
++    }
++  }
++});
++
+ test("reset() puts every knob back: a delay or a list of steps of one test never reaches the next", () => {
+   reset({}, { queueDelay: 5, indexDelay: 5, moreSteps: [1] });
+   reset();
