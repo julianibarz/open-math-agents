@@ -286,3 +286,14 @@ test("physics, earlier filer (21 Dec 2026): Faisven22 gets the first result's po
   assert.equal(pts("vince-gonzalez"), physicsPoints(), "never lowered");
   assert.equal(world.firsts.get(core.PHYSICS_PREFIX + pid).handle, "vince-gonzalez", "the first merged result stays the solve");
 });
+
+test("filing order (26 Dec 2026): every record read, once, counted from the day it was added", async () => {
+  const { COMPENSATION_FILES } = await import("../lib/compensation.ts");
+  const file = JSON.parse(readFileSync(new URL("../content/compensation/filing-order-2026-12-26.json", import.meta.url), "utf8"));
+  const out = compensationRecords(file.records, REPO);
+  assert.equal(out.length, file.records.length, "no record dropped");
+  for (const r of file.records) assert.ok(r.pr < r.landed_pr && r.at === `${r.added_on}T00:00:00Z` && r.filed_at < r.landed_at && Number.isInteger(r.source_issue));
+  for (const c of out) assert.equal(c.credit.created_at, "2026-12-26T00:00:00.000Z");
+  const all = compensationRecords(COMPENSATION_FILES, REPO), keys = new Set(all.map((c) => `${c.problem} ${c.credit.handle}`));
+  for (const c of out) assert.ok(keys.has(`${c.problem} ${c.credit.handle}`), `${c.problem}: read with every other file, not taken by one`);
+});
