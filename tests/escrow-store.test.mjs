@@ -163,3 +163,17 @@ test("joined tables: the same date joins releases; another setting or date is no
   assert.ok(joinEscrow(four().filter((r) => r[0] !== "Demo.R2"), seven()).every((r) => r.length === 4));
   assert.ok(!joinEscrow(four().filter((r) => r[0] === "Demo.R1"), released(seven())).some((r) => r[0] !== "Demo.R1"));
 });
+
+test("a step proof from the date whose reduction neither the ledger nor the store knows yet: held in both paths", () => {
+  // (Demo.R3: registered nowhere yet, its steps read minutes old; the database already has a proof of Demo.R3.H1)
+  const entries = [...base, proof(9, "Demo.R3.H1", "zed", at(150)), proof(10, "Demo.R3.H2", "zed", at(50))];
+  const w = on(entries);
+  const s = (id, when, polarity = "proof") => ({ problem_id: id, handle: "zed", polarity, created_at: when });
+  const table = heldFromTable(JSON.parse(JSON.stringify(w.escrowTable())), FROM);
+  for (const [x, want] of [[s("Demo.R3.H1", at(150)), true], [s("Demo.R3.H2", at(50)), false], [s("Demo.R3.H1", at(150), "disproof"), false], [s("Nope", at(150)), false]]) {
+    assert.equal(w.held(x), want, `${x.problem_id} ${x.created_at} ${x.polarity}`);
+    assert.equal(table(x), want, `table ${x.problem_id}`);
+  }
+  // off: as before (not held)
+  assert.equal(off(entries).held(s("Demo.R3.H1", at(150))), false);
+});

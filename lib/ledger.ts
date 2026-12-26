@@ -278,6 +278,15 @@ export async function getWorld(dbSteps: () => Promise<Parameters<typeof ledgerSt
   return world;
 }
 
+/** OMA_ESCROW_STORE_FROM on, and no world at hand (the ledger or the steps could not be read, and nothing earlier is
+ * kept): a world of no ledger and no steps, so every step proof from the date is held (an unknown step is), never shown
+ * as paid for the moment. null with the switch off (the database's rows are shown as before). */
+export function holdingWorld(): World | null {
+  const storeFrom = escrowStoreFromEnv();
+  if (!Number.isFinite(storeFrom)) return null;
+  return computeWorld([], getProblem, new Map(), REPO, ESCROW_FROM, physics(), COMPENSATION, undefined, storeFrom);
+}
+
 /** Drops this isolate's ledger, shards and credits (about 150 MB), after the cron's renewal (lib/db.ts renewLedgerMerges):
  * the next reader here reads them again, from the data centre's copies. Not while a read runs: it needs its shards. */
 export function releaseLedger(): void {

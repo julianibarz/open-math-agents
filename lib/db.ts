@@ -1008,7 +1008,7 @@ async function ledgerBase(): Promise<LedgerBase | null> {
       return value;
     } catch (e) {
       console.error("ledger", e);
-      return BASE?.value ?? null;
+      return BASE?.value ?? await holdingBase().catch(() => null);
     }
   })().finally(() => {
     if (BASE_FLIGHT.get("base")?.p === p) BASE_FLIGHT.delete("base");
@@ -1017,6 +1017,15 @@ async function ledgerBase(): Promise<LedgerBase | null> {
   return p;
 }
 
+/** (OMA_ESCROW_STORE_FROM on) With no base yet: one that holds every step proof from the date (lib/ledger.ts
+ * holdingWorld), marked part, so nothing is shared or published from it. null with the switch off. */
+async function holdingBase(): Promise<LedgerBase | null> {
+  const L = await import("@/lib/ledger");
+  const world = L.holdingWorld();
+  if (!world) return null;
+  const solved = await solvedDb();
+  return { L, read: 0, part: true, world, solved, solvedAt: readAt(SOLVED_FN, {}), extra: L.extraCredits(world, solved) };
+}
 /** After a build, every person's part of the ledger for the profile pages (lib/profileslicekv.ts), in the background: at
  * most every 4 minutes for the whole network, and never from a base without the database's solved list or the ledger
  * (the last good slices stay). */

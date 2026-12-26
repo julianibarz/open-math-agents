@@ -367,7 +367,10 @@ export function computeWorld(
     const at = Date.parse(s.created_at);
     if (store && at >= storeFrom) {
       const st = stepOf(s.problem_id);
-      if (!st || !(at >= escrowFrom)) return false;
+      if (!(at >= escrowFrom)) return false;
+      // (a step proof from the date whose reduction neither the ledger nor the store knows yet (the steps read may be
+      // minutes old): held until it is known, never paid then taken back)
+      if (!st) return s.polarity !== "disproof" && STEP_RE.test(s.problem_id);
       if (s.polarity === "disproof") return reductions.get(st.reduction)?.handle.toLowerCase() === s.handle.toLowerCase();
       return !isReleasedStore(st.reduction);
     }
@@ -707,13 +710,18 @@ const stepCount = (ids: string[]) => ids.reduce((n, id) => Math.max(n, Number(/\
  * reduction: its number of steps, whether its tree is released, its author). */
 export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM): (s: Payable) => boolean {
   const byId = new Map<string, EscrowRow>();
-  for (const r of rows) byId.set(r[0], r);
+  let storeFrom = NaN; // (OMA_ESCROW_STORE_FROM: its date, from any row of seven)
+  for (const r of rows) { byId.set(r[0], r); if (r.length === 7) storeFrom = r[6]; }
   return (s) => {
     const m = /^(.+)\.H(\d+)$/.exec(s.problem_id);
     const r = m ? byId.get(m[1]) : undefined;
     const k = m ? Number(m[2]) : 0;
-    // a step id is exactly <reduction>.H<k>, 1 <= k <= its number of steps (computeWorld)
-    if (!r || !m || String(k) !== m[2] || k < 1 || k > r[1]) return false;
+    // a step id is exactly <reduction>.H<k>, 1 <= k <= its number of steps (computeWorld). From the store's date, a step
+    // proof the table does not know is held, as computeWorld holds it.
+    if (!r || !m || String(k) !== m[2] || k < 1 || k > r[1]) {
+      const at = Date.parse(s.created_at);
+      return at >= storeFrom && at >= escrowFrom && s.polarity !== "disproof" && STEP_RE.test(s.problem_id);
+    }
     const at = Date.parse(s.created_at);
     if (!(at >= escrowFrom)) return false;
     // (OMA_ESCROW_STORE_FROM: a row of seven; from its date, the release counting store reductions too)
