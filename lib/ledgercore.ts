@@ -346,8 +346,14 @@ const isResultCredit = (id: string) => id.startsWith(PHYSICS_PREFIX) || id.start
  *  - escrow: held (shown as on hold) exactly while the merged proof's points are held (ESCROW_FROM, its landed_at);
  *  - idempotent: one credit per (handle, problem) and one per pull request, whatever the files repeat; an invalid
  *    record is skipped, never fixed. Removing a record is the only way to undo one.
+ * A record of kind "cap-forgotten" (issue 132736, tools/cap_credit.py) credits a proof that merged under a 4th or later
+ * reduction of its target, which the 3-per-target cap (oma_register_reduction) never registered, so its step was
+ * unknown to the credit endpoint: its pull request is the merged proof itself (landed_pr = pr, landed_at = its merge),
+ * and its problem is the step. The cap is unchanged: the reduction stays unregistered, and the step stays unsolved.
  */
 export const COMPENSATION_PREFIX = "compensation:";
+/** The kind of a compensation record for a proof the reduction cap left uncredited (compensationRecords). */
+export const CAP_FORGOTTEN = "cap-forgotten";
 export const isCompensation = (id: string) => id.startsWith(COMPENSATION_PREFIX);
 export type CompensationRecord = Record<string, unknown>;
 /** A valid compensation record (compensationRecords): its credit, the compensated problem and the merged proof's time. */
@@ -380,7 +386,9 @@ export function compensationRecords(records: CompensationRecord[], repo: string)
     const problem = typeof r.problem === "string" && PROBLEM_ID_RE.test(r.problem) ? r.problem : null;
     const pr = Number(r.pr), landedPr = Number(r.landed_pr), points = Number(r.points);
     const at = Date.parse(String(r.at ?? "")), landed = Date.parse(String(r.landed_at ?? ""));
-    if (!handle || !problem || !Number.isInteger(pr) || pr <= 0 || !Number.isInteger(landedPr) || landedPr <= 0 || pr >= landedPr) continue;
+    // (a cap-forgotten record is its own merged proof: landed_pr = pr; every other record is an earlier filer: pr < landed_pr)
+    const order = r.kind === CAP_FORGOTTEN ? pr !== landedPr : pr >= landedPr;
+    if (!handle || !problem || !Number.isInteger(pr) || pr <= 0 || !Number.isInteger(landedPr) || landedPr <= 0 || order) continue;
     if (!Number.isInteger(points) || points < 1 || points > COMPENSATION_MAX || !Number.isFinite(at) || !Number.isFinite(landed) || at < EARLIEST) continue;
     const key = `${problem} ${handle.toLowerCase()}`;
     if (keys.has(key) || prs.has(pr)) continue; // once per (person, problem) and per pull request

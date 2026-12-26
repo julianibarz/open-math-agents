@@ -286,3 +286,37 @@ test("physics, earlier filer (21 Dec 2026): Faisven22 gets the first result's po
   assert.equal(pts("vince-gonzalez"), physicsPoints(), "never lowered");
   assert.equal(world.firsts.get(core.PHYSICS_PREFIX + pid).handle, "vince-gonzalez", "the first merged result stays the solve");
 });
+
+test("cap-forgotten (issue 132736): a record may be its own merged proof, only with that kind; still once per (person, problem) and per pull request", () => {
+  const own = { handle: "alice", problem: "Demo.R4.H1", pr: 60, points: 5, landed_pr: 60, landed_at: "2026-11-29T00:00:00Z",
+    at: "2026-11-29T00:00:00Z", reason: "cap-forgotten (EXAMPLE)" };
+  assert.equal(compensationRecords([own], REPO).length, 0, "without the kind, landed_pr = pr stays invalid");
+  const out = compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN }], REPO);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].credit.problem_id, COMPENSATION_PREFIX + "Demo.R4.H1");
+  assert.equal(out[0].credit.created_at, "2026-11-29T00:00:00.000Z", "dated at its merge");
+  assert.equal(out[0].credit.pr_url, "https://github.com/example/demo/pull/60");
+  assert.equal(compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN, landed_pr: 59 }], REPO).length, 0, "pr > landed_pr never");
+  assert.equal(compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN, landed_pr: 70 }], REPO).length, 0, "cap-forgotten: landed_pr = pr only");
+  const twice = compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN }, { ...own, kind: core.CAP_FORGOTTEN, pr: 61, landed_pr: 61 },
+    { ...own, kind: core.CAP_FORGOTTEN, handle: "bob" }], REPO);
+  assert.equal(twice.length, 1, "one per (person, problem) and one per pull request");
+  // additive: the world's other credits are unchanged, and the step is not marked solved
+  const plain = computeWorld(entries, lookup, new Map(), REPO);
+  const w = computeWorld(entries, lookup, new Map(), REPO, core.ESCROW_FROM, [], [{ ...own, kind: core.CAP_FORGOTTEN }]);
+  assert.equal(w.credits.filter((c) => !c.problem_id.startsWith(COMPENSATION_PREFIX)).length, plain.credits.length);
+  assert.ok(!w.firsts.has("Demo.R4.H1"));
+});
+
+test("cap-forgotten: the merged proof's own ledger entry under the unregistered reduction is still not credited, so nothing doubles; paid at once (no escrow tree) even after ESCROW_FROM; never a first solve", () => {
+  const at = "2026-12-05T00:00:00Z";   // after ESCROW_FROM
+  const own = { handle: "alice", problem: "Demo.R4.H1", pr: 60, points: 5, landed_pr: 60, landed_at: at, at,
+    reason: "cap-forgotten (EXAMPLE)", kind: core.CAP_FORGOTTEN };
+  const ents = [...entries, core.normalizeEntry({ pr: 60, path: "proofs/Demo.R4.H1.lean", handle: "alice", agent: "a", model: "m", merged_at: at, polarity: "proof" })];
+  const w = computeWorld(ents, lookup, new Map(), REPO, core.ESCROW_FROM, [], [own]);
+  const mine = w.credits.filter((c) => c.handle === "alice");
+  assert.deepEqual(mine.map((c) => [c.problem_id, c.points, c.held ?? 0]), [[COMPENSATION_PREFIX + "Demo.R4.H1", 5, 0]]);
+  assert.equal(core.compensationHeld(w.held, w.compensation[0]), false);
+  assert.equal(core.compensationHeld(core.heldFromTable(w.escrowTable()), w.compensation[0]), false, "the same from the escrow table");
+  assert.equal(w.firsts.get("Demo")?.handle, "zoe", "the recorded first solve stays");
+});

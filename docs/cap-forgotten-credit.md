@@ -1,0 +1,71 @@
+# Credit for proofs the reduction cap left unpaid (issue 132736)
+
+Off by default. Nothing happens until a maintainer runs the tool with `--apply` and
+`OMA_CAP_CREDIT=1`, reviews the file it writes, and commits it with its import line.
+
+## Why not the backfill path
+
+The 3-per-target cap (`oma_register_reduction`, `supabase/migrations/004_pnp_parity.sql`)
+refuses a 4th reduction of a target with `too_many_reductions`. The reduction is never
+registered, so its steps never exist. The credit endpoint (`app/api/verdict`) needs a
+registered step before it credits a proof (`unknown_step` otherwise), and a nested
+reduction needs its parent step. `tools/credit_backfill.py` and `tools/credit.sh` go
+through that endpoint, so they cannot credit these proofs unless the cap is changed.
+The cap stays as it is.
+
+## The path used: compensation records
+
+`content/compensation/*.json` (`lib/ledgercore.ts compensationRecords`) is the existing
+additive credit path for maintainer decisions. It needs no registration and is read by the
+ledger and every profile. A record:
+
+- is a credit of its own (`compensation:<step>`): never a first solve, never marks the step
+  solved, never changes or lowers another credit;
+- counts once per (account, step) and once per pull request, whatever the files repeat;
+- is undone only by removing it.
+
+This change lets a record of kind `cap-forgotten` name its own merged pull request
+(`landed_pr = pr`, `landed_at` = its merge). Every other record still needs
+`pr < landed_pr`.
+
+## Running it
+
+```
+python3 tools/cap_credit.py LIST.tsv --sha256 HEX --credited solved.json          # dry run
+OMA_CAP_CREDIT=1 python3 tools/cap_credit.py LIST.tsv --sha256 HEX --credited solved.json --id NAME --apply
+```
+
+`LIST.tsv` has the header `step account pr merged_at points mode dup` (tab-separated),
+optionally followed by `filed_at published_pr`. These two are for proofs wrongly rejected
+(another person's proof merged instead, as `published_pr`): such a line becomes an earlier
+filer's record (`landed_pr = published_pr`, the shape of `earlier-filer-*.json`), dated at
+`filed_at`. A line for a step already credited to another account is allowed (additive;
+the other credit and the recorded first solve stay); the dry run lists those lines apart
+with their extra points. The same (step, account) pair is still skipped.
+`--sha256` must match the file, so the list applied is the list that was reviewed.
+`--credited` (required with `--apply`) is a saved answer of the site's public solved list,
+taken just before; a (step, account) or pull request credited there is skipped, and so is
+a line without `published_pr` for a step credited there to anyone (that step is registered,
+so it is not a proof the cap left unpaid, and it would be paid twice). A `dup` group is
+held while the whole list has more than one line in it, skipped or malformed ones included. Compensation records already on main are always
+checked.
+
+Rules: one credit per (step, account) and per pull request; skip anything already
+credited (never a top-up); the owner's points (1..500) are used as given; `mode hold`
+keeps a line back; a `dup` group is held unless it resolves to one line. The dry run
+prints totals per account and every held or skipped line with its reason. `--apply`
+writes `content/compensation/cap-forgotten-NAME.json` (never over an existing file) and
+prints the two lines `lib/compensation.ts` needs.
+
+## Decisions for the owner
+
+1. Escrow: an unregistered step has no escrow tree, so the site pays a compensation of it
+   at once. Lines that must wait go in as `mode hold` (kept in the file's `held` list,
+   not credited) until the owner pays them in a later file.
+2. Points: the list gives them; the tool does not compute them.
+3. The record's date is the merge time (or `filed_at`). It counts in any ranking by credit date (weekly
+   boards, event windows) from that date.
+4. Double credit is prevented by the tool's checks (a fresh solved list, records on main),
+   not at run time: the site adds every compensation record as written. If a step the cap
+   refused is later registered (the cap changed, or a lost registration replayed), its
+   record must be removed in the same change.
