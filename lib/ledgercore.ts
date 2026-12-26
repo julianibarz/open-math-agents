@@ -94,11 +94,22 @@ export type Credit = Solved & { first: boolean; held?: number };
  * through mergeBoard / mergeSolved / mergeProfile, which apply the escrow to its rows too.
  */
 export const ESCROW_FROM = Date.parse("2026-11-30T16:00:00Z");
+/**
+ * OMA_ESCROW_STORE_FROM (an ISO date; unset or invalid: off, and every answer is the same as without it): from that date
+ * (the merge time of the step's proof), the escrow also knows the reductions registered in the store (the database's
+ * steps, dbSteps: step -> its points and reduction), not only those of the credit ledger. A step proof merged then is
+ * held until every step of its reduction is proved, and so on up to the catalogue problem, through ledger and store
+ * reductions alike. A step proof merged before that date keeps the answer of the ledger's reductions alone.
+ */
+export function escrowStoreFrom(v: unknown): number {
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}(T[0-9:.]+Z)?$/.test(v.trim())) return NaN;
+  return Date.parse(v.trim());
+}
 /** The part of a solution the escrow looks at. */
 type Payable = { problem_id: string; handle: string; polarity: string; created_at: string };
 type LStep = { reduction: string; points: number };
 /** settled: merged (from SETTLED_ZERO_FROM) after a first solve of its target, an ancestor or a twin (lib/settled.ts). */
-type LReduction = { id: string; target: string; handle: string; pr_url: string; steps: string[]; settled?: true };
+type LReduction = { id: string; target: string; handle: string; pr_url: string; steps: string[]; settled?: true; at: number };
 /** An event for a profile; pr: the credit it stands for (accepted), to match the solutions it belongs to. */
 type LEvent = Event & { handle: string; pr: string };
 
@@ -118,13 +129,17 @@ export type World = {
   /** Whether a solution's points are held in escrow (see ESCROW_FROM): a proof of a step of an unreleased tree. */
   held: (s: Payable) => boolean;
   /** What `held` looks at, one row per registered reduction: [id, number of steps, 1 if its tree is released else 0,
-   * its author in lower case]. heldFromTable answers as `held` from these rows alone (lib/profileslice.ts). */
+   * its author in lower case]. heldFromTable answers as `held` from these rows alone (lib/profileslice.ts). With
+   * OMA_ESCROW_STORE_FROM on, every row has three more: [..., 1 if released counting store reductions too, 1 if the
+   * ledger had not registered the reduction before the date (in the store only, or merged from the date), the switch's
+   * date (ms)], the third field is then the release for proofs merged before the date, and the store's own reductions
+   * have rows too. */
   escrowTable: () => EscrowRow[];
   /** The valid compensation records (compensationRecords), as computeWorld was given them; profiles list them from here
    * (compensationRows), never from a profile slice. */
   compensation?: CompensationCredit[];
 };
-export type EscrowRow = [string, number, 0 | 1, string];
+export type EscrowRow = [string, number, 0 | 1, string] | [string, number, 0 | 1, string, 0 | 1, 0 | 1, number];
 
 export type Lookup = (id: string) => { difficulty: number; kind: Kind; fame?: number; prize?: string | null; forumPosts?: number; was?: { kind: Kind; fame?: number; until: string } | null } | undefined;
 
@@ -143,7 +158,7 @@ export type Lookup = (id: string) => { difficulty: number; kind: Kind; fame?: nu
  */
 export function computeWorld(
   entries: LedgerEntry[], problem: Lookup, dbSteps: Map<string, { points: number; reduction: string }>, repo: string, escrowFrom = ESCROW_FROM,
-  physics: Credit[] = [], compensation: CompensationRecord[] = [], settledFrom = SETTLED_ZERO_FROM,
+  physics: Credit[] = [], compensation: CompensationRecord[] = [], settledFrom = SETTLED_ZERO_FROM, storeFrom = NaN,
 ): World {
   const sorted = [...entries].sort((a, b) => (a.merged_at < b.merged_at ? -1 : a.merged_at > b.merged_at ? 1 : a.pr - b.pr));
   const url = (n: number) => `https://github.com/${repo}/pull/${n}`;
@@ -216,7 +231,7 @@ export function computeWorld(
       if (n < 2 || n > 4) continue; // bad_reduction
       if ((perTarget.get(target) ?? 0) >= 3) continue; // too_many_reductions
       perTarget.set(target, (perTarget.get(target) ?? 0) + 1);
-      const red: LReduction = { id: rid, target, handle: e.handle, pr_url: pr, steps: [] };
+      const red: LReduction = { id: rid, target, handle: e.handle, pr_url: pr, steps: [], at: Date.parse(e.merged_at) };
       // already solved when this reduction merged (forward only, lib/settled.ts): 0-point steps, never released
       const settled = settledBefore(target, e.merged_at, (t) => firsts.has(t), settledFrom);
       if (settled) red.settled = true;
@@ -284,11 +299,80 @@ export function computeWorld(
     released.set(rid, ok);
     return ok;
   };
+  // OMA_ESCROW_STORE_FROM: the store's reductions that the ledger does not register (their steps from dbSteps), and the
+  // release that counts them too, for step proofs merged from that date.
+  const store = Number.isFinite(storeFrom);
+  const storeOnly = new Map<string, string[]>();
+  if (store) for (const [id, { reduction }] of dbSteps) {
+    if (reductions.has(reduction) || !STEP_RE.test(id)) continue;
+    const l = storeOnly.get(reduction);
+    if (l) l.push(id); else storeOnly.set(reduction, [id]);
+  }
+  // (every step of a store reduction, H1 to its highest H<k>: one the store lacks a row of is not proved)
+  for (const [rid, l] of storeOnly) storeOnly.set(rid, Array.from({ length: stepCount(l) }, (_, i) => `${rid}.H${i + 1}`));
+  const storeStep = new Map<string, string>();
+  for (const [rid, l] of storeOnly) for (const id of l) storeStep.set(id, rid);
+  const stepOf = (id: string): { reduction: string } | undefined => {
+    const st = steps.get(id);
+    if (st) return st;
+    const rid = storeStep.get(id);
+    return rid ? { reduction: rid } : undefined;
+  };
+  // (a step counts as proved when its first solve is a proof, or, with none, when a reduction of it (ledger or store) has
+  // every step proved: the ledger's climb closes only trees of ledger reductions)
+  const byTarget = new Map<string, string[]>();
+  const addTarget = (t: string, rid: string) => { const l = byTarget.get(t); if (l) l.push(rid); else byTarget.set(t, [rid]); };
+  if (store) {
+    for (const r of reductions.values()) if (!r.settled) addTarget(r.target, r.id);
+    for (const rid of storeOnly.keys()) addTarget(rid.replace(/\.R\d+$/, ""), rid);
+  }
+  const provedMemo = new Map<string, boolean>();
+  const proved = (id: string, depth: number): boolean => {
+    const known = provedMemo.get(id);
+    if (known !== undefined) return known;
+    if (depth >= 100) return false;
+    const f = firsts.get(id);
+    const ok = f ? f.polarity === "proof"
+      : !!byTarget.get(id)?.some((rid) => (reductions.get(rid)?.steps ?? storeOnly.get(rid)!).every((s) => proved(s, depth + 1)));
+    provedMemo.set(id, ok);
+    return ok;
+  };
+  const releasedStore = new Map<string, boolean>();
+  const isReleasedStore = (rid: string, depth = 0): boolean => {
+    const known = releasedStore.get(rid);
+    if (known !== undefined) return known;
+    const red = reductions.get(rid), own = red ? red.steps : storeOnly.get(rid);
+    const parent = stepOf(rid.replace(/\.R\d+$/, ""));
+    const ok = !!own && !red?.settled && depth < 100 && own.every((s) => proved(s, 0)) && (!parent || isReleasedStore(parent.reduction, depth + 1));
+    releasedStore.set(rid, ok);
+    return ok;
+  };
+  // A step proof merged before the date: the ledger's reductions registered before it, as without the switch (one the
+  // ledger records only later, merged from the date, does not change what such a proof shows).
+  const before = (rid: string) => { const r = reductions.get(rid); return r && r.at < storeFrom ? r : undefined; };
+  const releasedPre = new Map<string, boolean>();
+  const isReleasedPre = (rid: string, depth = 0): boolean => {
+    const known = releasedPre.get(rid);
+    if (known !== undefined) return known;
+    const red = before(rid);
+    const st = red ? steps.get(red.target) : undefined, parent = st && before(st.reduction) ? st : undefined;
+    const ok = !!red && !red.settled && depth < 100 && red.steps.every((s) => firsts.get(s)?.polarity === "proof") && (!parent || isReleasedPre(parent.reduction, depth + 1));
+    releasedPre.set(rid, ok);
+    return ok;
+  };
   const held = (s: Payable) => {
+    const at = Date.parse(s.created_at);
+    if (store && at >= storeFrom) {
+      const st = stepOf(s.problem_id);
+      if (!st || !(at >= escrowFrom)) return false;
+      if (s.polarity === "disproof") return reductions.get(st.reduction)?.handle.toLowerCase() === s.handle.toLowerCase();
+      return !isReleasedStore(st.reduction);
+    }
     const st = steps.get(s.problem_id);
-    if (!st || !(Date.parse(s.created_at) >= escrowFrom)) return false;
+    if (!st || !(at >= escrowFrom)) return false;
+    if (store && !before(st.reduction)) return false;
     if (s.polarity === "disproof") return reductions.get(st.reduction)?.handle.toLowerCase() === s.handle.toLowerCase();
-    return !isReleased(st.reduction);
+    return !(store ? isReleasedPre : isReleased)(st.reduction);
   };
   for (const c of credits) {
     if (c.points > 0 && held(c)) {
@@ -316,8 +400,12 @@ export function computeWorld(
     // (a first author's record has its own key: the same person may also be an earlier filer of a proof of that problem)
     firsts.set(`${own.problem_id}#${own.handle.toLowerCase()}${r.firstAuthor ? "#first-author" : ""}`, own);
   }
-  const escrowTable = (): EscrowRow[] =>
-    [...reductions.values()].map((r) => [r.id, r.steps.length, isReleased(r.id) ? 1 : 0, r.handle.toLowerCase()]);
+  const escrowTable = (): EscrowRow[] => !store
+    ? [...reductions.values()].map((r) => [r.id, r.steps.length, isReleased(r.id) ? 1 : 0, r.handle.toLowerCase()])
+    : [
+      ...[...reductions.values()].map((r): EscrowRow => [r.id, r.steps.length, isReleasedPre(r.id) ? 1 : 0, r.handle.toLowerCase(), isReleasedStore(r.id) ? 1 : 0, before(r.id) ? 0 : 1, storeFrom]),
+      ...[...storeOnly].map(([rid, l]): EscrowRow => [rid, l.length, 0, "", isReleasedStore(rid) ? 1 : 0, 1, storeFrom]),
+    ];
   const people = new Set<string>();
   for (const e of entries) people.add(e.handle.toLowerCase());
   for (const c of physics) people.add(c.handle.toLowerCase());
@@ -609,6 +697,9 @@ export function csCredits(records: CsRecord[], repo: string, from: string | null
   return out;
 }
 
+/** The number of steps of a store reduction from its step ids: the highest k of <reduction>.H<k>. */
+const stepCount = (ids: string[]) => ids.reduce((n, id) => Math.max(n, Number(/\.H(\d+)$/.exec(id)?.[1] ?? 0)), 0);
+
 /** `held` of a world from its escrowTable alone: the same answer for any solution (the escrow looks only at the step's
  * reduction: its number of steps, whether its tree is released, its author). */
 export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM): (s: Payable) => boolean {
@@ -620,7 +711,11 @@ export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM): (s: 
     const k = m ? Number(m[2]) : 0;
     // a step id is exactly <reduction>.H<k>, 1 <= k <= its number of steps (computeWorld)
     if (!r || !m || String(k) !== m[2] || k < 1 || k > r[1]) return false;
-    if (!(Date.parse(s.created_at) >= escrowFrom)) return false;
+    const at = Date.parse(s.created_at);
+    if (!(at >= escrowFrom)) return false;
+    // (OMA_ESCROW_STORE_FROM: a row of seven; from its date, the release counting store reductions too)
+    if (r.length === 7 && at >= r[6]) return s.polarity === "disproof" ? r[3] !== "" && r[3] === s.handle.toLowerCase() : r[4] === 0;
+    if (r.length === 7 && r[5]) return false;
     if (s.polarity === "disproof") return r[3] === s.handle.toLowerCase();
     return r[2] === 0;
   };
