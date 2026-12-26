@@ -181,16 +181,17 @@ export async function makeSlices(buckets: number[], escrow: boolean, until = Inf
   if (escrow && !Number.isFinite(escrowStoreFromEnv())) {
     const [old, near] = (await lastCopies<{ r: EscrowRow[] }>([ESCROW, LIGHT_ESCROW])).filter((t) => Array.isArray(t.r));
     if (!old?.usable || old.at < at) {
-      const last = new Map((old ? joinEscrow(old.r, near?.r ?? []) : []).map((r) => [r[0], r])), out: EscrowRow[] = [];
+      // (a table of the switch on, now off, is not carried over: its rows of seven do not say this release)
+      const four = (t?: { r: EscrowRow[] }) => (t && t.r.every((r) => r.length === 4) ? t.r : []);
+      const last = new Map(joinEscrow(four(old), four(near)).map((r) => [r[0], r])), out: EscrowRow[] = [];
       for (const [rid, r] of valid) {
         // (the last table's own row, changed: two tables of tens of thousands of rows are not held at once)
         const row = last.get(rid) ?? [rid, 0, 0, ""];
-        if (row.length === 7) (row as unknown[]).length = 4; // (a row of the switch on, now off: read as a ledger row of four)
         [row[1], row[2], row[3]] = [r.n, paid.has(rid) || row[2] ? 1 : 0, one(r.handle.toLowerCase())];
         out.push(row);
         last.delete(rid);
       }
-      await putEscrow([...out, ...[...last.values()].filter((r) => r.length === 4 || !r[5] || r[3]).map((r): EscrowRow => (r.length === 7 ? [r[0], r[1], r[2], r[3]] : r))], at);
+      await putEscrow([...out, ...last.values()], at);
       written++;
     }
   }
