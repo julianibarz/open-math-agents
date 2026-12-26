@@ -376,7 +376,8 @@ async function post(req: Request) {
         const creditFinal = typeof a?.acceptCreditAtAcceptance === "function" ? !a.acceptCreditAtAcceptance() : Boolean(sh.creditFinal);
         // (final credit on: each file credited at acceptance says so, since the mirror reads an absent field as provisional)
         const files = creditFinal ? r.files.map((x) => x.credited === undefined ? { ...x, credited: true } : x) : r.files;
-        return json({ ok: true, more: r.more, creditFinal, files, parked: r.parked, ...(r.blocked ? { blocked: r.blocked } : {}) });
+        // (creditFinal only when on: main's response otherwise; the mirror reads an absent field as off)
+        return json({ ok: true, more: r.more, ...(creditFinal ? { creditFinal } : {}), files, parked: r.parked, ...(r.blocked ? { blocked: r.blocked } : {}) });
       }
       // {seqs, mirror_sha, mergedAt?, already?, lagSeconds?}: bytes are on main in mirror_sha at its committer time;
       // older clients omit mergedAt: the actual time is unknown, bounded above by this report's time.

@@ -125,8 +125,8 @@ test("the kill switch refuses every accept write and the mirror; credit off stil
   assert.deepEqual(await post(pending), [200, { ok: true, more: false, creditFinal: true, files: [], parked: 0 }]);
   // credit on: the mirror answers (nothing pending; a report of a row not pending changes nothing)
   globalThis.__acc = acc(dbx, { credit: true });
-  assert.deepEqual(await post(pending), [200, { ok: true, more: false, creditFinal: false, files: [], parked: 0 }]);
-  assert.deepEqual(await post({ ...pending, after: 3 }), [200, { ok: true, more: false, creditFinal: false, files: [], parked: 0 }]);
+  assert.deepEqual(await post(pending), [200, { ok: true, more: false, files: [], parked: 0 }]);
+  assert.deepEqual(await post({ ...pending, after: 3 }), [200, { ok: true, more: false, files: [], parked: 0 }]);
   assert.equal((await post({ ...pending, after: -1 }))[0], 400);
   assert.deepEqual(await post(mirrored), [200, { ok: true, updated: 0 }]);
   assert.deepEqual(await post({ ...mirrored, mergedAt: undefined }), [200, { ok: true, updated: 0 }]);
@@ -754,7 +754,7 @@ test("mirror_pending exposes top-level creditFinal and per-file credited; ALREAD
   // CREDIT=1, FINAL=0 -> creditFinal: false; per-file credited reflects credited_at IS NOT NULL.
   const [stOff, bodyOff] = await post({ action: "mirror_pending", oidc: "good", limit: 10 });
   assert.equal(stOff, 200);
-  assert.equal(bodyOff.creditFinal, false);
+  assert.equal(bodyOff.creditFinal ?? false, false); // (off: absent, main's response)
   assert.deepEqual(bodyOff.files.map((f) => [f.seq, f.credited]), [[5, undefined], [6, false]], "absent: credited at acceptance (main's answer)");
 
   // CREDIT=1, FINAL=1 -> creditFinal: true; per-file credited unchanged.

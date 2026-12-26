@@ -780,6 +780,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private prereqDeps: PrereqHoldDeps | null;
   private blobs: BlobStoreOpts;
   private creditFinal: boolean;
+  private acceptTable: boolean | null = null;
+  /** Whether the accept table exists here (made by lib/acceptshadow.ts ensureAcceptSchema): once found, kept. */
+  private async hasAcceptTable(): Promise<boolean> {
+    if (this.acceptTable) return true;
+    const r = await this.db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'sub_accept'").first<{ x: number }>();
+    this.acceptTable = Boolean(r);
+    return this.acceptTable;
+  }
   readonly blobStats: BlobStats = { put: 0, exists: 0, putFailed: 0, got: 0, getFailed: 0 };
   readonly mirrorStats: MirrorStats = { put: 0, exists: 0, failed: 0, got: 0, getFailed: 0 };
   constructor(db: D1Like, opts: { keepLoneHours?: number; keepMaxHours?: number; mainIndexMaxAgeMs?: number; prereqHold?: PrereqHoldDeps; blobStore?: BlobStoreOpts; creditFinal?: boolean } = {}) {
@@ -2215,17 +2223,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
           ).bind(r.sha, nowIso, nowIso, r.seq, claim),
         ];
         const n = stmts.length;
-        // (final credit on only: main keeps none. A landing while it is off, of a path a row left provisional by an earlier
-        // final-credit deployment waits on, is dated after the batch, best effort, below)
-        if (r.committedAt && this.creditFinal) stmts.push(this.db.prepare(`INSERT OR IGNORE INTO sub_landed_commit (seq, at) SELECT ?1, ?2
-            WHERE EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'landed' AND landed_sha = ?3)`).bind(r.seq, r.committedAt, r.sha));
+        // (final credit on; off, only when a row left provisional by an earlier final-credit deployment waits on the path,
+        // so main keeps none for every path main makes: in the landing's own transaction either way)
+        const prov = !this.creditFinal && r.committedAt && await this.hasAcceptTable();
+        if (r.committedAt && (this.creditFinal || prov)) stmts.push(this.db.prepare(`INSERT OR IGNORE INTO sub_landed_commit (seq, at) SELECT ?1, ?2
+            WHERE EXISTS (SELECT 1 FROM sub_queue WHERE seq = ?1 AND state = 'landed' AND landed_sha = ?3)${prov ? `
+              AND EXISTS (SELECT 1 FROM sub_receipts o CROSS JOIN sub_queue oq ON oq.seq = o.seq
+                WHERE o.path = (SELECT path FROM sub_receipts WHERE seq = ?1) AND o.seq != ?1 AND ${PROVISIONAL_ROW("oq")})` : ""}`).bind(r.seq, r.committedAt, r.sha));
         res = (await this.db.batch(stmts))[n - 1];
-        if (r.committedAt && !this.creditFinal && changes(res)) {
-          await this.db.prepare(`INSERT OR IGNORE INTO sub_landed_commit (seq, at) SELECT ?1, ?2
-            WHERE EXISTS (SELECT 1 FROM sub_receipts o CROSS JOIN sub_queue oq ON oq.seq = o.seq
-              WHERE o.path = (SELECT path FROM sub_receipts WHERE seq = ?1) AND o.seq != ?1 AND ${PROVISIONAL_ROW("oq")})`)
-            .bind(r.seq, r.committedAt).run().catch(() => undefined);
-        }
       } else if (r.outcome === "defer") {   // a blocker that may clear (an earlier pull request, a review flag): later;
         // not a failed attempt (the claim's count is given back). slow: a second try owed, counted (sub_slow) in the same
         // batch as the release, only while this claim holds the file: per receipt, both or neither (a report that fails part-way
@@ -2867,6 +2872,18 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // only (credited_at set). A row still provisional needs its acceptance identity and landing time: never latched here)
     if (acceptances.length && typeof acceptances[0] === "number") {
       await this.init();
+      // (final credit on: an owed credit's retry timer ends with the landing, as below; main's update otherwise)
+      if (this.creditFinal) {
+        const res = await this.db.batch([
+          this.db.prepare(`UPDATE sub_queue SET credit_due = NULL, updated_at = ?2
+            WHERE seq IN (SELECT value FROM json_each(?1)) AND state = 'accepted' AND credit = 'owed' AND credit_due IS NOT NULL AND ${ACCEPT_NOT_KILLED}
+              AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.mirror_state = 'pending' AND a.credited_at IS NOT NULL)`).bind(JSON.stringify(acceptances), now.toISOString()),
+          this.db.prepare(`UPDATE sub_accept SET mirror_sha = ?2, mirror_state = 'done', mirror_at = ?3, updated_at = ?3
+           WHERE seq IN (SELECT value FROM json_each(?1)) AND mirror_state = 'pending' AND credited_at IS NOT NULL
+           AND EXISTS (SELECT 1 FROM sub_queue q WHERE q.seq = sub_accept.seq AND q.state = 'accepted') AND ${ACCEPT_NOT_KILLED}`).bind(JSON.stringify(acceptances), sha, now.toISOString()),
+        ]);
+        return changes(res.at(-1)!);
+      }
       return changes(await this.db.prepare(
         `UPDATE sub_accept SET mirror_sha = ?2, mirror_state = 'done', mirror_at = ?3, updated_at = ?3
            WHERE seq IN (SELECT value FROM json_each(?1)) AND mirror_state = 'pending' AND credited_at IS NOT NULL
@@ -3182,7 +3199,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     ).bind(now.toISOString(), limit).all<QueueRow>();
     return r.results.map((x) => ({
       ...toQueueFile(x), state: String(x.state), landedSha: x.landed_sha ?? null,
-      ...(x.accept_basis ? { acceptBasis: x.accept_basis } : {}),
+      // (main's fields with final credit off, unless the row's basis is the mirror's: tools/site_batch.sh reads absent as env)
+      ...(x.accept_basis && (this.creditFinal || x.accept_basis === "mirror") ? { acceptBasis: x.accept_basis } : {}),
     }));
   }
   async receiptForCredit(seq: number): Promise<CreditReceipt | null> {

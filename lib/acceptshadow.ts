@@ -672,8 +672,9 @@ export async function acceptShadow(db: D1Like, claim: string, files: AcceptFile[
   logRedAlerts((res.at(-2)?.results ?? []) as unknown as AlertRow[]);
   return (res.at(-1)?.results ?? []).map((x) => ({
     seq: Number(x.seq), wouldCredit: Number(x.would_credit) === 1, wouldCreditSansLedger: Number(x.would_credit_sans_ledger) === 1, refuse: x.refuse_reason ? x.refuse_reason.split(",") : [], sigOk: sigOk.get(Number(x.seq)) ?? false,
-    // (from the row's own record, whatever the switches: credited at acceptance, or latched by the mirror under final credit)
-    credited: x.state === "accepted" && (x.credited_at !== null || (!!deps.creditFinal && x.mirror_state === "done")),
+    // (from the row's own record, whatever the switches: credited_at, set at acceptance or by the mirror's latch for the
+    // receipt that owns the credit; a duplicate the mirror latched without credit has none)
+    credited: x.state === "accepted" && x.credited_at !== null,
     ...(x.state === "accepted" ? { accepted: true as const } : {}),
   }));
 }

@@ -224,7 +224,7 @@ for (const mode of MODES) test(`switch matrix acceptance and visible credit: ${m
     assert.equal(f.profile().points, 12);
   }
   if (!mode.live) {
-    assert.deepEqual((await queue("mirror_pending")).body, {ok:true, more:false, creditFinal:false, files:[], parked:0}, "every switch off: main's (at-acceptance) mode");
+    assert.deepEqual((await queue("mirror_pending")).body, {ok:true, more:false, files:[], parked:0}, "every switch off: main's (at-acceptance) mode");
     globalThis.__creditEnv.OMA_ACCEPT_SHADOW = "0";
     assert.equal(acceptShadowEnv(), null, "FINAL alone cannot even turn on shadow acceptance");
   }
@@ -458,7 +458,7 @@ test(`drain after ${mode.name}: CREDIT=SHADOW=0, FINAL=${final}, ${action}`, asy
   }
   assert.equal((await queue(action, report)).body.updated, 1);
   assert.equal((await queue(action, report)).body.updated, 0);
-  assert.deepEqual((await queue("mirror_pending")).body, {ok:true, more:false, creditFinal:false, files:[], parked:0}, "every switch off: main's (at-acceptance) mode");
+  assert.deepEqual((await queue("mirror_pending")).body, {ok:true, more:false, files:[], parked:0}, "every switch off: main's (at-acceptance) mode");
   if (action === "mirror_requeue") {
     const row = f.db.prepare("SELECT credit, landed_at FROM sub_queue").get();
     assert.deepEqual({...row}, {credit:mode.final ? null : "owed", landed_at:mode.final ? null : ACCEPTED});
@@ -540,7 +540,7 @@ test("disabling FINAL (1 -> 0) keeps a pending provisional row unpaid once anoth
   assert.equal(acceptCreditAtAcceptance(), true);
   // mirror_pending still marks r1 credited: false (persisted provenance).
   const pending = await queue("mirror_pending");
-  assert.equal(pending.body.creditFinal, false);
+  assert.equal(pending.body.creditFinal ?? false, false, "off: absent (main's response)");
   assert.deepEqual(pending.body.files.map(x => [x.seq, x.credited]), [[1, false]]);
   // Even if an older caller reports mirrored { already: true } on provisional r1 with FINAL off, unowned still blocks payment.
   // Also seed a stale unpaid provisional label to verify duplicate cleanup runs unconditionally.
@@ -639,7 +639,8 @@ test("turning FINAL on after a CREDIT-only period lowers no merged count, hour, 
 
 test("owed() reports acceptBasis env vs mirror for accepted rows and omits it for landed rows", async t => {
   t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
-  // Base mode (FINAL=0): env_commit before and after mirror (since credited_at was latched at acceptance).
+  // Base mode (FINAL=0): env_commit before and after mirror (since credited_at was latched at acceptance); main's fields,
+  // no acceptBasis (tools/site_batch.sh reads absent as env).
   const fEnv = await setup(t, MODES[4], true);
   await fEnv.accept();
   const check = async (want) => observedLater(async () => {
@@ -647,11 +648,11 @@ test("owed() reports acceptBasis env vs mirror for accepted rows and omits it fo
     assert.equal(r.status, 200);
     assert.deepEqual(r.body.files.map(x => [x.seq, x.state, x.landedSha, "acceptBasis" in x ? x.acceptBasis : null]), want);
   });
-  await check([[1, "accepted", ENV, "env"]]);
+  await check([[1, "accepted", ENV, null]]);
   const idEnv = mirrorAcceptances(fEnv.db, [1]);
   t.mock.timers.setTime(Date.parse(LANDED));
   assert.equal((await queue("mirrored", {seqs:[1], acceptances:idEnv, mirror_sha:MIRROR, mergedAt:LANDED})).body.updated, 1);
-  await check([[1, "accepted", ENV, "env"]]);
+  await check([[1, "accepted", ENV, null]]);
   // FINAL mode (FINAL=1): mirror_sha with acceptBasis "mirror", preserved even after FINAL is turned off.
   t.mock.timers.setTime(Date.parse(ACCEPTED));
   const fMir = await setup(t, MODES[6], true);
@@ -826,4 +827,53 @@ test("r10-7: mixed versions: an older mirror's replay updates 0 rows, and the ve
     assert.deepEqual({...f.db.prepare("SELECT q.state, q.credit, q.landed_sha, q.landed_at, a.mirror_state, a.mirror_sha, a.credited_at FROM sub_queue q JOIN sub_accept a USING (seq)").get()}, before);
   }
   assert.equal(f.profile().points, 19);
+});
+
+test("r10-8: a duplicate the mirror latched without credit is never answered credited, in either mode", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[6], true);
+  await f.accept();
+  // the row the mirror latched with no credit of its own (another receipt owned the path's payment)
+  f.db.prepare("UPDATE sub_accept SET mirror_state = 'done', mirror_sha = ?, credited_at = NULL WHERE seq = 1").run(MIRROR);
+  for (const flags of [{OMA_ACCEPT_CREDIT_FINAL:"1"}, {OMA_ACCEPT_CREDIT_FINAL:"0"}]) {
+    await redeploy(f, flags);
+    assert.equal((await f.accept()).body.results[0].credited, false, JSON.stringify(flags));
+  }
+});
+
+test("r10-9: FINAL on, an older mirror's report by receipt numbers also ends an owed credit's retry timer", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[4], true);
+  await f.accept();
+  assert.equal((await queue("credit", {results:[{seq:1, credit:"owed"}]})).body.updated, 1);
+  await redeploy(f, {OMA_ACCEPT_CREDIT_FINAL:"1"});
+  t.mock.timers.setTime(Date.parse(LANDED));
+  assert.equal((await queue("mirrored", {seqs:[1], mirror_sha:MIRROR})).body.updated, 1);
+  assert.equal(f.db.prepare("SELECT credit_due FROM sub_queue WHERE seq = 1").get().credit_due, null);
+  assert.deepEqual((await owed()).map(([s]) => s), [1]);
+});
+
+test("r10-10: every switch off: owed() gives no acceptBasis for a row credited at acceptance (main's fields)", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[4], true);
+  await f.accept();
+  await redeploy(f, {OMA_ACCEPT_CREDIT:"0", OMA_ACCEPT_CREDIT_FINAL:"0"});
+  const files = await observedLater(async () => (await f.store.owed(new Date(), 10, true)));
+  assert.equal(files.length, 1);
+  assert.equal("acceptBasis" in files[0], false);
+});
+
+test("r10-11: FINAL off, a landing of a path a provisional row waits on keeps its commit time in the landing's transaction", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[6], true);
+  await f.accept(); // seq 1: provisional at PATH
+  await redeploy(f, {OMA_ACCEPT_CREDIT_FINAL:"0"});
+  f.db.prepare("INSERT INTO sub_receipts VALUES (2, ?, 'bob', ?, ?, ?, 'sub1', 'd', 'p', 'h')").run(RECEIVED, PATH, "f".repeat(40), "8".repeat(64));
+  f.db.prepare("INSERT INTO sub_queue (seq, submission, state, claim, claim_until, updated_at) VALUES (2, 'sub1', 'claimed', ?, ?, ?)").run(CLAIM, LANDED, ACCEPTED);
+  const batch = f.dbx.batch.bind(f.dbx); let landedWith = null;
+  f.dbx.batch = async (stmts) => { const out = await batch(stmts); if (landedWith === null && f.db.prepare("SELECT COUNT(*) AS n FROM sub_landed_commit").get().n) landedWith = stmts.length; return out; };
+  assert.deepEqual((await f.store.report(CLAIM, [{seq:2, outcome:"landed", sha:LATER, committedAt:ACCEPTED}], new Date(LANDED)))?.length ?? 1, 1);
+  f.dbx.batch = batch;
+  assert.equal(f.db.prepare("SELECT at FROM sub_landed_commit WHERE seq = 2").get()?.at, ACCEPTED);
+  assert.ok(landedWith > 1, "written in the landing's own batch");
 });

@@ -170,7 +170,7 @@ for (const creditFinal of [false, true]) for (const finish of ["accepted", "land
   if (finish === "accepted") {
     const [reaccepted] = await acceptShadow(dbx, "claim-b", files, NOW, deps);
     assert.equal(reaccepted.accepted, true);
-    assert.equal(reaccepted.credited, !creditFinal, "FINAL defers the credit response until mirroring");
+    assert.equal(reaccepted.credited, db.prepare("SELECT credited_at FROM sub_accept").get().credited_at !== null, "credited by the row's own record (r10-1)");
     await check("accepted");
     assert.equal(await store.mirrored([{ ...identity, claim: "claim-b", hzKeyId: "production-key", hzSeq: 1 }], "c".repeat(40), NOW), 1);
     assert.equal(await store.mirrored([{ ...identity, claim: "claim-b", hzKeyId: "production-key", hzSeq: 1 }], "c".repeat(40), NOW), 0);
