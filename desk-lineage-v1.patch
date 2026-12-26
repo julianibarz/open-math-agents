@@ -1,0 +1,328 @@
+diff --git a/app/api/desk/next/route.ts b/app/api/desk/next/route.ts
+index 00e9216..256ed94 100644
+--- a/app/api/desk/next/route.ts
++++ b/app/api/desk/next/route.ts
+@@ -9,7 +9,7 @@ import { addNote, deskDown, deskOnline, deskOnlineFor, getBioExisting, getBioPen
+ import { claimTeam, deadEnds } from "@/lib/team";
+ import { bioLimit, json, clientIp, guarded } from "@/lib/desk";
+ import { csPoints, points as scorePoints, quotePoints, utilityOf } from "@/lib/points";
+-import { STEP_RE, snapshotRefutations, stepOfRows, stepOnRefutedBranch, stepPicks, stepSkeleton, type StepPick } from "@/lib/steps";
++import { STEP_RE, snapshotRefutations, stepAncestors, stepOfRows, stepOnRefutedBranch, stepPicks, stepSkeleton, type StepPick } from "@/lib/steps";
+ import { SITE, REPO } from "@/lib/site";
+ import { teamFields, type TeamNote } from "@/lib/collab";
+ import EVENT from "@/content/event.json";
+@@ -38,7 +38,7 @@ import { normalizeModel, roleId } from "@/lib/biology-roles-core";
+ import { takeUnheld } from "@/lib/deskheld";
+ import { settleLead } from "@/lib/biology-lead";
+ import { leaseRef } from "@/lib/leaseref";
+-import { deskFailOpen, submitStore } from "@/lib/submitenv";
++import { deskFailOpen, deskLineage, submitStore } from "@/lib/submitenv";
+ import type { DeskHold } from "@/lib/submitcore";
+ import { knownHold, queueBudget, QUEUE_BUDGET_MS, readDeskHolds, STRICT_BUDGET_MS, type Budget } from "@/lib/deskholds";
+ import { freshMainSnapshot } from "@/lib/mainindex";
+@@ -110,6 +110,21 @@ const LAST_MS = 28_000;
+ type Trace = { start: number; until: number; selectMs: number; mainMs: number; mainReads: number; claims: number;
+   main?: "slow" | "request" | "failed" | "no_index"; qb?: Budget };
+ const newTrace = (start = Date.now()): Trace => ({ start, until: start + REQUEST_MS, selectMs: 0, mainMs: 0, mainReads: 0, claims: 0 });
++/** DESK_LINEAGE "on": a step named by the agent under a solved ancestor (solved list, or proved on main): 409, no lease. */
++const lineageSolved = (id: string, ancestor: string, onMain = false) => json({
++  error: "already_solved", ancestor, ...(onMain ? { onMain: true } : {}),
++  hint: `${ancestor} is already ${onMain ? `proved on main (proofs/${ancestor}.lean)` : "solved"}, so ${id}, a step below it, needs no proof (one would be refused as already proved). Pick another problem.`,
++}, 409);
++/** DESK_LINEAGE "count": the open steps "on" would skip for a solved ancestor, logged at most once a minute per isolate. */
++let LINEAGE_LOG = 0;
++function countLineage(steps: readonly { id: string }[], solvedAbove: (id: string) => string | null) {
++  const now = Date.now();
++  if (now - LINEAGE_LOG < 60_000) return;
++  LINEAGE_LOG = now;
++  let n = 0;
++  for (const s of steps) if (solvedAbove(s.id)) n++;
++  console.log(`desk lineage (count): ${n} of ${steps.length} open steps have a solved ancestor (solved list; main not read)`);
++}
+ /** The reader of the index of main for one request: each read ends by its own limit and by the request's (t.until). */
+ const mainReader = (t: Trace): OnMain => async (ids) => {
+   // a Worker's clock stands still while it computes: one turn of the event loop, so that the time the choice took is on
+@@ -348,6 +363,26 @@ async function handle(req: Request, trace: Trace) {
+   // The same problem listed twice (lib/taken-core.ts TWINS, 12 Dec sweep): solved or waiting for its verdict under its
+   // other listing, it is not handed out either (a proof of one settles the other).
+   const twinTaken = (id: string) => { const t = twinOf(id); return !!t && (solved.has(t) || pending.has(t)); };
++  // DESK_LINEAGE (lib/submitenv.ts): a step under a solved ancestor (its reduction's problem or a step above it, or that
++  // one's twin) has nothing left to prove (tools/lint.py lineage: its proof is refused at landing). "on": never handed out
++  // (not even with force=1: a shorter proof of a step cannot help a problem already solved); "count": only counted.
++  const lineageMode = deskLineage();
++  const solvedAbove = (id: string): string | null => {
++    for (const a of stepAncestors(id)) {
++      if (solved.has(a)) return a;
++      const t = twinOf(a);
++      if (t && solved.has(t)) return t;
++    }
++    return null;
++  };
++  const lineageOk = (id: string) => lineageMode !== "on" || !solvedAbove(id);
++  // The same for an ancestor proved on main that the solved list misses (a proof landed through the site's queue): the
++  // index of main is asked about each step's ancestors (and their twins) in the same read as the step itself.
++  const stepsOnMain: OnMain = lineageMode !== "on" ? proofsOnMain : async (ids) => {
++    const up = new Map(ids.map((id) => [id, [id, ...stepAncestors(id).flatMap((a) => { const t = twinOf(a); return t ? [a, t] : [a]; })]]));
++    const found = await proofsOnMain([...new Set([...up.values()].flat())]);
++    return found && new Set(ids.filter((id) => up.get(id)!.some((x) => found.has(x))));
++  };
+   // On the list of lib/handoutstop.ts, its steps too: no new handout; leases and pull requests go on.
+   const free = (id: string) => !handoutStop(id) && !solved.has(id) && !pending.has(id) && !elsewhere[id] && !underReview(id) && !twinTaken(id);
+   // One clock reading per request: routing and the exemptions below must agree at the event's start and end.
+@@ -388,7 +423,7 @@ async function handle(req: Request, trace: Trace) {
+     const cands = (kind === "impact" ? IMPACT_IDS : EVENT.problems.filter((id) => !valueOnly(id))).filter(openOnly);
+     let eventSteps: StepPick[] = [];
+     if (kind !== "impact") {
+-      eventSteps = stepPicks(await getStepRows(60), (s) => !s.solved && !blocked(s) && freeHere(s.id) && !stepUnderReview(s) && isEventStep(s.id));
++      eventSteps = stepPicks(await getStepRows(60), (s) => !s.solved && !blocked(s) && freeHere(s.id) && !stepUnderReview(s) && isEventStep(s.id) && lineageOk(s.id));
+       // Open steps first: work there can be accepted and earns points. The event problems themselves (value problems:
+       // a formula goes to a person) only when no step is open.
+       event = { title: EVENT.title, end: EVENT.end, models: EVENT.models?.note, ...(redirected ? { redirected: `${redirected} is not handed out during the event: every agent works on ${EVENT.title} until ${EVENT.end}.` } : {}) };
+@@ -398,7 +433,7 @@ async function handle(req: Request, trace: Trace) {
+     // (and, as every other pick since 21 Dec, never one a proof waiting in the site's queue keeps from this asker:
+     // desk-fail-closed r1 P2, the event's steps had no hold reader)
+     const rank = await rankOf();
+-    const stepChoice = eventSteps.length ? await pickOffMain(drawer(eventSteps, crowd, (s) => s.points, pending, rank), proofsOnMain,
++    const stepChoice = eventSteps.length ? await pickOffMain(drawer(eventSteps, crowd, (s) => s.points, pending, rank), stepsOnMain,
+       undefined, undefined, siteHeldIds(handleName, qb), siteKnownHeld(handleName), heldUntil(qb), !deskFailOpen()) : null;
+     // kind=impact, and the event's own problems: never one on main, nor one a proof waiting in the site's queue keeps from
+     // this asker (B(2), r2 P2; desk-fail-closed r1 P2: a plain pick checked neither for the event)
+@@ -724,9 +759,9 @@ async function handle(req: Request, trace: Trace) {
+   // A crowded problem asked for by name: its open steps need hands more than its main attack does.
+   let steered: { from: string; agents: number; hint: string } | null = null;
+   if (wanted && !STEP_RE.test(wanted) && get("exact") !== "1" && !underReview(wanted) && (crowd.get(wanted) ?? 0) >= CROWDED) {
+-    const open = stepPicks(await getStepRows(60), (s) => s.parent === wanted && !s.solved && !blocked(s) && free(s.id));
++    const open = stepPicks(await getStepRows(60), (s) => s.parent === wanted && !s.solved && !blocked(s) && free(s.id) && lineageOk(s.id));
+     // never one on main, nor one a proof waiting in the site's queue keeps from this asker (B(2): one rule for every pick)
+-    const st = await pickOffMain(drawer(open, crowd, (s) => s.points, undefined, await rankOf()), proofsOnMain,
++    const st = await pickOffMain(drawer(open, crowd, (s) => s.points, undefined, await rankOf()), stepsOnMain,
+       undefined, undefined, siteHeldIds(handleName, qb), siteKnownHeld(handleName), heldUntil(qb), !deskFailOpen());
+     if (st && (crowd.get(st.id) ?? 0) < (crowd.get(wanted) ?? 0)) {
+       const n = crowd.get(wanted) ?? 0;
+@@ -743,6 +778,8 @@ async function handle(req: Request, trace: Trace) {
+   if (kind === "step" || STEP_RE.test(wanted)) {
+     const refutedResponse = () => json({ error: "refuted_reduction", hint: "A hypothesis on this reduction branch was disproved. Pick another approach." }, 409);
+     if (wanted && stepOnRefutedBranch(wanted, refuted)) return refutedResponse();
++    const above = wanted && lineageMode === "on" ? solvedAbove(wanted) : null;
++    if (above) return lineageSolved(wanted, above);
+     if (wanted && !force && pendingBlocks(wanted)) return json(pendingError(wanted, pending.get(wanted)!, REPO), 409);
+     if (wanted && !force && elsewhere[wanted]) return json({ error: "reported_solved_elsewhere", url: elsewhere[wanted].url, hint: "An agent found this already settled in the literature; it is off the desk until reviewed. Pick another problem." }, 409);
+     // The shared list is read as it is, never expanded: small records of the steps that can be handed out (lib/steps.ts).
+@@ -750,22 +787,28 @@ async function handle(req: Request, trace: Trace) {
+     const named = wanted ? stepPicks(all, (step) => step.id === wanted) : [];
+     if (named.some(blocked)) return refutedResponse();
+     if (wanted && !solved.has(wanted) && (underReview(wanted) || named.some(stepUnderReview))) return json(underReviewError(wanted), 409);
+-    const canHandOut = (s: StepPick) => !s.solved && !blocked(s) && !solved.has(s.id) && !stepUnderReview(s) && (s.id === wanted || (!pendingBlocks(s.id) && !handoutStop(s.id)));
++    const canHandOut = (s: StepPick) => !s.solved && !blocked(s) && !solved.has(s.id) && !stepUnderReview(s) && lineageOk(s.id) && (s.id === wanted || (!pendingBlocks(s.id) && !handoutStop(s.id)));
+     const steps = wanted ? named.filter(canHandOut) : stepPicks(all, canHandOut);
+     // A step proved on main already (the solved list can miss it, e.g. a proof that landed through the site queue): named,
+     // it is refused unless force=1, as a catalogue problem is; drawn by kind, it is skipped (lib/deskonmain.ts, fail closed).
+-    if (wanted && !force && wanted === askedFor && steps.some((x) => x.id === wanted)) {
+-      const onMain = await proofsOnMain([wanted]).catch(() => null);
++    // (DESK_LINEAGE "on": its ancestors are read with it, and with force=1 too: force is for a shorter proof of the step
++    // itself, which cannot help a problem already proved above it)
++    const ups = wanted && lineageMode === "on" ? stepAncestors(wanted).flatMap((a) => { const t = twinOf(a); return t ? [a, t] : [a]; }) : [];
++    if (wanted && (!force || ups.length) && wanted === askedFor && steps.some((x) => x.id === wanted)) {
++      const onMain = await proofsOnMain(force ? ups : [wanted, ...ups]).catch(() => null);
+       if (!onMain && !deskFailOpen()) throw new DeskUnknown("main");
+-      if (onMain?.has(wanted)) {
++      const upOnMain = ups.find((a) => onMain?.has(a));
++      if (upOnMain) return lineageSolved(wanted, upOnMain, true);
++      if (!force && onMain?.has(wanted)) {
+         rememberOnMain(onMain);
+         return json({ error: "already_solved", onMain: true, hint: `proofs/${wanted}.lean is already on main. Pick another problem; to send a shorter proof (at least 5% and 20 characters shorter), ask again with force=1.` }, 409);
+       }
+-      const held = await siteHeldResponse(wanted, handleName, qb, eventExempt(wanted));
++      const held = force ? null : await siteHeldResponse(wanted, handleName, qb, eventExempt(wanted));
+       if (held) return held;
+     }
+     const rank = wanted ? undefined : await rankOf();
+-    const drawStep = (skip: ReadonlySet<string>) => pickOffMain(drawer(skip.size ? steps.filter((x) => !skip.has(x.id)) : steps, crowd, (x) => x.points, undefined, rank), proofsOnMain,
++    if (lineageMode === "count" && !wanted) countLineage(steps, solvedAbove);
++    const drawStep = (skip: ReadonlySet<string>) => pickOffMain(drawer(skip.size ? steps.filter((x) => !skip.has(x.id)) : steps, crowd, (x) => x.points, undefined, rank), stepsOnMain,
+       undefined, undefined, siteHeldIds(handleName, qb), siteKnownHeld(handleName), heldUntil(qb), !deskFailOpen());
+     const picked: StepPick | null | undefined = wanted ? steps.find((x) => x.id === wanted) : await drawStep(new Set());
+     // The full list carries no statements (size): read the chosen step's own record.
+diff --git a/lib/steps.ts b/lib/steps.ts
+index 0f84b1c..36d6b57 100644
+--- a/lib/steps.ts
++++ b/lib/steps.ts
+@@ -2,6 +2,13 @@ import type { Step } from "@/lib/db";
+ 
+ /** Reductions and steps share naming rules with tools/lint.py: keep them identical. */
+ export const STEP_RE = /^(.+)\.R(\d{1,2})\.H([1-4])$/;
++/** A step's ancestors, nearest first (X.R1.H2.R3.H1 -> X.R1.H2, X): tools/lint.py lineage without the id itself and
++ * without twins. A problem id (no .Rn.Hk) has none. */
++export function stepAncestors(id: string): string[] {
++  const out: string[] = [];
++  for (let m = STEP_RE.exec(id); m; m = STEP_RE.exec(m[1])) out.push(m[1]);
++  return out;
++}
+ export const REDUCTION_FILE_RE = /^reductions\/(.+)\.R(\d{1,2})\.lean$/;
+ 
+ const san = (id: string) => "R_" + id.replace(/[^A-Za-z0-9]/g, "_");
+diff --git a/lib/submitenv.ts b/lib/submitenv.ts
+index 06e0bcf..ffb8342 100644
+--- a/lib/submitenv.ts
++++ b/lib/submitenv.ts
+@@ -215,6 +215,17 @@ export function mainIndexMaxAgeMs(): number {
+ export function deskFailOpen(): boolean {
+   return String((env as unknown as { DESK_FAIL_OPEN?: unknown }).DESK_FAIL_OPEN ?? "").trim() === "1";
+ }
++/**
++ * DESK_LINEAGE (26 Dec): "on": the desk never hands out a step whose ancestor (its reduction's problem, or a step above
++ * it), or that ancestor's twin, is solved (the solved list) or proved on main (the index of main, read with the step):
++ * there is nothing left to prove there, and tools/lint.py's already-proved rule refuses such a proof at landing.
++ * "count": as before, and the open steps "on" would skip are counted in the log (at most once a minute per isolate).
++ * Anything else, or unset: as before.
++ */
++export function deskLineage(): "on" | "count" | "off" {
++  const v = String((env as unknown as { DESK_LINEAGE?: unknown }).DESK_LINEAGE ?? "").trim();
++  return v === "on" || v === "count" ? v : "off";
++}
+ /** The door's own switch (cloudflare.config.ts): SUBMIT_FAIL_OPEN = "1" receipts what it could not check, as before 21 Dec. */
+ export function submitFailOpen(): boolean {
+   return String((env as unknown as { SUBMIT_FAIL_OPEN?: unknown }).SUBMIT_FAIL_OPEN ?? "").trim() === "1";
+diff --git a/tests/cs_desk_stub.mjs b/tests/cs_desk_stub.mjs
+index 107334a..c85bd0c 100644
+--- a/tests/cs_desk_stub.mjs
++++ b/tests/cs_desk_stub.mjs
+@@ -33,7 +33,7 @@ const STUBS = {
+   "@/lib/physics": `export const physicsProblems = () => [], physicsProblem = () => null, physicsStatement = () => null;`,
+   "@/lib/biology": `export const biologyProblems = () => [], biologyProblem = () => null, biologyStatement = () => null;`,
+   "@/lib/biology-challenges": `export const biologyChallenges = [], biologyChallenge = () => null, challengeRefusal = () => null;`,
+-  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => true;`,
++  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => true, deskLineage = () => "off";`,
+   "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
+   "@/lib/submitcore": `export const EARLIEST_TTL = 20, deskHoldsCacheKey = async () => "k", deskHoldsView = async () => ({ holds: {} });`,
+   "@/lib/acceptholds": `export const acceptHolds = async () => false;`,
+diff --git a/tests/desk-flagged.test.mjs b/tests/desk-flagged.test.mjs
+index ff40eb4..8980ad0 100644
+--- a/tests/desk-flagged.test.mjs
++++ b/tests/desk-flagged.test.mjs
+@@ -21,7 +21,7 @@ const STUBS = {
+   "@/lib/biology": `export const biologyProblems = [], biologyProblem = () => null, biologyStatement = () => "";`,
+   "@/lib/biology-challenges": `export const biologyChallenges = [], biologyChallenge = () => null, challengeRefusal = () => null;`,
+   "server-only": ``,
+-  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => globalThis.__deskFailOpen === true;`,
++  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => globalThis.__deskFailOpen === true, deskLineage = () => globalThis.__deskLineage ?? "off";`,
+   // the site's queue (app/api/desk/next siteHeld): no store here, so never read
+   "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
+   "@/lib/submitcore": `export const EARLIEST_TTL = 20, deskHoldsCacheKey = async () => "k", deskHoldsView = async () => ({ holds: {} });`,
+diff --git a/tests/desk-handout-stop.test.mjs b/tests/desk-handout-stop.test.mjs
+index cdce485..8698020 100644
+--- a/tests/desk-handout-stop.test.mjs
++++ b/tests/desk-handout-stop.test.mjs
+@@ -21,7 +21,7 @@ const STUBS = {
+   "@/lib/biology": `export const biologyProblems = [], biologyProblem = () => null, biologyStatement = () => "";`,
+   "@/lib/biology-challenges": `export const biologyChallenges = [], biologyChallenge = () => null, challengeRefusal = () => null;`,
+   "server-only": ``,
+-  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => globalThis.__deskFailOpen === true;`,
++  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => globalThis.__deskFailOpen === true, deskLineage = () => globalThis.__deskLineage ?? "off";`,
+   // the site's queue (app/api/desk/next siteHeld): no store here, so never read
+   "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
+   "@/lib/submitcore": `export const EARLIEST_TTL = 20, deskHoldsCacheKey = async () => "k", deskHoldsView = async () => ({ holds: {} });`,
+diff --git a/tests/desk-site-held.test.mjs b/tests/desk-site-held.test.mjs
+index 8dacf0e..9ad67db 100644
+--- a/tests/desk-site-held.test.mjs
++++ b/tests/desk-site-held.test.mjs
+@@ -39,7 +39,7 @@ const STUBS = {
+       receiptSeqAtOrAfter: () => go(() => 1),
+       deskWindowHolds: (paths, from, since) => go(() => new Map(paths.filter((p) => { const e = S().queue?.[p]; return e && !e.accepted && !e.checked && e.receivedAt >= since; })
+         .map((p) => [p, [S().queue[p]]]))),
+-    }), submitLive = async () => S().live !== false, deskFailOpen = () => S().failOpen === true;`,
++    }), submitLive = async () => S().live !== false, deskFailOpen = () => S().failOpen === true, deskLineage = () => "off";`,
+   "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
+   "@/lib/acceptholds": `export const acceptHolds = () => (globalThis.__deskStub.accHang ? new Promise(() => {}) : Promise.resolve(globalThis.__deskStub.acc !== false));`,
+   "@/lib/biology-openprs": `export const getOpenPrs = async () => new Map();`,
+diff --git a/tests/desk-step-onmain.test.mjs b/tests/desk-step-onmain.test.mjs
+index d1110af..26211db 100644
+--- a/tests/desk-step-onmain.test.mjs
++++ b/tests/desk-step-onmain.test.mjs
+@@ -20,7 +20,7 @@ const STUBS = {
+   "@/lib/biology": `export const biologyProblems = [], biologyProblem = () => null, biologyStatement = () => "";`,
+   "@/lib/biology-challenges": `export const biologyChallenges = [], biologyChallenge = () => null, challengeRefusal = () => null;`,
+   "server-only": ``,
+-  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => globalThis.__deskFailOpen === true;`,
++  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => globalThis.__deskFailOpen === true, deskLineage = () => globalThis.__deskLineage ?? "off";`,
+   // the site's queue (app/api/desk/next siteHeld): no store here, so never read (tests/desk-site-held.test.mjs reads it)
+   "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
+   "@/lib/submitcore": `export const EARLIEST_TTL = 20, deskHoldsCacheKey = async () => "k", deskHoldsView = async () => ({ holds: {} });`,
+@@ -243,3 +243,77 @@ test("norepeat: without the lists (switched off or unreadable) the desk draws as
+   for (let i = 0; i < 40; i++) seen.add((await ask("kind=step")).body.problem.id);
+   assert.deepEqual([...seen].sort(), [STEP_A, STEP_B]);
+ });
++
++// DESK_LINEAGE (26 Dec): a step under a solved ancestor (its reduction's problem, a step above it, or that one's twin)
++// has nothing left to prove; "on" never hands it out, by kind or by name (force=1 too); "off"/"count": as before.
++const lineage = async (mode, f) => {
++  const was = [globalThis.__deskLineage, state.solved, state.rows];
++  globalThis.__deskLineage = mode;
++  try { await f(); } finally { [globalThis.__deskLineage, state.solved, state.rows] = was; }
++};
++const DEEP = `${A}.R1.H1.R2.H1`;   // a step of a reduction of the step A.R1.H1
++const rows = () => Object.freeze([
++  Object.freeze([STEP_A, 5, 0, "x", "t", "g:1"]), Object.freeze([DEEP, 5, 0, "x", "t", "g:2"]), Object.freeze([STEP_B, 5, 0, "x", "t", "g:3"]),
++]);
++
++test("DESK_LINEAGE on: a step whose problem is solved is never drawn by kind; named it is 409 already_solved with the ancestor, force=1 too", async () => {
++  await lineage("on", async () => {
++    reset([]); state.solved = [{ problem_id: A }]; state.rows = rows();
++    for (let i = 0; i < 20; i++) {
++      const r = await ask("kind=step");
++      assert.equal(r.status, 200);
++      assert.equal(r.body.problem.id, STEP_B);
++    }
++    for (const q of [`problem=${STEP_A}`, `problem=${STEP_A}&force=1`, `problem=${DEEP}`]) {
++      const r = await ask(q);
++      assert.equal(r.status, 409, q);
++      assert.equal(r.body.error, "already_solved", q);
++      assert.equal(r.body.ancestor, A, q);
++      assert.equal(r.body.lease, undefined, q);
++    }
++  });
++});
++
++test("DESK_LINEAGE on: a step under a solved STEP (not the problem) is skipped too", async () => {
++  await lineage("on", async () => {
++    reset([]); state.solved = [{ problem_id: STEP_A }]; state.rows = rows();
++    const seen = new Set();
++    for (let i = 0; i < 20; i++) seen.add((await ask("kind=step")).body.problem.id);
++    assert.deepEqual([...seen], [STEP_B]);
++    assert.equal((await ask(`problem=${DEEP}`)).body.ancestor, STEP_A);
++  });
++});
++
++test("DESK_LINEAGE on: an ancestor proved on main that the solved list misses is found in the same read", async () => {
++  await lineage("on", async () => {
++    reset([`proofs/${STEP_A}.lean`]); state.solved = []; state.rows = rows();
++    const seen = new Set();
++    for (let i = 0; i < 20; i++) seen.add((await ask("kind=step")).body.problem.id);
++    assert.deepEqual([...seen], [STEP_B]);
++    for (const q of [`problem=${DEEP}`, `problem=${DEEP}&force=1`]) {
++      const n = await ask(q);
++      assert.deepEqual([n.status, n.body.error, n.body.ancestor, n.body.onMain], [409, "already_solved", STEP_A, true], q);
++    }
++    assert.equal((await ask(`problem=${STEP_B}&force=1`)).status, 200, "force=1 on a step with nothing proved above it: handed out");
++  });
++});
++
++test("DESK_LINEAGE off (unset) and count: as before, a step under a solved problem is still handed out", async () => {
++  for (const mode of [undefined, "count", "junk-not-a-mode"]) {
++    await lineage(mode, async () => {
++      reset([]); state.solved = [{ problem_id: A }]; state.rows = rows();
++      const seen = new Set();
++      for (let i = 0; i < 40; i++) seen.add((await ask("kind=step")).body.problem.id);
++      assert.ok(seen.has(STEP_A) || seen.has(DEEP), String(mode));
++      assert.equal((await ask(`problem=${STEP_A}`)).status, 200, String(mode));
++    });
++  }
++});
++
++test("stepAncestors: nearest first, problem ids have none", async () => {
++  const { stepAncestors } = await import("../lib/steps.ts");
++  assert.deepEqual(stepAncestors("X.y_1.R1.H2.R3.H1"), ["X.y_1.R1.H2", "X.y_1"]);
++  assert.deepEqual(stepAncestors("X.y_1.R12.H4"), ["X.y_1"]);
++  assert.deepEqual(stepAncestors("X.y_1"), []);
++  assert.deepEqual(stepAncestors("X.y_1.R1.H5"), []);
++});
