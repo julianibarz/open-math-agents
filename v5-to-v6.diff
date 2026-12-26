@@ -1,0 +1,170 @@
+diff -ruN d/tests/test_merger_step_wait.sh e/tests/test_merger_step_wait.sh
+--- a/tests/test_merger_step_wait.sh
++++ b/tests/test_merger_step_wait.sh
+@@ -51,6 +51,9 @@
+ r=$(run absent 1 own); check "-z \"$r\"" "an open pull request without the reduction file: no wait"
+ echo '{"items": [{"number": 500, "created_at": "2026-12-26T09:00:00Z"}]}' > "$T/search.json"
+ r=$(run absent 1 own); check "-z \"$r\"" "the step's own pull request is not its parent"
++echo '{"incomplete_results": true, "items": [{"number": 90, "created_at": "2026-12-26T09:00:00Z"}]}' > "$T/search.json.inc"
++cp "$T/search.json" "$T/search.json.ok"; cp "$T/search.json.inc" "$T/search.json"; r=$(run absent 1 rc); cp "$T/search.json.ok" "$T/search.json"
++check "\"$r\" == rc=2" "a search with incomplete_results: not known (2), not \"no parent\" (review v5, 4)"
+ touch "$T/fail.search"; r=$(run absent 1 own); check "-z \"$r\"" "search fails: no wait now"
+ r=$(run absent 1 rc); check "\"$r\" == rc=2" "search fails: not known (2), not \"no parent\""; rm -f "$T/fail.search"
+ r=$(run absent 1 rc); check "\"$r\" == rc=1" "reads fine, no parent: 1"
+@@ -79,6 +82,8 @@
+ r=$(run at 1 own); check "\"$r\" == 'landed 91'" "another open pull request holding the commit: the merged one decides"
+ echo '[{"number": 91, "merged_at": null, "state": "open", "base": {"ref": "main"}, "user": {"login": "alice"}, "created_at": "2026-12-26T09:30:00Z"}, {"number": 95, "merged_at": null, "state": "open", "base": {"ref": "main"}, "user": {"login": "alice"}, "created_at": "2026-12-26T09:00:00Z"}]' > "$T/pulls.json"
+ r=$(run at 1 own); check "-z \"$r\"" "two open, none merged: not known which, no wait"
++echo '[]' > "$T/pulls.json.keep"; cp "$T/pulls.json" "$T/pulls.json.prev"; echo '[]' > "$T/pulls.json"; r=$(run at 1 rc); cp "$T/pulls.json.prev" "$T/pulls.json"
++check "\"$r\" == rc=2" "the file on main, no pull request listed for its commit yet (before merged_at is set): not known (2) (review v5, 1)"
+ touch "$T/fail.history"; r=$(run at 1 rc); check "\"$r\" == rc=2" "main's history of the file unreadable: not known (2)"; rm -f "$T/fail.history"
+ touch "$T/fail.pulls"; r=$(run at 1 rc); check "\"$r\" == rc=2" "the commit's pull requests unreadable: not known (2)"; rm -f "$T/fail.pulls"
+ echo '[{"number": 91, "merged_at": "2026-12-26T11:00:00Z", "base": {"ref": "dev"}, "user": {"login": "alice"}, "created_at": "2026-12-26T09:30:00Z"}]' > "$T/pulls.json"
+@@ -170,6 +175,13 @@
+ check "! -e $ROOT/stephold/abc" "an odd path, judged: nothing kept"
+ echo reductions/erdos-1.R2.lean > "$W/stepwait.path"; step_hold_save 500 abc "$W"; check "-e $ROOT/stephold/abc" "held"
+ RC=0 step_hold_save 500 abc "$W4"; check "! -e $ROOT/stephold/abc && ! -e $ROOT/stephold/abc.q" "judged (exit 0, no flag): forgotten"
++echo reductions/erdos-1.R2.lean > "$W/stepwait.path"; step_hold_save 500 abc "$W"
++RC=0 step_hold_save 501 abc "$W4"; check "-e $ROOT/stephold/abc" "judged as another pull request at the same head: the hold kept (its owner's)"
++touch "$W4/stale.flag"; RC=0 step_hold_save 500 abc "$W4"; check "! -e $ROOT/stephold/abc" "its head moved (stale): forgotten, the drain count can reach 0 (review v5, 2)"; rm -f "$W4/stale.flag"
++mkdir -p "$ROOT/stephold"; for i in $(seq 1 150); do printf '500 reductions/x.lean 1 - 1\n' > "$ROOT/stephold/$(printf '%040x' "$i")"; : > "$ROOT/stephold/$(printf '%040x' "$i").q"; done
++ID=4250 step_hold_save 500 abc "$W"; read -r p f t fi ri < "$ROOT/stephold/abc"; now=$(date -u +%s)
++check "$t -ge $(( now + 18 * 150 - 5 )) && $t -le $(( now + 18 * 150 + 5 ))" "150 waiting heads: rechecked after 18 s each at least (cost limit, review v5, 3; .q marks not counted)"
++rm -f "$ROOT"/stephold/*
+ mkdir -p "$ROOT/base/.github"; echo drain > "$ROOT/base/.github/merger-step-wait"; : > "$ROOT/vlog.txt"
+ printf '%s\n' "500 reductions/erdos-1.R2.lean 1 - 1" > "$ROOT/stephold/$(printf 'a%.0s' {1..40})"; : > "$ROOT/stephold/$(printf 'a%.0s' {1..40}).q"
+ step_hold_save 500 "$(printf 'b%.0s' {1..40})" "$W"; grep -q 'step wait draining: 2 steps still waiting' "$ROOT/vlog.txt"; check "$? == 0" "drain: the count of heads still waiting (.q marks not counted)"
+@@ -203,7 +215,30 @@
+ mkdir -p "$ROOT/base/reductions"; echo y > "$ROOT/base/reductions/other.lean"; $G add -A; $G -c user.name=t -c user.email=t@t commit -q -m 2
+ echo "502 reductions/other.lean $(( $(date -u +%s) + 900 )) 1700000000 4244" > "$ROOT/stephold/$H1"
+ r=$(step_hold_requeue); check "\"$r\" == 4243" "requeue: the reduction on base's main: asked again (a failed-read wait is not)"
++rm -f "$ROOT"/stephold/*; echo own > "$ROOT/base/.github/merger-step-wait"
++for i in $(seq 1 25); do printf '500 reductions/x.lean %s - %s\n' "$(( $(date -u +%s) - 10 ))" "$(( 7000 + i ))" > "$ROOT/stephold/$(printf '%040x' "$i")"; done
++r=$(step_hold_requeue | wc -l); check "$r == 20" "at most 20 asked again a pass (cost limit)"
++r=$(step_hold_requeue | wc -l); check "$r == 5" "the rest at the next pass"
++mkdir -p "$ROOT/done" "$ROOT/noart"; : > "$ROOT/done/7001.1"; : > "$ROOT/noart/7001.1"; touch -d '-40 minutes' "$ROOT/stephold/$(printf '%040x' 1).q"
++r=$(step_hold_requeue); check "\"$r\" == 7001 && ! -e $ROOT/done/7001.1 && ! -e $ROOT/noart/7001.1" "a mark that expired (the ask came to nothing): its done and no-artifact markers freed, asked again"
++rm -f "$ROOT"/stephold/* "$ROOT"/done/* "$ROOT"/noart/*
+ grep -q 'read -r STP STF STT STU STR < "$ROOT/stephold/$SHA"' "$here/tools/merger_loop.sh"; check "$? == 0" "verdict() reads the 5-field line (the until alone in STT)"
++# verdict()'s step skip, run as is: a batch row (no run id to ask again) is brought back by its saved row (ORDER_RETRY)
++blk=$(awk '/^  local STP STF STT STU STR$/{p=1} p{print} p&&/^  fi$/{exit}' "$here/tools/merger_loop.sh")
++[[ -n $blk ]] || { echo "FAIL: verdict()'s step skip not found"; fail=1; }
++vskip() {  # $1 MODE: prints "<skipped 0/1> <ORDER_RETRY>"
++  local SHA ID=b9 ATT=1 MODE=$1 ORDER_RETRY=0 rc=0
++  SHA=$(printf 'f%.0s' {1..40}); mkdir -p "$ROOT/stephold" "$ROOT/done"; : > "$ROOT/done/$ID.$ATT"
++  printf '500 reductions/zz.lean %s - 4242\n' "$(( $(date -u +%s) + 600 ))" > "$ROOT/stephold/$SHA"
++  keep_tracked_credit_intent() { :; }
++  vf() { eval "$blk"; return 9; }
++  vf || rc=$?
++  echo "$([[ $rc == 0 && ! -e $ROOT/done/$ID.$ATT ]] && echo 1 || echo 0) $ORDER_RETRY"; rm -f "$ROOT/stephold/$SHA"
++}
++echo own > "$ROOT/base/.github/merger-step-wait"
++eval "$(sed -n '/^step_wait_switch_on() /p' "$here/tools/merger_loop.sh")"
++r=$(vskip batch); check "\"$r\" == '1 1'" "verdict(): a held batch row is skipped and brought back by its saved row (ORDER_RETRY, review v5, 2)"
++r=$(vskip ""); check "\"$r\" == '1 0'" "verdict(): a held check-proof row is skipped, asked again by its run id"
+ grep -q '{ \[\[ $STU != - \]\] || ! git -C "$ROOT/base" cat-file -e "HEAD:$STF"' "$here/tools/merger_loop.sh"; check "$? == 0" "verdict(): a failed-read wait ends on its time only"
+ grep -q 'BH_STATE+=(stephold.tsv)' "$here/tools/merger_loop.sh" && grep -q 'stephold.tsv <<< "$files"' "$here/tools/merger_loop.sh"; check "$? == 0" "stephold kept across a hand-over (state_save, state_load)"
+ exit $fail
+diff -ruN d/tools/merger_loop.sh e/tools/merger_loop.sh
+--- a/tools/merger_loop.sh
++++ b/tools/merger_loop.sh
+@@ -1527,10 +1527,10 @@
+ # (step_hold_requeue), so a row past the check-proof scan's 3 hours is not lost. With "drain" on main, the number still
+ # waiting is logged: switch off once it is 0.
+ step_hold_save() {
+-  local f="$ROOT/stephold/$2" path="" wait=${OMA_STEP_WAIT_RECHECK:-1800} unread=- old="" oldrun="" now run=${ID:-}
++  local f="$ROOT/stephold/$2" path="" wait=${OMA_STEP_WAIT_RECHECK:-1800} unread=- old="" oldrun="" owner="" now run=${ID:-}
+   [[ $wait =~ ^[0-9]{1,5}$ ]] && wait=$(( 10#$wait )) || wait=1800
+   now=$(date -u +%s)
+-  { read -r _ _ _ old oldrun _ < "$f"; } 2>/dev/null || { old=""; oldrun=""; }
++  { read -r owner _ _ old oldrun _ < "$f"; } 2>/dev/null || { owner=""; old=""; oldrun=""; }
+   [[ $run =~ ^[1-9][0-9]{0,15}$ ]] || { run=$oldrun; [[ $run =~ ^[1-9][0-9]{0,15}$ ]] || run=-; }
+   if { read -r path < "$3/stepwait.unread"; } 2>/dev/null && [[ $path =~ ^reductions/[A-Za-z0-9_.\'-]+\.lean$ ]]; then
+     [[ $old =~ ^[1-9][0-9]{9}$ ]] && (( old <= now )) && unread=$old || unread=$now
+@@ -1539,6 +1539,11 @@
+     path=""
+   fi
+   if [[ -n $path ]]; then
++    # (200 asks an hour for all the waiting rows at most: the landing itself is seen on base's main without a read)
++    if [[ $unread == - ]]; then
++      local nh=0 g; for g in "$ROOT"/stephold/*; do [[ ${g##*/} =~ ^[0-9a-f]{40}$ && -f $g ]] && nh=$(( nh + 1 )); done   # (heads only, not .q marks)
++      (( wait >= 18 * nh )) || wait=$(( 18 * nh ))
++    fi
+     # (no verdict at the merge turn, not held: no wait armed, so verdict() does not skip its retry, which keeps its file
+     # turn; and not asked again by step_hold_requeue, the merger retries it itself. Review, 26 Dec)
+     local until=$(( now + wait )); [[ -e $3/order_hold.flag ]] || until=$now
+@@ -1551,8 +1556,8 @@
+       echo "$(date -u +%H:%M:%S) #$1: step's parent unread since $(date -u -d "@$unread" +%H:%M:%S), asked again in ${wait}s" >> "$ROOT/vlog.txt"
+     fi
+   elif [[ ${RC:-1} == 0 && ! -e $3/order_hold.flag && ! -e $3/rerun.flag && ! -e $3/proof-fault.flag &&
+-          ! -e $3/writer-pending.flag && ! -e $3/stale.flag && ! -e $3/remerge.flag && ! -e $3/defer.flag &&
+-          ! -e $3/land-hold.flag ]]; then
++          ! -e $3/writer-pending.flag && ! -e $3/remerge.flag && ! -e $3/defer.flag &&
++          ! -e $3/land-hold.flag && ( -z $owner || $owner == "$1" ) ]]; then
+     rm -f "$f" "$f.q"   # (judged)
+   else
+     # (kept: a read about the parent that answered, verdict_one.sh stepwait.read, ends a run of failed reads)
+@@ -1576,16 +1581,19 @@
+ # reads ends on its time only. Nothing while the switch is off on main.
+ step_hold_requeue() {
+   [[ -d "$ROOT/stephold" ]] && step_wait_switch_on "$ROOT/base/.github/merger-step-wait" || return 0
+-  local f p path until unread run now m=${OMA_STEP_WAIT_RECHECK:-1800}; now=$(date -u +%s)
++  local f p path until unread run now sent=0 m=${OMA_STEP_WAIT_RECHECK:-1800}; now=$(date -u +%s)
+   [[ $m =~ ^[0-9]{1,5}$ ]] && m=$(( (10#$m + 59) / 60 )) || m=30
+   (( m > 0 )) || m=1
+   for f in "$ROOT"/stephold/*; do
+     [[ ${f##*/} =~ ^[0-9a-f]{40}$ && -f $f ]] || continue
++    (( sent < 20 )) || break   # (each is one read in poll_watched_runs, one after the other)
+     [[ -e $f.q && -n $(find "$f.q" -mmin -"$m" 2>/dev/null) ]] && continue
+     read -r p path until unread run < "$f" 2>/dev/null || continue
+     [[ $run =~ ^[1-9][0-9]{0,15}$ && $until =~ ^[1-9][0-9]{9}$ && $path =~ ^reductions/[A-Za-z0-9_.\'-]+\.lean$ ]] || continue
+     if (( now >= until )) || { [[ $unread == - ]] && git -C "$ROOT/base" cat-file -e "HEAD:$path" 2>/dev/null; }; then
+-      echo "$run"; : > "$f.q"
++      # (a mark that expired: the last ask came to nothing, e.g. its artifact was unreadable three times: free its row)
++      [[ ! -e $f.q ]] || rm -f -- "$ROOT/done/$run".* "$ROOT/noart/$run".*
++      echo "$run"; : > "$f.q"; sent=$(( sent + 1 ))
+       echo "$(date -u +%H:%M:%S) #$p run $run: step's wait ended, asked again" >> "$ROOT/vlog.txt"
+     fi
+   done
+@@ -1659,6 +1667,7 @@
+      [[ $STP =~ ^[1-9][0-9]{0,11}$ && $STF =~ ^reductions/[A-Za-z0-9_.\'-]+\.lean$ && $STT =~ ^[1-9][0-9]{9}$ ]] &&
+      (( $(date -u +%s) < STT )) && { [[ $STU != - ]] || ! git -C "$ROOT/base" cat-file -e "HEAD:$STF" 2>/dev/null; }; then
+     echo "$(date -u +%H:%M:%S) #$STP run $ID.$ATT: step held for $STF, not on main yet, no verdict yet" >> "$ROOT/vlog.txt"
++    [[ $MODE != batch ]] || ORDER_RETRY=1   # (no run id to ask again: its saved row brings it back)
+     keep_tracked_credit_intent
+     rm -f "$ROOT/done/$ID.$ATT"; return 0
+   fi
+@@ -1906,6 +1915,7 @@
+       echo "$(date -u +%H:%M:%S) #$PR run $ID.$ATT: $OUTCOME" >> "$ROOT/vlog.txt"
+       if declare -F flaghold_note >/dev/null; then flaghold_note "$ROOT" "$PR" "$SHA" "$FLAGGED_ID" || true; fi
+     fi
++    [[ $MODE != batch || ! -e "$ROOT/stephold/$SHA" ]] || ORDER_RETRY=1
+     keep_tracked_credit_intent
+     rm -f "$ROOT/done/$ID.$ATT"; return 0
+   fi
+diff -ruN d/tools/verdict_one.sh e/tools/verdict_one.sh
+--- a/tools/verdict_one.sh
++++ b/tools/verdict_one.sh
+@@ -1550,7 +1550,7 @@
+     # (the author's open pull requests naming the parent in their title, search API, each one checked: opened no later
+     # than this step and adding the reduction file itself)
+     cands=$(timeout 20 gh api -X GET search/issues -f q="repo:$REPO is:pr is:open base:main author:$author \"$parent\" in:title" \
+-              -f sort=created -f order=asc -f per_page=10 --jq '.items[] | "\(.number) \(.created_at)"' 2>/dev/null) || return 2
++              -f sort=created -f order=asc -f per_page=10 --jq 'if .incomplete_results then error("incomplete") else .items[] | "\(.number) \(.created_at)" end' 2>/dev/null) || return 2
+     while read -r num at; do
+       [[ $num =~ ^[1-9][0-9]{0,8}$ && $num != "$PR" && $at =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || continue
+       [[ $at > $created ]] && continue
+@@ -1568,9 +1568,11 @@
+   # a closed unmerged one never counts; exactly one, review 26 Dec)
+   [[ $first =~ ^[0-9a-f]{40}$ ]] || return 1
+   r=$(timeout 20 gh api "repos/$REPO/commits/$first/pulls?per_page=100" \
+-    --jq 'length as $n | [.[] | select(.base.ref == "main")] as $m |
++    --jq 'length as $n | if $n == 0 then "none" else [.[] | select(.base.ref == "main")] as $m |
+           ([$m[] | select(.merged_at != null)] | if length > 0 then . else [$m[] | select(.state == "open")] end) |
+-          if $n < 100 and length == 1 then .[0] | "\(.number) \(.user.login // "-") \(.created_at)" else empty end' 2>/dev/null) || return 2
++          if $n < 100 and length == 1 then .[0] | "\(.number) \(.user.login // "-") \(.created_at)" else empty end end' 2>/dev/null) || return 2
++  # (the file is on main but GitHub lists no pull request for its commit until it has marked it merged: not an answer)
++  [[ $r != none ]] || return 2
+   read -r num n at <<< "$r"
+   [[ $num =~ ^[1-9][0-9]{0,8}$ && ${n,,} == "${author,,}" && $at =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || return 1
+   [[ $at > $created ]] && return 1
