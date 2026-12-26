@@ -2044,7 +2044,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    */
   async deskFinalHolds(withAccepted: boolean, limit = 20_000) {
     await this.init();
-    type Hold = { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true; creditPending?: true };
+    type Hold = { seq: number; handle: string; receivedAt: string; accepted?: true; checked?: true; creditPending?: true; credited?: true };
     const out = new Map<string, Hold>();
     let truncated = false;
     const read = async (sql: string, mark: "accepted" | "checked") => {
@@ -2057,7 +2057,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         const h = out.get(x.path);
         if (h && (h.accepted || h.seq <= Number(x.seq))) continue;
         out.set(x.path, { seq: Number(x.seq), handle: x.handle, receivedAt: x.received_at, [mark]: true,
-          ...(mark === "accepted" && x.credit_pending ? { creditPending: true as const } : {}) } as Hold);
+          ...(mark === "accepted" ? (Number(x.credit_pending) ? { creditPending: true as const } : { credited: true as const }) : {}) } as Hold);
       }
     };
     if (withAccepted) await read(

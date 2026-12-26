@@ -189,9 +189,11 @@ test("all visible credit views: provisional acceptance earns nothing and requeue
       const receipt = await (await receiptRoute.GET(new Request("https://site.test/r/1"), {params: Promise.resolve({seq: "1"})})).json();
       const status = await ledgerStatus(f.dbx, {shadow: true, credit: f.accept.credit, creditFinal: true, kill: false, versionId: null}, now);
       for (const view of [taken, receipt, response.results[0]]) assert.equal("points" in view, false);
-      assert.equal(response.results[0].credited, false, "the lane cannot advertise provisional credit");
+      // (a provisional acceptance is never advertised as credited; one already paid at acceptance stays credited: r10-1)
+      assert.equal(response.results[0].credited, awarded && f.db.prepare("SELECT state FROM sub_queue").get().state === "accepted", "the lane cannot advertise provisional credit");
       for (const key of ["credit", "credited", "final", "landingFinal"]) assert.equal(key in receipt, false, key);
-      assert.doesNotMatch(taken.hint ?? "", /[1-9][0-9]* points|credited/);
+      if (awarded && taken?.accepted) assert.match(taken.hint ?? "", /accepted and credited/); // (paid at acceptance: by its own record)
+      else assert.doesNotMatch(taken.hint ?? "", /[1-9][0-9]* points|credited/);
       assert.deepEqual([profile.points, board[0].points], [awarded ? 19 : 12, awarded ? 19 : 12]);
       assert.equal(status.would_credit_last_hour.credited, awarded ? 1 : 0);
       assert.deepEqual(await f.store.owed(now, 10, f.accept.credit), []);
