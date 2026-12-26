@@ -55,6 +55,13 @@ export const statementHoldsFromEnv = async (): Promise<HoldMap> => {
   STATEMENT_HOLDS = { from, map };
   return map;
 };
+/** OMA_STATEMENT_HOLD_FROM on and its holds unreadable (statementHoldsFromEnv threw): every mo-* statement held from the
+ * switch's date, as with a missing list (fails closed), kept nowhere, so the next request asks again. Empty with the switch off. */
+export const statementHoldsClosed = (): HoldMap => {
+  let from = NaN;
+  try { from = statementHoldFrom((cfEnv as unknown as { OMA_STATEMENT_HOLD_FROM?: unknown } | undefined)?.OMA_STATEMENT_HOLD_FROM); } catch { /* off */ }
+  return statementHoldMap(null, from);
+};
 /** OMA_ESCROW_STORE_FROM (lib/ledgercore.ts escrowStoreFrom): NaN, off, unless the Worker sets an ISO date. */
 export const escrowStoreFromEnv = () => {
   try { return escrowStoreFrom((cfEnv as unknown as { OMA_ESCROW_STORE_FROM?: unknown } | undefined)?.OMA_ESCROW_STORE_FROM); } catch { return NaN; }

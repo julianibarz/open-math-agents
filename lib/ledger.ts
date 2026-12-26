@@ -9,7 +9,9 @@ import physicsResults from "@/content/physics/results.json";
 import physicsBaselines from "@/content/physics/baselines.json";
 import csResults from "@/content/cs/results.json";
 import { COMPENSATION_FILES } from "@/lib/compensation";
-import { escrowStoreFromEnv, statementHoldsFromEnv } from "@/lib/holdsenv";
+import { escrowStoreFromEnv, statementHoldsClosed, statementHoldsFromEnv } from "@/lib/holdsenv";
+import escrowStoreFrozen from "@/content/escrow_store_frozen.json";
+import { frozenIds, type FrozenList } from "@/lib/escrowfrozen";
 
 export * from "@/lib/ledgercore";
 
@@ -222,7 +224,7 @@ export function readLedger(): Promise<Ledger> {
   return run;
 }
 
-export { escrowStoreFromEnv, statementHoldsFromEnv } from "@/lib/holdsenv";
+export { escrowStoreFromEnv, statementHoldsClosed, statementHoldsFromEnv } from "@/lib/holdsenv";
 
 let WORLD: { key: string; at: number; world: World } | null = null;
 // (the longest steps read known, and the share of it under which a read counts as partial: getWorld. A new isolate
@@ -257,6 +259,9 @@ export async function getWorld(dbSteps: () => Promise<Parameters<typeof ledgerSt
   const led = await readLedger();
   if (WORLD && WORLD.key === led.version && Date.now() - WORLD.at < 10 * TTL) return WORLD.world;
   const storeFrom = escrowStoreFromEnv();
+  // (OMA_ESCROW_STORE_FROM on: its frozen list, made for its date; without one no world is built, as the build fails)
+  const frozen = frozenIds(escrowStoreFrozen as FrozenList, storeFrom);
+  if (!frozen) throw new Error("escrow store: no frozen list for the switch's date (content/escrow_store_frozen.json)");
   let rows: Parameters<typeof ledgerStepIndex>[0];
   if (!Number.isFinite(storeFrom)) rows = await dbSteps().catch(() => []);
   else {
@@ -271,7 +276,7 @@ export async function getWorld(dbSteps: () => Promise<Parameters<typeof ledgerSt
     rows = got;
   }
   const steps = ledgerStepIndex(rows);
-  const world = computeWorld(led.list, getProblem, steps, REPO, ESCROW_FROM, physics(), COMPENSATION, undefined, storeFrom, await statementHoldsFromEnv());
+  const world = computeWorld(led.list, getProblem, steps, REPO, ESCROW_FROM, physics(), COMPENSATION, undefined, storeFrom, await statementHoldsFromEnv(), frozen);
   WORLD = { key: led.version, at: Date.now(), world };
   return world;
 }
@@ -280,8 +285,9 @@ export async function getWorld(dbSteps: () => Promise<Parameters<typeof ledgerSt
  * kept): a world of no ledger and no steps, so every step proof from the date is held (an unknown step is), never shown
  * as paid for the moment. null with the switch off (the database's rows are shown as before). */
 export async function holdingWorld(): Promise<World | null> {
-  // (OMA_STATEMENT_HOLD_FROM too: its holds need no ledger)
-  const storeFrom = escrowStoreFromEnv(), statements = await statementHoldsFromEnv();
+  // (OMA_STATEMENT_HOLD_FROM too: its holds need no ledger. Unreadable (D1 failed): every mo-* statement held, never
+  // the database's rows, which would drop the step holds too)
+  const storeFrom = escrowStoreFromEnv(), statements = await statementHoldsFromEnv().catch((e) => (console.error("statement holds", e), statementHoldsClosed()));
   if (!Number.isFinite(storeFrom) && !statements.size) return null;
   // (no compensation: whether a step's is held cannot be told without the ledger, so none is added, as without this)
   return computeWorld([], getProblem, new Map(), REPO, ESCROW_FROM, physics(), [], undefined, storeFrom, statements);

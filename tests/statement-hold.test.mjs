@@ -15,7 +15,10 @@ registerHooks({
 const { computeWorld, normalizeEntry, heldFromTable, mergeBoard, mergeSolved, mergeProfile, extraCredits } = await import("../lib/ledgercore.ts");
 const { statementHoldMap, statementHoldFrom, statementOf } = await import("../lib/statementholdcore.ts");
 const { enough } = await import("../lib/reading.ts");
-const { statementHolds } = await import("../scripts/statement_holds.mjs");
+const { statementHolds: statementHoldsOf } = await import("../scripts/statement_holds.mjs");
+// (the readings are in content/statement_readings.json; these cases keep them under community.read for brevity and move
+// them there: a "read" left in community_review.json is not read, see below)
+const statementHolds = (a) => statementHoldsOf({ ...a, readings: { read: a.community?.read ?? {} }, community: { ...a.community, read: undefined } });
 const { joinEscrow } = await import("../lib/profileslice.ts");
 
 // OMA_STATEMENT_HOLD_FROM (lib/statementholdcore.ts): points under a MathOverflow statement first on main from that day
@@ -42,7 +45,7 @@ const agree = (w) => {
     }
 };
 
-// a reading record of content/community_review.json "read"
+// a reading record of content/statement_readings.json "read"
 const reading = (blob, who = [["ann", 11, true]], date = "2026-12-21") => ({ authors: ["writer"], author_ids: [7], by: who.map(([w, id, sure, b = blob]) => ({ who: w, id, sure, blob: b, date })) });
 const history = { upTo: "2026-12-24", lean: { "2026-12-01": "mo-1", "2026-12-21": "mo-2 mo-3 mo-4 mo-5 mo-7 mo-8 mo-9 mo-10 mo-11 Old" } };
 const BUILT = "2026-12-25T10:00:00.000Z";
@@ -235,4 +238,39 @@ test("joined tables: a statement row of the older copy is never carried into the
   const newer = world(entries, new Map()).escrowTable(), older = world(entries, holds).escrowTable();
   const j = joinEscrow(JSON.parse(JSON.stringify(newer)), JSON.parse(JSON.stringify(older)));
   assert.ok(!j.some((r) => String(r[0]).startsWith("@")));
+});
+
+test("readings come from content/statement_readings.json: a \"read\" in community_review.json is not read", () => {
+  const args = { ids: ["mo-3"], blob: () => "b3", history, built: BUILT, open: {} };
+  assert.deepEqual(statementHoldsOf({ ...args, community: { read: { "mo-3": reading("b3") } } }).s, { "mo-3": ["2026-12-21", "u", null] });
+  assert.deepEqual(statementHoldsOf({ ...args, readings: { read: { "mo-3": reading("b3") } }, community: {} }).s, {});
+});
+
+test("first_read_at: readings cleared (a flag, sure to not sure, a reader's new line after an edit) never hold a paid proof again", () => {
+  const B = "a".repeat(40), B2 = "c".repeat(40), mark = { [B]: "2026-12-22T00:00:00Z" };
+  const args = { ids: ["mo-3"], blob: () => B, history, built: BUILT, open: {}, community: {} };
+  const rec = (by, fr = mark) => ({ ...reading(B, by), first_read_at: fr });
+  // read (no hold); then cleared: by a flag, by a reader turning unsure, by an empty list
+  assert.deepEqual(statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([["ann", 11, true]]) } } }).s, {});
+  const cleared = [
+    statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([]) } }, community: { flagged: { "mo-3": {} } } }),
+    statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([["ann", 11, false]]) } } }),
+    statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([]) } } }),
+  ];
+  for (const c of cleared) assert.equal(c.s["mo-3"][1], "r", "once read: a new episode, never \"u\" or \"f\" (held from the date)");
+  // the same reader's new line for an edited version: the marked version is an earlier one
+  const edited = statementHoldsOf({ ...args, blob: () => B2, readings: { read: { "mo-3": rec([["ann", 11, false, B2]]) } } });
+  assert.equal(edited.s["mo-3"][1], "e");
+  // without the mark (as today): held from the date again, which the mark prevents
+  assert.equal(statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([], {}) } } }).s["mo-3"][1], "u");
+  // the proof paid on 12-23 keeps its points; a proof merged after the new episode's start is held
+  const start = Date.parse("2026-12-25T10:30:00Z");
+  const map = statementHoldMap({ ...cleared[2], built: BUILT }, ON, () => start);
+  const list = [proof(1, "mo-3", "ann", at(days("2026-12-23"))), proof(2, "mo-3.R1.H1", "bob", at(days("2026-12-25") + 11))];
+  const [before, after] = [world(list, new Map()), world(list, map)];
+  assert.deepEqual(of(after, "mo-3"), of(before, "mo-3"));
+  assert.equal(after.held(after.credits.find((c) => c.problem_id === "mo-3.R1.H1")), true);
+  agree(after);
+  // a bad mark (not a blob, not a time) counts for nothing
+  assert.equal(statementHoldsOf({ ...args, readings: { read: { "mo-3": rec([], { x: "2026-12-22", [B]: "soon" }) } } }).s["mo-3"][1], "u");
 });

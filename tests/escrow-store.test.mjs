@@ -177,3 +177,29 @@ test("a step proof from the date whose reduction neither the ledger nor the stor
   // off: as before (not held)
   assert.equal(off(entries).held(s("Demo.R3.H1", at(150))), false);
 });
+
+test("the frozen list: a listed reduction later added to the ledger with an old merge time changes no total; the table agrees", async () => {
+  const { frozenIds } = await import("../lib/escrowfrozen.ts");
+  const entries = [...base, proof(3, "Demo.R2.H1", "bob", at(50)), proof(4, "Demo.R1.H2.R1.H1", "cy", at(60)), proof(5, "Demo.R1.H2.R1.H1", "cy", at(150))];
+  const frozen = frozenIds({ from: STORE, ids: ["Demo.R2", "Demo.R1.H2.R1"] }, escrowStoreFrom(STORE));
+  const with_ = (list, f) => computeWorld(list, lookup, dbSteps, "example/demo", FROM, [], [], undefined, escrowStoreFrom(STORE), new Map(), f);
+  const was = with_(entries, frozen);
+  // the reduction files enter the ledger with merge times before the date (a late ledger line)
+  const late = [red(20, "Demo.R2", "rex", at(20)), red(21, "Demo.R1.H2.R1", "rex", at(30))];
+  const now = with_([...entries, ...late], frozen);
+  for (const id of ["Demo.R2.H1", "Demo.R1.H2.R1.H1"]) assert.deepEqual(of(now, id), of(was, id), id);
+  const [t0, t1] = [totals(was), totals(now)];
+  for (const h of ["ann", "bob", "cy"]) assert.equal(t1[h], t0[h], h);
+  tableAgrees(now);
+  // without the list, the same late lines hold the proofs paid before the date (what the list prevents)
+  assert.deepEqual(of(with_([...entries, ...late]), "Demo.R2.H1"), [0, 19]);
+});
+
+test("the frozen list: off, an empty set; on, missing, empty, malformed or made for another date: none (no world, the build fails)", async () => {
+  const { frozenIds } = await import("../lib/escrowfrozen.ts");
+  assert.deepEqual([...frozenIds(null, NaN)], []);
+  const d = escrowStoreFrom(STORE);
+  for (const l of [null, {}, { from: STORE, ids: [] }, { from: null, ids: ["Demo.R2"] }, { from: at(101), ids: ["Demo.R2"] }, { from: STORE, ids: ["Demo"] }, { from: STORE, ids: "Demo.R2" }])
+    assert.equal(frozenIds(l, d), null, JSON.stringify(l));
+  assert.deepEqual([...frozenIds({ from: STORE, ids: ["Demo.R2"] }, d)], ["Demo.R2"]);
+});

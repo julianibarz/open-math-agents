@@ -154,7 +154,7 @@ test("the data file: every record valid, one per (person, problem) and per pull 
 
 test("the site passes the compensation records to the ledger and lists them apart on profiles", () => {
   const ledger = readFileSync(new URL("../lib/ledger.ts", import.meta.url), "utf8");
-  assert.match(ledger, /computeWorld\(led\.list, getProblem, steps, REPO, ESCROW_FROM, physics\(\), COMPENSATION, undefined, storeFrom, await statementHoldsFromEnv\(\)\)/);
+  assert.match(ledger, /computeWorld\(led\.list, getProblem, steps, REPO, ESCROW_FROM, physics\(\), COMPENSATION, undefined, storeFrom, await statementHoldsFromEnv\(\), frozen\)/);
   assert.match(ledger, /import \{ COMPENSATION_FILES \} from "@\/lib\/compensation"/);
   const files = readFileSync(new URL("../lib/compensation.ts", import.meta.url), "utf8");
   assert.match(files, /content\/compensation\/filed-early-2026-12-12\.json/);

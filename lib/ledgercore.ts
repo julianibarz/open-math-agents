@@ -170,7 +170,7 @@ export type Lookup = (id: string) => { difficulty: number; kind: Kind; fame?: nu
 export function computeWorld(
   entries: LedgerEntry[], problem: Lookup, dbSteps: Map<string, { points: number; reduction: string }>, repo: string, escrowFrom = ESCROW_FROM,
   physics: Credit[] = [], compensation: CompensationRecord[] = [], settledFrom = SETTLED_ZERO_FROM, storeFrom = NaN,
-  statementHolds: HoldMap = new Map(),
+  statementHolds: HoldMap = new Map(), storeFrozen: ReadonlySet<string> = new Set(),
 ): World {
   const sorted = [...entries].sort((a, b) => (a.merged_at < b.merged_at ? -1 : a.merged_at > b.merged_at ? 1 : a.pr - b.pr));
   const url = (n: number) => `https://github.com/${repo}/pull/${n}`;
@@ -360,8 +360,10 @@ export function computeWorld(
     return ok;
   };
   // A step proof merged before the date: the ledger's reductions registered before it, as without the switch (one the
-  // ledger records only later, merged from the date, does not change what such a proof shows).
-  const before = (rid: string) => { const r = reductions.get(rid); return r && r.at < storeFrom ? r : undefined; };
+  // ledger records only later, merged from the date, does not change what such a proof shows). storeFrozen: the store's
+  // own reductions at the date (content/escrow_store_frozen.json, lib/escrowfrozen.ts): never the ledger's for such a
+  // proof, whatever merge time a later ledger line gives one.
+  const before = (rid: string) => { const r = reductions.get(rid); return r && r.at < storeFrom && !storeFrozen.has(rid) ? r : undefined; };
   const releasedPre = new Map<string, boolean>();
   const isReleasedPre = (rid: string, depth = 0): boolean => {
     const known = releasedPre.get(rid);

@@ -25,6 +25,7 @@ import { csLeanRows } from "./cs_lean_rows.mjs";
 import { chemistryRows } from "./chemistry_rows.mjs";
 import { applyRewrites, loadRewrites } from "./rewrites.mjs";
 import { statementHolds } from "./statement_holds.mjs";
+import { frozenIds } from "../lib/escrowfrozen.ts";
 
 // fileURLToPath, not URL.pathname: on Windows pathname is "/C:/..." and path.join
 // then looks for "C:\C:\...".
@@ -375,6 +376,16 @@ fs.writeFileSync(path.join(ROOT, "data", "gen", "variant_states.json"), JSON.str
 // ---- settled_ids.json: the problems of data/settled_elsewhere/, for the cron that tidies the reports (worker/entry.ts)
 fs.writeFileSync(path.join(ROOT, "data", "gen", "settled_ids.json"), JSON.stringify(Object.keys(ELSEWHERE)));
 
+// ---- content/escrow_store_frozen.json (lib/escrowfrozen.ts): with OMA_ESCROW_STORE_FROM set for this build, the list
+// must be there, made for that date, and not empty: the build fails rather than deploy the switch without it.
+{
+  const v = process.env.OMA_ESCROW_STORE_FROM?.trim() ?? "";
+  const from = /^\d{4}-\d{2}-\d{2}(T[0-9:.]+Z)?$/.test(v) ? Date.parse(v) : NaN;
+  const file = path.join(ROOT, "content", "escrow_store_frozen.json");
+  const list = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+  if (Number.isFinite(from) && !frozenIds(list, from)) throw new Error(`escrow store: OMA_ESCROW_STORE_FROM is ${v} but content/escrow_store_frozen.json has no list made for that date`);
+}
+
 // ---- statement_holds.json: the MathOverflow statements still to be read against their source (OMA_STATEMENT_HOLD_FROM,
 // lib/statementholdcore.ts). With neither the statement files nor the history (a checkout without them, the tests): a
 // list marked not ok, which the Worker reads as "hold every mo-* statement" (fails closed). With one of them only: the
@@ -401,7 +412,7 @@ fs.writeFileSync(path.join(ROOT, "data", "gen", "settled_ids.json"), JSON.string
       const t = execFileSync("git", ["log", "-1", "--format=%cI", "HEAD"], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
       if (Number.isFinite(Date.parse(t)) && Date.parse(t) <= Date.parse(built)) treeAt = new Date(Date.parse(t)).toISOString();
     } catch { /* no git here */ }
-    holds = statementHolds({ ids, blob, history, community: J("content", "community_review.json"), open: J("content", "open_review.json"),
+    holds = statementHolds({ ids, blob, history, readings: J("content", "statement_readings.json"), community: J("content", "community_review.json"), open: J("content", "open_review.json"),
       prize: (id) => Object.hasOwn(prizes, id), built, treeAt });
   } else console.warn("statement holds: no statements/ and no data/history.json here: list marked not ok (the Worker holds every mo-* statement)");
   fs.writeFileSync(path.join(ROOT, "data", "gen", "statement_holds.json"), JSON.stringify(holds));

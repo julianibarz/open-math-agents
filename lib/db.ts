@@ -1023,7 +1023,8 @@ async function holdingBase(): Promise<LedgerBase | null> {
   const L = await import("@/lib/ledger");
   const world = await L.holdingWorld();
   if (!world) return null;
-  const solved = await solvedDb();
+  // (no solved list: none of its rows can be shown, so a failure here is no points rather than the database's rows)
+  const solved = await solvedDb().catch(() => []);
   return { L, read: 0, part: true, world, solved, solvedAt: readAt(SOLVED_FN, {}), extra: L.extraCredits(world, solved) };
 }
 /** After a build, every person's part of the ledger for the profile pages (lib/profileslicekv.ts), in the background: at
@@ -1044,7 +1045,13 @@ function publishSlices(b: LedgerBase) {
  * read, or the merge failed). Not cached here: every caller goes through ledgerCached. */
 async function withLedger<T>(key: string, raw: () => Promise<T>, merge: (v: T, b: LedgerBase) => T): Promise<{ value: T; ok: boolean }> {
   const [v, b] = await Promise.all([raw(), ledgerBase()]);
-  if (!b) return { value: v, ok: false };
+  if (!b) {
+    // (a hold switch on: never the database's rows as they are, which pay what is held; the last good copy, kept by
+    // cachedIfOk's callers, or an error)
+    const { escrowStoreFromEnv, statementHoldsClosed } = await import("@/lib/holdsenv");
+    if (Number.isFinite(escrowStoreFromEnv()) || statementHoldsClosed().size) throw new Error("ledger: no base while a hold switch is on");
+    return { value: v, ok: false };
+  }
   try {
     return { value: merge(v, b), ok: !b.part };
   } catch (e) {

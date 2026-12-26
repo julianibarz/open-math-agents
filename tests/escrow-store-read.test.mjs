@@ -8,10 +8,14 @@ import test from "node:test";
 
 const STUBS = {
   "server-only": "export {};",
-  "cloudflare:workers": `export const env = { get DESK_KV() { return globalThis.__KV; }, get OMA_ESCROW_STORE_FROM() { return globalThis.__STORE_FROM; } };
+  "cloudflare:workers": `export const env = { get DESK_KV() { return globalThis.__KV; }, get OMA_ESCROW_STORE_FROM() { return globalThis.__STORE_FROM; },
+    get OMA_STATEMENT_HOLD_FROM() { return globalThis.__STMT_FROM; }, get SUBMISSIONS() { return globalThis.__D1; } };
     export function waitUntil(p) { if (!globalThis.__waitUntil) throw new Error("no request context"); globalThis.__waitUntil(p); }`,
   "@/lib/catalog": "export const getProblem = (id) => (id === 'Demo' ? { kind: 'open', difficulty: 40 } : undefined);",
   "@/lib/site": "export const REPO = 'example/demo';",
+  "@/data/gen/statement_holds.json": "export default new Proxy({}, { get: (_, k) => globalThis.__HOLDS?.[k] });",
+  // (the switch's frozen list, made for its date: lib/escrowfrozen.ts)
+  "@/content/escrow_store_frozen.json": "export default { from: '2026-12-01', ids: ['Demo.R9'] };",
 };
 registerHooks({
   resolve(specifier, context, next) {
@@ -117,4 +121,21 @@ test("switch on, no world at hand: every step proof from the date is held on boa
   assert.equal(p.points, 0);
   globalThis.__STORE_FROM = undefined;
   assert.equal(await (await import(`../lib/ledger.ts?isolate=${++iso}`)).holdingWorld(), null, "switch off: the database's rows as before");
+});
+
+test("both switches on, the statement holds' D1 read fails: holdingWorld still holds the steps and every mo-* statement (never the database's rows)", async () => {
+  const kv = fakeKV(); globalThis.__KV = kv; globalThis.__STORE_FROM = STORE; globalThis.__STMT_FROM = "2026-12-01";
+  globalThis.__HOLDS = { v: 2, upTo: "2026-12-09", built: "2026-12-09T00:00:00.000Z", known: "mo-5", s: { "mo-5": ["2026-12-02", "r", "k5"] } };
+  globalThis.__D1 = { prepare: () => ({ bind: () => ({}) }), async batch() { throw new Error("D1 down"); } };
+  try {
+    const L = await import(`../lib/ledger.ts?isolate=${++iso}`);
+    await assert.rejects(L.getWorld(async () => []), "the full world is not built from it (nothing published)");
+    const w = await L.holdingWorld();
+    assert.ok(w, "a holding world, not null");
+    const p = (id, at) => ({ problem_id: id, handle: "ann", polarity: "proof", created_at: at, pr_url: "https://github.com/example/demo/pull/9", points: 5 });
+    assert.ok(w.held(p("mo-5", "2026-12-03T00:00:00.000Z")), "a mo-* proof from the date: held");
+    assert.ok(w.held(p("mo-77", "2026-12-03T00:00:00.000Z")), "any mo-* statement: held (fails closed)");
+    assert.ok(w.held(p("Demo.R7.H1", "2026-12-03T00:00:00.000Z")), "a step proof from the store date: held");
+    assert.equal(w.held(p("mo-5", "2026-11-20T00:00:00.000Z")), false, "before the date: as before");
+  } finally { globalThis.__STMT_FROM = undefined; globalThis.__D1 = undefined; globalThis.__STORE_FROM = undefined; }
 });
