@@ -1,0 +1,226 @@
+--- a/tools/merger_loop.sh
++++ b/tools/merger_loop.sh
+@@ -1524,6 +1524,16 @@
+   find "$ROOT/batchhold" -maxdepth 1 -type f -mmin +2880 -delete 2>/dev/null || :
+   return 0
+ }
++# free_run_markers <run>: the done and no-artifact markers of a held row's run that no worker can still own (both requeues)
++free_run_markers() {
++  local dm db
++  for dm in "$ROOT/done/$1".*; do
++    [[ -f $dm ]] || continue; db=${dm##*/}
++    [[ -n $(find "$dm" -mmin +30 2>/dev/null) && ! -e ${ORDER_ROWS:-$ROOT/review-rows}/$db && ! -e $ROOT/writer-turns/$db ]] || continue
++    rm -f -- "$dm" "$ROOT/noart/$db"
++  done
++  return 0
++}
+ # batch_hold_requeue: the run ids of rows held for an older batch whose wait has ended (its time passed, or the longest
+ # wait since the first hold), once per OMA_BATCH_YIELD_RECHECK_MAX (batchhold/<head>.q, a mark that expires), printed for
+ # the watched runs (watch.txt): the cap ends a hold by itself, not the 3-hour scan or the census (O1). A wait already
+@@ -1531,7 +1541,7 @@
+ # shadow): each row still waiting is asked again once, its wait ended.
+ batch_hold_requeue() {
+   [[ -d "$ROOT/batchhold" ]] || return 0
+-  local f p n until first run now m=${OMA_BATCH_YIELD_RECHECK_MAX:-3600} lim
++  local f p n until first run now sent=0 m=${OMA_BATCH_YIELD_RECHECK_MAX:-3600} lim
+   if ! batch_yield_on "$ROOT/base/.github/merger-batch-yield"; then
+     # (switched off, or to shadow: every row still waiting is asked again once now, its wait ended, so none waits for
+     # the census past the check-proof scan's 3 hours)
+@@ -1540,9 +1550,10 @@
+       [[ ${f##*/} =~ ^[0-9a-f]{40}$ && -f $f ]] || continue
+       read -r p n until first run _ < "$f" 2>/dev/null || continue
+       [[ $until =~ ^[1-9][0-9]{9}$ && $first =~ ^[1-9][0-9]{9}$ ]] || continue
++      (( sent < 20 )) || break   # (the others at the next pass: their wait is not ended yet)
+       printf '%s %s 0 %s %s\n' "$p" "$n" "$first" "${run:--}" > "$f.tmp" && mv -f "$f.tmp" "$f" || { rm -f "$f.tmp"; continue; }
+       [[ $run =~ ^[1-9][0-9]{0,15}$ ]] || continue
+-      echo "$run"; echo "$(date -u +%H:%M:%S) #$p run $run: batch yield off, its wait ended, asked again" >> "$ROOT/vlog.txt"
++      sent=$(( sent + 1 )); echo "$run"; echo "$(date -u +%H:%M:%S) #$p run $run: batch yield off, its wait ended, asked again" >> "$ROOT/vlog.txt"
+     done
+     return 0
+   fi
+@@ -1555,7 +1566,9 @@
+     read -r p n until first run _ < "$f" 2>/dev/null || continue
+     [[ $run =~ ^[1-9][0-9]{0,15}$ && $until =~ ^[1-9][0-9]{9}$ && $first =~ ^[1-9][0-9]{9}$ ]] || continue
+     if (( now >= until || now >= first + lim )); then
+-      echo "$run"; : > "$f.q"
++      (( sent < 20 )) || break
++      if [[ -e $f.q ]]; then free_run_markers "$run"; fi
++      echo "$run"; : > "$f.q"; sent=$(( sent + 1 ))
+       echo "$(date -u +%H:%M:%S) #$p run $run: wait for an older batch ended, asked again" >> "$ROOT/vlog.txt"
+     fi
+   done
+@@ -1642,14 +1655,7 @@
+       # (a mark that expired: the last ask came to nothing, e.g. its artifact was unreadable three times: free its row)
+       # (only a marker no worker can still own: over 30 minutes old, past a worker's 1200 s limit, and its row neither saved
+       # for a review nor holding a file turn; review, 26 Dec)
+-      if [[ -e $f.q ]]; then
+-        local dm db
+-        for dm in "$ROOT/done/$run".*; do
+-          [[ -f $dm ]] || continue; db=${dm##*/}
+-          [[ -n $(find "$dm" -mmin +30 2>/dev/null) && ! -e ${ORDER_ROWS:-$ROOT/review-rows}/$db && ! -e $ROOT/writer-turns/$db ]] || continue
+-          rm -f -- "$dm" "$ROOT/noart/$db"
+-        done
+-      fi
++      if [[ -e $f.q ]]; then free_run_markers "$run"; fi
+       echo "$run"; : > "$f.q"; sent=$(( sent + 1 ))
+       echo "$(date -u +%H:%M:%S) #$p run $run: step's wait ended, asked again" >> "$ROOT/vlog.txt"
+     fi
+@@ -1749,6 +1755,7 @@
+      [[ $SHP =~ ^[1-9][0-9]{0,11}$ && $SHN =~ ^[0-9]{1,4}$ && $SHT =~ ^[1-9][0-9]{9}$ && $SHF =~ ^[1-9][0-9]{9}$ ]] &&
+      (( $(date -u +%s) < SHT && $(date -u +%s) < SHF + $(batch_yield_max_s "$ROOT/base/.github/merger-batch-yield") )); then
+     echo "$(date -u +%H:%M:%S) #$SHP run $ID.$ATT: held for an older open batch (hold $SHN), asked again in $(( SHT - $(date -u +%s) ))s, no verdict yet" >> "$ROOT/vlog.txt"
++    [[ $MODE != batch ]] || ORDER_RETRY=1   # (no run id to ask again: its saved row brings it back)
+     keep_tracked_credit_intent
+     rm -f "$ROOT/done/$ID.$ATT"; return 0
+   fi
+@@ -1972,7 +1979,7 @@
+       echo "$(date -u +%H:%M:%S) #$PR run $ID.$ATT: $OUTCOME" >> "$ROOT/vlog.txt"
+       if declare -F flaghold_note >/dev/null; then flaghold_note "$ROOT" "$PR" "$SHA" "$FLAGGED_ID" || true; fi
+     fi
+-    [[ $MODE != batch || ! -e "$ROOT/stephold/$SHA" ]] || ORDER_RETRY=1
++    [[ $MODE != batch || ( ! -e "$ROOT/stephold/$SHA" && ! -e "$ROOT/batchhold/$SHA" ) ]] || ORDER_RETRY=1
+     keep_tracked_credit_intent
+     rm -f "$ROOT/done/$ID.$ATT"; return 0
+   fi
+--- a/tools/verdict_one.sh
++++ b/tools/verdict_one.sh
+@@ -1062,7 +1062,7 @@
+                 break
+             except OSError:
+                 busy += 1
+-                if busy > 3 and newest() and newest("map-"):   # (another slot is reading new ones: these will do)
++                if busy > 3 and newest() and (newest("map-") or os.environ.get("BATCH_ONLY") == "1" and newest("smap-")):   # (another slot is reading new ones: these will do)
+                     break
+                 time.sleep(1)
+         else:
+@@ -1575,7 +1575,7 @@
+ }
+ step_own_parent() {  # prints "open <n>" or "landed <n>": the author's own pull request bringing $PREREQ, opened first;
+   # 1: there is none (or an odd answer); 2: not known, a read failed
+-  local author created parent r history n first cands num at unread=0
++  local author created parent r history n first landed cands num at unread=0
+   [[ $PID =~ ^(.+\.R[0-9]{1,2})\.H[1-4]$ ]] || return 1
+   parent=${BASH_REMATCH[1]}
+   PREREQ=$(prerequisite_of)
+@@ -1585,9 +1585,9 @@
+   # (main's history of the reduction, read here: prerequisite_reached wants merged_at, which a merger's push leaves
+   # empty for a while, review 26 Dec)
+   history=$(timeout 20 gh api "repos/$REPO/commits?sha=main&path=$PREREQ&per_page=100" \
+-    --jq 'if type == "array" then "\(length) \(if length > 0 then last.sha else "-" end)" else empty end' 2>/dev/null) || return 2
++    --jq 'if type == "array" then "\(length) \(if length > 0 then "\(last.sha) \(last.commit.committer.date // "-")" else "- -" end)" else empty end' 2>/dev/null) || return 2
+   [[ $history != *$'\n'* ]] || return 1
+-  read -r n first <<< "$history"
++  read -r n first landed <<< "$history"
+   [[ $n =~ ^(0|[1-9][0-9]?)$ ]] || return 1  # (a full page cannot establish the oldest commit)
+   if (( n == 0 )); then
+     # (the author's open pull requests naming the parent in their title, search API, each one checked: opened no later
+@@ -1615,7 +1615,13 @@
+           ([$m[] | select(.merged_at != null)] | if length > 0 then . else [$m[] | select(.state == "open")] end) |
+           if $n < 100 and length == 1 then .[0] | "\(.number) \(.user.login // "-") \(.created_at)" else empty end end' 2>/dev/null) || return 2
+   # (the file is on main but GitHub lists no pull request for its commit until it has marked it merged: not an answer)
+-  [[ $r != none ]] || return 2
++  # (an hour after the landing none will come: the site's and the batch jobs' own commits have no pull request)
++  if [[ $r == none ]]; then
++    # (GNU date reads "-" or "" as today's midnight: only a real time counts)
++    [[ $landed =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] && at=$(date -u -d "$landed" +%s 2>/dev/null) &&
++      (( $(date -u +%s) - at > 3600 )) && return 1
++    return 2
++  fi
+   read -r num n at <<< "$r"
+   [[ $num =~ ^[1-9][0-9]{0,8}$ && ${n,,} == "${author,,}" && $at =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || return 1
+   [[ $at > $created ]] && return 1
+@@ -1645,6 +1651,7 @@
+       echo "step wait: \`$PREREQ\` landed from the author's own #$num; check-proof run $RUN_ID asked again, no verdict on this attempt"
+       exit 0
+     fi
++    printf '%s\n' "$PREREQ" > stepwait.unread   # (kept and asked again on its time: tools/merger_loop.sh step_hold_save)
+     touch order_hold.flag
+     echo "held: step waits for its check again ($PREREQ landed from #$num; the re-run was refused)"
+     exit 0
+--- a/tests/test_merger_step_wait.sh
++++ b/tests/test_merger_step_wait.sh
+@@ -84,6 +84,14 @@
+ r=$(run at 1 own); check "-z \"$r\"" "two open, none merged: not known which, no wait"
+ echo '[]' > "$T/pulls.json.keep"; cp "$T/pulls.json" "$T/pulls.json.prev"; echo '[]' > "$T/pulls.json"; r=$(run at 1 rc); cp "$T/pulls.json.prev" "$T/pulls.json"
+ check "\"$r\" == rc=2" "the file on main, no pull request listed for its commit yet (before merged_at is set): not known (2) (review v5, 1)"
++B=$(printf 'b%.0s' {1..40}); C=$(printf 'c%.0s' {1..40}); cp "$T/history.json" "$T/history.json.prev"; cp "$T/pulls.json" "$T/pulls.json.prev"; echo '[]' > "$T/pulls.json"
++echo '[{"sha": "'$B'"}, {"sha": "'$C'", "commit": {"committer": {"date": "'$(date -u -d '-10 minutes' +%Y-%m-%dT%H:%M:%SZ)'"}}}]' > "$T/history.json"
++r=$(run at 1 rc); check "\"$r\" == rc=2" "no pull request for a commit landed 10 minutes ago: not known yet (2) (B2)"
++echo '[{"sha": "'$B'"}, {"sha": "'$C'", "commit": {"committer": {"date": "'$(date -u -d '-2 hours' +%Y-%m-%dT%H:%M:%SZ)'"}}}]' > "$T/history.json"
++r=$(run at 1 rc); check "\"$r\" == rc=1" "no pull request for a commit landed 2 hours ago (a [site] or [batch] commit): none (1) (B2)"
++echo '[{"sha": "'$B'"}, {"sha": "'$C'", "commit": {"committer": {}}}]' > "$T/history.json"
++r=$(run at 1 rc); check "\"$r\" == rc=2" "no pull request, the commit's time unreadable: not known (2), never none (B2)"
++cp "$T/history.json.prev" "$T/history.json"; cp "$T/pulls.json.prev" "$T/pulls.json"
+ touch "$T/fail.history"; r=$(run at 1 rc); check "\"$r\" == rc=2" "main's history of the file unreadable: not known (2)"; rm -f "$T/fail.history"
+ touch "$T/fail.pulls"; r=$(run at 1 rc); check "\"$r\" == rc=2" "the commit's pull requests unreadable: not known (2)"; rm -f "$T/fail.pulls"
+ echo '[{"number": 91, "merged_at": "2026-12-26T11:00:00Z", "base": {"ref": "dev"}, "user": {"login": "alice"}, "created_at": "2026-12-26T09:30:00Z"}]' > "$T/pulls.json"
+@@ -105,7 +113,8 @@
+ : > "$T/calls"; r=$(run at 3 wait)
+ check "\"$r\" == returned && ! -e $T/w/order_hold.flag" "third attempt: no more re-runs, filed early as before"
+ touch "$T/fail.rerun"; r=$(run at 1 wait)
+-check "-e $T/w/order_hold.flag && \"$r\" == *'re-run was refused'* && ! -e $T/w/stepwait.path" "a refused re-run: held, asked again later (no wait for a file already on main)"; rm -f "$T/fail.rerun"
++check "-e $T/w/order_hold.flag && \"$r\" == *'re-run was refused'* && ! -e $T/w/stepwait.path" "a refused re-run: held, asked again later (no wait for a file already on main)"
++check "\"\$(cat $T/w/stepwait.unread 2>/dev/null)\" == reductions/erdos-1.R2.lean" "a refused re-run: the path noted (stepwait.unread), so the merger keeps the record and asks again (B1)"; rm -f "$T/fail.rerun"
+ # a read that fails: held (no comment), within its bound; at the merge turn, no verdict
+ r=$(run absent 1 unread)
+ check "-e $T/w/order_hold.flag && \"\$(cat $T/w/stepwait.unread)\" == reductions/erdos-1.R2.lean && ! -e $T/w/comment" "a failed read: held, the path noted (stepwait.unread), no comment"
+@@ -191,7 +200,7 @@
+ echo off > "$T/sw"; step_wait_switch_on "$T/sw"; check "$? != 0" "merger switch: off"
+ echo drain > "$T/sw"; step_wait_switch_on "$T/sw"; check "$? == 0" "merger switch: drain keeps the waits"
+ # step_hold_requeue: the merger asks a held row again itself once its wait ends (past the check-proof scan's 3 hours)
+-eval "$(sed -n '/^step_hold_requeue() {/,/^}/p' "$here/tools/merger_loop.sh")"
++eval "$(sed -n '/^step_hold_requeue() {/,/^}/p; /^free_run_markers() {/,/^}/p' "$here/tools/merger_loop.sh")"
+ mkdir -p "$ROOT/base/.github"; echo own > "$ROOT/base/.github/merger-step-wait"; git -C "$ROOT/base" init -q 2>/dev/null
+ H1=$(printf '1%.0s' {1..40}); H2=$(printf '2%.0s' {1..40}); rm -f "$ROOT"/stephold/*
+ echo "500 reductions/erdos-1.R2.lean $(( $(date -u +%s) - 10 )) 1700000000 4242" > "$ROOT/stephold/$H1"
+--- a/tests/test_merger_batch_yield.sh
++++ b/tests/test_merger_batch_yield.sh
+@@ -128,7 +128,7 @@
+ r=$(hold "on 5" "$(( NOW - 3700 ))"); check "\"${r%% *}\" == 1" "a longest wait out of range (5): the default 360 minutes"
+ r=$(hold "off" ""); check "\"$r\" == '0 went on'" "off: nothing asked"
+ # --- merger_loop.sh batch_hold_save / batch_yield_on
+-eval "$(sed -n '/^batch_yield_max_s() {/,/^}/p; /^batch_hold_save() {/,/^}/p; /^batch_hold_requeue() {/,/^}/p; /^batch_yield_on() /p' "$here/tools/merger_loop.sh")"
++eval "$(sed -n '/^batch_yield_max_s() {/,/^}/p; /^batch_hold_save() {/,/^}/p; /^batch_hold_requeue() {/,/^}/p; /^free_run_markers() {/,/^}/p; /^batch_yield_on() /p' "$here/tools/merger_loop.sh")"
+ ROOT=$T/root; W=$T/w; mkdir -p "$ROOT" "$W"
+ touch "$W/order_hold.flag"; echo 'held: older batch #4242 of another author has proofs/x.lean (filing order)' > "$W/log.txt"
+ batch_hold_save 7 abc "$W"; now=$(date -u +%s); read -r p n t f1 _ < "$ROOT/batchhold/abc" 2>/dev/null || p=""
+@@ -175,6 +175,39 @@
+ r=$(batch_hold_requeue); check "-z \"$r\"" "requeue: switched off: once only"
+ echo shadow > "$ROOT/base/.github/merger-batch-yield"; r=$(batch_hold_requeue); check "-z \"$r\"" "requeue: shadow, nothing more"
+ grep -q 'batch_hold_requeue >> watch.txt' "$here/tools/merger_loop.sh"; check "$? == 0" "requeue: the runs go to the watched runs"
++# B4: at most 20 asked again a pass, on and switched off; a mark that expired frees its old markers
++rm -rf "$ROOT/batchhold" "$ROOT/done" "$ROOT/noart" "$ROOT/review-rows"; mkdir -p "$ROOT/batchhold" "$ROOT/done" "$ROOT/noart" "$ROOT/review-rows"
++echo "on 60" > "$ROOT/base/.github/merger-batch-yield"; now=$(date -u +%s)
++for i in $(seq 1 25); do echo "$(( 100 + i )) 1 $(( now - 5 )) $(( now - 700 )) $(( 7000 + i ))" > "$ROOT/batchhold/$(printf '%040x' "$i")"; done
++r=$(batch_hold_requeue | wc -l); check "$r == 20" "requeue: at most 20 asked again a pass (B4)"
++r=$(batch_hold_requeue | wc -l); check "$r == 5" "requeue: the rest at the next pass (B4)"
++touch -d '-40 minutes' "$ROOT/done/7001.1" "$ROOT/done/7002.1"; : > "$ROOT/noart/7001.1"; : > "$ROOT/done/7003.1"; : > "$ROOT/review-rows/7002.1"
++for k in 1 2 3; do touch -d '-2 hours' "$ROOT/batchhold/$(printf '%040x' $k).q"; done
++r=$(batch_hold_requeue | sort | tr '\n' ' '); check "\"$r\" == '7001 7002 7003 ' && ! -e $ROOT/done/7001.1 && ! -e $ROOT/noart/7001.1" "requeue: a mark that expired (the ask came to nothing): its old done and no-artifact markers freed, asked again (B4)"
++check "-e $ROOT/done/7002.1 && -e $ROOT/done/7003.1" "requeue: a done marker a worker may still own (row saved for a review, or under 30 minutes old): kept (B4)"
++echo off > "$ROOT/base/.github/merger-batch-yield"; rm -f "$ROOT"/batchhold/*.q
++for i in $(seq 1 25); do echo "$(( 100 + i )) 1 $(( now + 900 )) $(( now - 700 )) $(( 7000 + i ))" > "$ROOT/batchhold/$(printf '%040x' "$i")"; done
++r=$(batch_hold_requeue | wc -l); check "$r == 20" "requeue: switched off: at most 20 a pass (B4)"
++r=$(batch_hold_requeue | wc -l); check "$r == 5" "requeue: switched off: the rest at the next pass, each once (B4)"
++r=$(batch_hold_requeue | wc -l); check "$r == 0" "requeue: switched off: then nothing (B4)"
++rm -rf "$ROOT/batchhold" "$ROOT/done" "$ROOT/noart" "$ROOT/review-rows"; mkdir -p "$ROOT/batchhold"
++# B3: verdict() skips a held row; a batch checker's row (no run id) is brought back by its saved row (ORDER_RETRY)
++blk=$(awk '/^  local SHF$/{p=1} p{print} p&&/^  fi$/{exit}' "$here/tools/merger_loop.sh")
++[[ -n $blk ]] || { echo "FAIL: verdict()'s batch-yield skip not found"; fail=1; }
++vskip() {  # $1 MODE: prints "<skipped 0/1> <ORDER_RETRY>"
++  local SHA ID=b9 ATT=1 MODE=$1 ORDER_RETRY=0 rc=0
++  SHA=$(printf 'f%.0s' {1..40}); mkdir -p "$ROOT/batchhold" "$ROOT/done"; : > "$ROOT/done/$ID.$ATT"
++  printf '7 1 %s %s 4242\n' "$(( $(date -u +%s) + 600 ))" "$(( $(date -u +%s) - 60 ))" > "$ROOT/batchhold/$SHA"
++  keep_tracked_credit_intent() { :; }
++  vf() { eval "$blk"; return 9; }
++  vf || rc=$?
++  echo "$([[ $rc == 0 && ! -e $ROOT/done/$ID.$ATT ]] && echo 1 || echo 0) $ORDER_RETRY"; rm -f "$ROOT/batchhold/$SHA"
++}
++echo "on 60" > "$ROOT/base/.github/merger-batch-yield"
++r=$(vskip batch); check "\"$r\" == '1 1'" "verdict(): a held batch checker's row is skipped and brought back by its saved row (ORDER_RETRY, B3)"
++r=$(vskip new); check "\"$r\" == '1 0'" "verdict(): a held check-proof row is skipped, asked again by its run id (B3)"
++grep -qF '[[ $MODE != batch || ( ! -e "$ROOT/stephold/$SHA" && ! -e "$ROOT/batchhold/$SHA" ) ]] || ORDER_RETRY=1' "$here/tools/merger_loop.sh"
++check "$? == 0" "verdict(): a batch row held by verdict_one.sh for an older batch keeps its saved row (B3)"
+ grep -q 'read -r SHP SHN SHT SHF _ < "$ROOT/batchhold/$SHA"' "$here/tools/merger_loop.sh"; check "$? == 0" "verdict(): the 5-field line, the first hold alone in SHF"
+ grep -qF '${BR:--} =~ ^([1-9][0-9]{0,15}|-)$' "$here/tools/merger_loop.sh"; check "$? == 0" "state_load: 4 or 5 fields"
+ grep -q '.v == 2 and (.at | type == "number")' "$here/tools/merger_loop.sh"; check "$? == 0" "state_load: seen file of version 2 only"
