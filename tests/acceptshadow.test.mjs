@@ -2222,3 +2222,19 @@ test("requeue uses the reservation path primary key and never makes attempts neg
   assert.match(plan, /SEARCH sub_path_reserve USING PRIMARY KEY \(path=\?\)/);
   assert.match(plan, /SEARCH a USING INTEGER PRIMARY KEY/);
 });
+
+test("the credited_at backfill keeps a parked at-acceptance credit as credited, as a pending one (r6 review P2)", async () => {
+  const db = new DatabaseSync(":memory:");
+  await new D1SubmitStore(d1(db)).init(); for (const q of [...ACCEPT_SCHEMA, ...ACCEPT_HZ_ALTERS]) db.exec(q);   // (a database from before credited_at)
+  const acc = db.prepare(`INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state)
+    VALUES (?, ?, 'h', '2026-12-18T10:00:00.000Z', '2026-12-18T10:00:00.000Z', 1, 1, ?)`);
+  const que = db.prepare("INSERT INTO sub_queue (seq, submission, state, credit, landed_at, updated_at) VALUES (?, 'sub1', 'accepted', ?, ?, '2026-12-18T10:00:00.000Z')");
+  for (const [seq, state, credit] of [[1, "pending", "owed"], [2, "parked", "owed"], [3, "parked", null]]) {
+    acc.run(seq, `proofs/p${seq}.lean`, state);
+    que.run(seq, credit, credit ? "2026-12-18T10:00:01.000Z" : null);
+  }
+  resetAcceptSchema();
+  await ensureAcceptSchema(d1(db));
+  const got = db.prepare("SELECT seq, credited_at FROM sub_accept ORDER BY seq").all().map((r) => [r.seq, r.credited_at]);
+  assert.deepEqual(got, [[1, "2026-12-18T10:00:01.000Z"], [2, "2026-12-18T10:00:01.000Z"], [3, null]]);
+});

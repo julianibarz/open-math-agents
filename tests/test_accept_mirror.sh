@@ -1448,6 +1448,25 @@ EOF_GIT
   jq -es 'length == 1 and .[0].seqs == [20] and (.[0].reason | startswith("already_proved:"))' "$MOCK_SITE/mirror_requeued.log" >/dev/null ||
     fail "final-off provisional (c): provisional seq 20 must requeue, not mirror: $(cat "$MOCK_SITE/mirror_requeued.log" 2>/dev/null)"
 
+  # (c2) A Worker that sends no creditFinal at all (one that predates final credit, or a rollback) is one without
+  # final credit, as main: a row without credited whose bytes are already on main is reported already mirrored,
+  # never requeued.
+  setup
+  touch "$MOCK_SITE/mirror_credit_final_absent"
+  printf 'legacy row, no creditFinal from the site\n' > "$fx/seed/proofs/absent_cf.lean"
+  git -C "$fx/seed" add -A && git -C "$fx/seed" commit -qm "external landing, site without creditFinal"
+  git -C "$fx/seed" push -q "file://$fx/origin.git" main
+  before=$(omain)
+  ENV0=$before row 23 proofs/absent_cf.lean $'legacy row, no creditFinal from the site\n' . 'del(.credited)'
+  publish
+  run
+  [[ $RC == 0 && $(omain) == "$before" ]] ||
+    fail "no creditFinal (c2): unexpected exit or commit ($RC): $(tail -6 "$fx/err")"
+  jq -es 'length == 1 and .[0].seqs == [23] and .[0].already == true' "$MOCK_SITE/mirrored.log" >/dev/null ||
+    fail "no creditFinal (c2): expected seq 23 reported already mirrored: $(cat "$MOCK_SITE/mirrored.log" 2>/dev/null)"
+  [[ ! -s $MOCK_SITE/mirror_requeued.log ]] ||
+    fail "no creditFinal (c2): nothing may be requeued: $(cat "$MOCK_SITE/mirror_requeued.log")"
+
   # (d) Blocker 2a: Pass-2 on previously skipped mirror_conflict / mirror_conflict_pr_merged non-provisional rows
   # must still hold them pending (never requeue) even after a watched basis file changes, a shorter proof lands,
   # and the receipts expire before Pass 2.
