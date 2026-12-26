@@ -2,7 +2,7 @@ import "server-only";
 import { env } from "cloudflare:workers";
 import { deskAside, deskOnline, deskRpc } from "@/lib/db";
 import { acceptCreditAtAcceptance } from "@/lib/acceptenv";
-import { CREDITED_ACCEPT_SQL, CREDITED_PAGE, CREDITED_SQL, CREDITED_MIRROR_SQL, mergeCredited, mailConfig, mailer, sha256Hex, TOKEN, type Credited, type Db, type MailConfig, type Message, type Outgoing, type RefusedItem, type RefusedReport, type RemoveResult, type RunReport, type SaveResult, type ShorterReport, type WaitReport, type Who } from "@/lib/mailcore";
+import { CREDITED_ACCEPT_SQL, CREDITED_LATCH_SQL, CREDITED_PAGE, CREDITED_SQL, CREDITED_MIRROR_SQL, mergeCredited, mailConfig, mailer, sha256Hex, TOKEN, type Credited, type Db, type MailConfig, type Message, type Outgoing, type RefusedItem, type RefusedReport, type RemoveResult, type RunReport, type SaveResult, type ShorterReport, type WaitReport, type Who } from "@/lib/mailcore";
 import type { Late } from "@/lib/latecore";
 
 /**
@@ -137,12 +137,19 @@ async function siteCredited(handle: string, since: string, cursor: string): Prom
   let at = iso(cursor), seq = 0, sql = acceptCreditAtAcceptance() ? CREDITED_ACCEPT_SQL : CREDITED_MIRROR_SQL;
   for (let i = 0; i < PAGES; i++) {
     const read = () => bound().SUBMISSIONS!.prepare(sql).bind(handle, received, iso(since), at, seq).all<Row>();
-    let results: Row[];
+    let results: Row[] = [];
     try { ({ results } = await read()); }
     catch (e) {
-      if (!/no such table: (?:main\.)?sub_accept\b/i.test(String(e))) throw e;
-      sql = CREDITED_SQL; // optional/off schema: ordinary landed proofs only; no schema creation or switch change
-      ({ results } = await read());
+      let err: unknown = e;
+      if (sql === CREDITED_MIRROR_SQL && /no such column: (?:a\.)?credited_at\b/i.test(String(e))) {
+        sql = CREDITED_LATCH_SQL; // (an accept table from before credited_at: the mirror latch alone)
+        try { ({ results } = await read()); err = null; } catch (e2) { err = e2; }
+      }
+      if (err) {
+        if (!/no such table: (?:main\.)?sub_accept\b/i.test(String(err))) throw err;
+        sql = CREDITED_SQL; // optional/off schema: ordinary landed proofs only; no schema creation or switch change
+        ({ results } = await read());
+      }
     }
     for (const r of results) items.push({ seq: Number(r.seq), path: r.path, on_main: Number(r.on_main) === 1, at: r.at });
     if (results.length < CREDITED_PAGE) return { items, more: false };

@@ -68,7 +68,7 @@ const { d1CreditBatch, DESK_D1_SCHEMA } = await import("../lib/deskd1.ts");
 const { applyProfileSlice } = await import("../lib/ledgercore.ts");
 const { takenView } = await import("../lib/taken-core.ts");
 const { acceptedMessage, CREDITED_ACCEPT_SQL, CREDITED_MIRROR_SQL } = await import("../lib/mailcore.ts");
-const { HOURS_ACCEPT_SQL, HOURS_MIRROR_SQL, MINE_ACCEPT_SQL, MINE_MIRROR_SQL, siteMine } = await import("../lib/work.ts");
+const { HOURS_ACCEPT_SQL, HOURS_MIRROR_SQL, HOURS_SQL, MINE_ACCEPT_SQL, MINE_MIRROR_SQL, siteMine } = await import("../lib/work.ts");
 const verdictRoute = await import("../app/api/verdict/route.ts");
 const queueRoute = await import("../app/api/queue/route.ts");
 const receiptRoute = await import("../app/r/[seq]/route.ts");
@@ -579,10 +579,11 @@ test("FINAL-off mail and work queries include unmirrored at-acceptance credits a
   f.db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (2, 'sub1', 'accepted', ?)").run(ACCEPTED);
   f.db.prepare(`INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state)
     VALUES (2, 'proofs/prov.lean', ?, ?, ?, 1, 1, 'pending')`).run("9".repeat(64), ACCEPTED, ACCEPTED);
-  // Mail query: CREDITED_ACCEPT_SQL includes seq 1 (on_main=0) and excludes provisional seq 2; CREDITED_MIRROR_SQL holds both.
+  // Mail query: CREDITED_ACCEPT_SQL includes seq 1 (on_main=0) and excludes provisional seq 2.
   const mailArgs = ["alice", "2026-10-01T00:00:00.000Z", RECEIVED, RECEIVED, 0];
   assert.deepEqual(f.db.prepare(CREDITED_ACCEPT_SQL).all(...mailArgs).map(r => [r.seq, r.on_main]), [[1, 0]]);
-  assert.deepEqual(f.db.prepare(CREDITED_MIRROR_SQL).all(...mailArgs).map(r => r.seq), []);
+  // (the mirror query reads the ledger's rule: seq 1, credited at acceptance, stays told and not on main; seq 2 waits)
+  assert.deepEqual(f.db.prepare(CREDITED_MIRROR_SQL).all(...mailArgs).map(r => [r.seq, r.on_main]), [[1, 0]]);
   const baseMsg = acceptedMessage({base:"https://site.test", handle:"alice", total:1, items:[{id:"a", onMain:false}], token:"t"});
   assert.match(baseMsg.text, /is credited to @alice\. It will be copied to the public repository later\./, "FINAL off: main's wording");
   assert.match(baseMsg.text, /They can be zero/);
@@ -596,8 +597,44 @@ test("FINAL-off mail and work queries include unmirrored at-acceptance credits a
   assert.deepEqual(mineAcc.waiting.map(x => [x.seq, x.mirrorPending]), [[2, true]]);
   assert.deepEqual(f.db.prepare(HOURS_ACCEPT_SQL).all(RECEIVED).map(r => [r.k, r.n]), [["l", 1]]);
   const mineMir = siteMine(f.db.prepare(MINE_MIRROR_SQL).all("alice"));
-  assert.deepEqual([mineMir.counts.landed, mineMir.counts.waiting], [0, 2]);
-  assert.deepEqual(f.db.prepare(HOURS_MIRROR_SQL).all(RECEIVED), []);
+  assert.deepEqual([mineMir.counts.landed, mineMir.counts.waiting], [1, 1]);
+  assert.deepEqual(f.db.prepare(HOURS_MIRROR_SQL).all(RECEIVED).map(r => [r.k, r.n]), [["l", 1]]);
+});
+
+test("turning FINAL on after a CREDIT-only period lowers no merged count, hour, waiting line or mail (switch order)", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[4], true); // CREDIT=1, FINAL=0
+  await f.accept();
+  await pay(ENV); // seq 1: credited at acceptance, mirror pending
+  assert.notEqual(f.db.prepare("SELECT credited_at FROM sub_accept WHERE seq = 1").get().credited_at, null);
+  // seq 2: a row left provisional (credited_at NULL, no landing time): it waits in every mode
+  f.db.prepare("INSERT INTO sub_receipts VALUES (2, ?, 'alice', 'proofs/prov.lean', ?, ?, 'sub1', 'd', 'p', 'h')")
+    .run(RECEIVED, "f".repeat(40), "9".repeat(64));
+  f.db.prepare("INSERT INTO sub_queue (seq, submission, state, updated_at) VALUES (2, 'sub1', 'accepted', ?)").run(ACCEPTED);
+  f.db.prepare(`INSERT INTO sub_accept (seq, path, sha256, accepted_at, updated_at, would_credit, would_credit_sans_ledger, mirror_state)
+    VALUES (2, 'proofs/prov.lean', ?, ?, ?, 1, 1, 'pending')`).run("9".repeat(64), ACCEPTED, ACCEPTED);
+  const mailArgs = ["alice", "2026-10-01T00:00:00.000Z", RECEIVED, RECEIVED, 0];
+  // (the waiting line: components/WorkView.tsx ownSite, waiting less those checked and waiting for the mirror)
+  const view = (mine, hours, mail) => {
+    const m = siteMine(f.db.prepare(mine).all("alice"));
+    return {landed:m.landed.map(x => [x.seq, x.credit]), merged:m.counts.landed, waiting:m.counts.waiting,
+      line:[m.counts.waiting - m.waiting.filter(x => x.mirrorPending).length, m.counts.owed, m.counts.held],
+      pending:m.waiting.map(x => [x.seq, x.mirrorPending === true]),
+      hours:f.db.prepare(hours).all(RECEIVED).map(r => [r.k, r.n]),
+      mail:f.db.prepare(mail).all(...mailArgs).map(r => [r.seq, r.on_main])};
+  };
+  assert.equal(acceptCreditAtAcceptance(), true);
+  const before = view(MINE_ACCEPT_SQL, HOURS_ACCEPT_SQL, CREDITED_ACCEPT_SQL);
+  assert.deepEqual(before, {landed:[[1, "ok"]], merged:1, waiting:1, line:[0, 0, 0], pending:[[2, true]], hours:[["l", 1]], mail:[[1, 0]]});
+  // The next deploy turns FINAL on: the reads switch to the mirror queries, and nothing shown drops.
+  globalThis.__creditEnv = {...globalThis.__creditEnv, OMA_ACCEPT_CREDIT_FINAL:"1"};
+  assert.equal(acceptCreditFinal(), true);
+  assert.deepEqual(view(MINE_MIRROR_SQL, HOURS_MIRROR_SQL, CREDITED_MIRROR_SQL), before);
+  // Once mirrored: still merged, now on main; the provisional row still waits.
+  f.db.prepare("UPDATE sub_accept SET mirror_state = 'done', mirror_sha = ? WHERE seq = 1").run("c".repeat(40));
+  assert.deepEqual(view(MINE_MIRROR_SQL, HOURS_MIRROR_SQL, CREDITED_MIRROR_SQL), {...before, mail:[[1, 1]]});
+  // FINAL off reads as before this change (main's queries, untouched).
+  assert.equal(HOURS_ACCEPT_SQL, HOURS_SQL);
 });
 
 test("owed() reports acceptBasis env vs mirror for accepted rows and omits it for landed rows", async t => {

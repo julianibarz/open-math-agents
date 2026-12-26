@@ -871,7 +871,8 @@ test("accepted site files wait without credit until the durable mirror latch (fi
   d.prepare("INSERT INTO sub_accept VALUES (?, ?, ?)").run(600, "pending", null);
   d.prepare("INSERT INTO sub_accept VALUES (?, ?, ?)").run(601, "done", "a".repeat(40));
   d.prepare("INSERT INTO sub_accept VALUES (?, ?, ?)").run(602, "done", null); // incomplete latch is not final
-  const m = W.siteMine(d.prepare(W.MINE_MIRROR_SQL).all("ann"));
+  // (an accept table from before credited_at: the mirror latch alone, as readWork falls back to it below)
+  const m = W.siteMine(d.prepare(W.MINE_LATCH_SQL).all("ann"));
   assert.deepEqual([m.counts.waiting, m.counts.landed, m.counts.held], [4, 4, 2]);
   assert.deepEqual(m.waiting.filter((f) => f.seq >= 600).map((f) => f.seq), [600, 602]);
   assert.equal(m.landed.find((f) => f.seq === 601).credit, "held");
@@ -891,6 +892,9 @@ test("accepted site files wait without credit until the durable mirror latch (fi
   assert.equal(rows.find((r) => r.key === "s601").show, "merged");
   const final = await W.readWork("ann", "mirror-present");
   assert.equal(final.mine.value.counts.landed, 4);
+  // (upgraded: credited_at NULL, nothing credited at acceptance: the ledger's rule reads the same)
+  d.exec("ALTER TABLE sub_accept ADD COLUMN credited_at TEXT");
+  assert.deepEqual(W.siteMine(d.prepare(W.MINE_MIRROR_SQL).all("ann")).counts, m.counts);
   const exported = C.exportOf(final), exportedPending = exported.siteFiles.waiting.find((f) => f.seq === 600);
   assert.deepEqual([exportedPending.why, exportedPending.wait], ["Checked, waiting to land.", "Waiting for the mirror"]);
   assert.match(C.exportCsv(exported), /"Checked, waiting to land"/);

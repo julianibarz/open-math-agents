@@ -318,6 +318,8 @@ class H(BaseHTTPRequestHandler):
             lim = max(1, int(b.get("limit") or 100))
             out, more, blocked = [], len(rows) > lim, None
             credit_final = not os.path.exists(os.path.join(D, "mirror_credit_final_off"))
+            # (a Worker that predates final credit, or a rollback: no creditFinal and no credited at all)
+            absent = os.path.exists(os.path.join(D, "mirror_credit_final_absent"))
             for r in rows[:lim]:
                 if isinstance(r, dict) and (r["seq"] in unreadable or r.get("unreadable") is True):
                     more = True
@@ -326,8 +328,9 @@ class H(BaseHTTPRequestHandler):
                     why = r.get("unreadable_reason", read("unreadable_reason", "").strip() or "missing")
                     if why != "none": blocked["reason"] = why
                     break
-                out.append({**r, "credited": not credit_final} if isinstance(r, dict) and "credited" not in r else r)
+                out.append({**r, "credited": not credit_final} if isinstance(r, dict) and "credited" not in r and not absent else r)
             resp = {"ok": True, "creditFinal": credit_final, "files": out, "parked": len(parked_set)}
+            if absent: del resp["creditFinal"]
             if more: resp["more"] = True
             if blocked is not None: resp["blocked"] = blocked
             return self.send(200, resp)

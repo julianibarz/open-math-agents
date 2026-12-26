@@ -190,7 +190,13 @@ const db = (): Db => {
 /** The most files listed: the ones waiting first, then the latest. The largest sender of 23 Dec 2026 had 10,738. */
 export const MINE_ROWS = 20_000;
 /** One statement: this handle's files are walked once. k: "n" how many per state and credit (seq is the count), "f" each file. */
-const mirrorFinal = `EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.mirror_state = 'done' AND a.mirror_sha IS NOT NULL)`;
+const mirrorDone = `EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.mirror_state = 'done' AND a.mirror_sha IS NOT NULL)`;
+/** With final credit on, an accepted row reads as merged by the ledger's own rule (lib/submitstore.ts setCredit, owed):
+ *  mirrored, or credited at acceptance (credited_at, with its landing time) by an earlier CREDIT-only period. So turning
+ *  FINAL on after CREDIT lowers no count; a row left provisional (credited_at NULL) waits for its mirror. An accept table
+ *  from before credited_at reads the mirror latch alone (MINE_LATCH_SQL, HOURS_LATCH_SQL). */
+const mirrorFinal = `(${mirrorDone} OR (q.landed_at IS NOT NULL
+  AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.credited_at IS NOT NULL)))`;
 const mineSql = (final: string) => `WITH mine AS MATERIALIZED (
   SELECT q.seq, CASE WHEN ${withdrawnSql("q.")} THEN 'withdrawn' WHEN q.state = 'accepted' AND ${final} THEN 'landed' ELSE q.state END AS state,
     q.credit, q.reason, q.landed_at, q.updated_at, s.received_at FROM sub_submissions s
@@ -207,7 +213,7 @@ SELECT 'n' AS k, COUNT(*) AS seq, state, credit, NULL AS reason, NULL AS receive
 UNION ALL SELECT 'f', w.seq, w.state, w.credit, CASE WHEN w.state IN ('landed', 'accepted') THEN NULL ELSE substr(w.reason, 1, 300) END, w.received_at,
   CASE WHEN w.state IN ('landed', 'accepted') THEN w.landed_at WHEN w.state IN ('rejected', 'withdrawn') THEN w.updated_at END, r.path
   FROM (SELECT * FROM mine ORDER BY state NOT IN ('queued', 'claimed'), seq DESC LIMIT ${MINE_ROWS}) w LEFT JOIN sub_receipts r ON r.seq = w.seq`;
-export const MINE_ACCEPT_SQL = mineSql("q.landed_at IS NOT NULL"), MINE_MIRROR_SQL = mineSql(mirrorFinal);
+export const MINE_ACCEPT_SQL = mineSql("q.landed_at IS NOT NULL"), MINE_MIRROR_SQL = mineSql(mirrorFinal), MINE_LATCH_SQL = mineSql(mirrorDone);
 type Row = { k: string; seq: number; state: string; credit: string | null; reason: string | null; received: string | null; decided: string | null; path: string | null };
 
 const CREDITS = ["owed", "held", "withheld", "refused"] as const;
@@ -243,10 +249,12 @@ export function siteMine(rows: Row[]): SiteMine {
   out.landedMinutes = took.sort((a, b) => b[0].localeCompare(a[0])).slice(0, 300).map((x) => x[1]); // (the latest 300)
   return out;
 }
-/** Read the durable latch even when the live switch is off. Only an absent optional table uses the fallback. */
-async function mirrorRead<T>(sql: string, fallback: string, ...args: unknown[]): Promise<T[]> {
+/** Read the durable latch even when the live switch is off. Only an absent optional table uses the fallback; an accept
+ *  table without credited_at (its upgrade not run yet) reads the mirror latch alone (latch). */
+async function mirrorRead<T>(sql: string, fallback: string, latch: string, ...args: unknown[]): Promise<T[]> {
   try { return (await db().prepare(sql).bind(...args).all<T>()).results; }
   catch (e) {
+    if (sql !== latch && /no such column: (?:a\.)?credited_at\b/i.test(String(e))) return mirrorRead<T>(latch, fallback, latch, ...args);
     if (!/no such table: (?:main\.)?sub_accept\b/i.test(String(e))) throw e;
     return (await db().prepare(fallback).bind(...args).all<T>()).results;
   }
@@ -254,7 +262,7 @@ async function mirrorRead<T>(sql: string, fallback: string, ...args: unknown[]):
 async function readMine(handle: string): Promise<SiteMine> {
   const mine = siteMine(acceptCreditAtAcceptance()
     ? (await db().prepare(MINE_ACCEPT_SQL).bind(handle).all<Row>()).results
-    : await mirrorRead<Row>(MINE_MIRROR_SQL, MINE_SQL, handle));
+    : await mirrorRead<Row>(MINE_MIRROR_SQL, MINE_SQL, MINE_LATCH_SQL, handle));
   const free = mine.waiting.filter((f) => !f.busy && !f.mirrorPending);
   if (!withdrawOn() || !free.length) return mine;
   // (those that cannot be withdrawn, and why; unread, the button is there and its answer says the same)
@@ -285,16 +293,17 @@ UNION ALL SELECT 'r', substr(updated_at, 1, 13), COUNT(*) FROM sub_queue WHERE s
 export const HOURS_SQL = `SELECT 'l' AS k, substr(landed_at, 1, 13) AS hour, COUNT(*) AS n FROM sub_queue WHERE state IN ('landed', 'accepted') AND landed_at >= ?1 GROUP BY 2
 UNION ALL SELECT 'r', substr(updated_at, 1, 13), COUNT(*) FROM sub_queue WHERE state = 'rejected' AND updated_at >= ?1 AND (${withdrawnSql()}) IS NOT TRUE GROUP BY 2`;
 /** With final credit off: main's HOURS_SQL (an accepted row counts once landed_at is set, as on main; a row left
- *  provisional has none). With it on: landed, or accepted and latched by the mirror; HOURS_WAIT_SQL where the optional
- *  accept table does not exist (no accepted row counts then). */
-export const HOURS_ACCEPT_SQL = HOURS_SQL, HOURS_MIRROR_SQL = hoursSql(mirrorFinal), HOURS_WAIT_SQL = hoursSql("0");
+ *  provisional has none). With it on: landed, or accepted by the ledger's rule (mirrorFinal: mirrored, or credited at
+ *  acceptance); HOURS_LATCH_SQL for an accept table without credited_at; HOURS_WAIT_SQL where the optional accept table
+ *  does not exist (no accepted row counts then). */
+export const HOURS_ACCEPT_SQL = HOURS_SQL, HOURS_MIRROR_SQL = hoursSql(mirrorFinal), HOURS_LATCH_SQL = hoursSql(mirrorDone), HOURS_WAIT_SQL = hoursSql("0");
 const readHours = () => {
   const accept = acceptCreditAtAcceptance();
   return cachedJSON<SiteHour[]>(accept ? "work-site-hours:v1" : "work-site-hours:final-v1", 600, async () => {
     const now = Date.now(), from = new Date((Math.floor(now / 3600_000) - 24) * 3600_000).toISOString();
     const results = accept
       ? (await db().prepare(HOURS_ACCEPT_SQL).bind(from).all<{ k: string; hour: string; n: number }>()).results
-      : await mirrorRead<{ k: string; hour: string; n: number }>(HOURS_MIRROR_SQL, HOURS_WAIT_SQL, from);
+      : await mirrorRead<{ k: string; hour: string; n: number }>(HOURS_MIRROR_SQL, HOURS_WAIT_SQL, HOURS_LATCH_SQL, from);
     const by = new Map<string, SiteHour>();
     for (const r of results) {
       const h = by.get(r.hour) ?? { hour: r.hour, landed: 0, rejected: 0 };

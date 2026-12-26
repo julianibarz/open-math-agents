@@ -50,6 +50,7 @@ const TIMES = [
   N("No merge is expected."), N("No merge is expected, unless yours is shorter."), N("Waiting for you: push a fix."), N("Waiting for you, if that is something to fix."), N("When someone has read it: no date is set."), N("When that review ends: no date is set."), N("Its check is running."),
   N("When that file is on main."), N("When its check ends."), N("No date is known."), N("The pace could not be read just now."), N("Reload in a few minutes."), N("Up to about 1 hour, or it goes back in line."),
   N("About {a} to {dur}, if GitHub shows no conflict on it."), N("Up to about {dur}, if GitHub shows no conflict on it."), N("About {dur}, if GitHub shows no conflict on it."), N("About {a} to {dur}."), N("Up to about {dur}."), N("About {dur}."),
+  N("Waiting for the mirror."),
 ];
 const WHYS = [
   N("In line for its check, then its merge."), N("Our checking server accepted it. It still waits for its last check and the merge."), N("A checking server has it now."), N("Lean is checking it now. The merger then takes it in turn."), N("Its check is done. The merger takes it in turn: about #{n} of {n1}."),
@@ -59,7 +60,7 @@ const WHYS = [
   N("Set aside: its check ran out of memory."), N("Set aside: its file ({n} lines) is too long for the memory of our machines."), N("That says nothing about your proof."), N("It is tried again alone, once a week."), N("No points recorded for it"), N("No points of its own"), N("Its points could not be read just now"), N("Credit on its way"), N("Credit on hold"), N("Credit withheld: no points"), N("Credit refused: no points"), N("No reason recorded"), N("You can send it again"),
 ];
 const STATE = [N("Merged"), N("Disproof merged"), N("In line for a verdict"), N("Waiting for a check"), N("Waiting for a person"), N("Blocked by another pull request"), N("Waiting for its check or its turn"), N("Already proved meanwhile"), N("Rejected, still open"), N("Rejected, nothing to fix"),
-  N("Site file, waiting"), N("Site file, rejected"), N("Site file, rejected, nothing to fix"), N("Site file, set aside"), N("Opened"), N("Rejected"), N("Received"), N("All"), N("Waiting"), N("Withdrawn"), N("Site file, withdrawn by you")];
+  N("Site file, waiting"), N("Site file, rejected"), N("Site file, rejected, nothing to fix"), N("Site file, set aside"), N("Opened"), N("Rejected"), N("Received"), N("All"), N("Waiting"), N("Withdrawn"), N("Site file, withdrawn by you"), N("Checked, waiting to land")];
 const ABOUT = [N("The check is done. The merger takes them roughly oldest first (failed ones go earlier) and merges or rejects each one."), N("Lean has not finished with these yet. A pass puts them in line for a verdict."), N("Marked for a manual review."), N("These cannot merge before the one they depend on."),
   N("Not in line for a verdict yet. Each line says why, then about how long."), N("Someone's file was merged first. Each line says what that means for yours."), N("Push a fix to the same pull request."), N("A file merged first settles these. Only a clearly shorter proof can still replace it. If yours was opened before that merge, leave it open."),
   N("Only pull requests titled with a problem id are listed. [batch] ones are not.")];
@@ -326,7 +327,7 @@ export default function WorkView({ w, q = {} }: { w: Work; q?: WorkQuery }) {
   // accepted and that waits for its copy on main is not said to be without a verdict: it is left out of the count.
   const checked = mine?.waiting.filter((f) => (f as { mirrorPending?: boolean }).mirrorPending).length ?? 0;
   const ownSite: [number, number, number] | null = mine ? [Math.max(0, mine.counts.waiting - checked), mine.counts.owed, mine.counts.held] : null;
-  const back = withdrawOn(), mayGo = new Map(back ? mine?.waiting.map((f) => [`s${f.seq}`, f]) : []);
+  const back = withdrawOn(), mayGo = new Map(back ? mine?.waiting.filter((f) => !f.mirrorPending).map((f) => [`s${f.seq}`, f]) : []); // (a file waiting for the mirror cannot be withdrawn)
   const desk = w.desk.ok || w.bio.ok ? joinDesks(w.desk.ok ? w.desk.value : NO_DESK, w.bio.ok ? w.bio.value : NO_DESK) : null;
   const sessions = desk ? Object.values(desk.counts).reduce((a, b) => a + b, 0) : 0;
 
