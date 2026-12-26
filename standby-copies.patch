@@ -1,0 +1,216 @@
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index c8fc664..19c6390 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -157,7 +157,7 @@ jobs:
+         timeout-minutes: 5
+         run: bash tests/test_verdict_prepath.sh
+       - name: Queue recovery, dispatch and worker limits
+-        run: bash tests/test_verdict_slot_clean.sh && bash tests/test_merger_refresh_nonblock.sh && bash tests/test_merger_main_prefetch.sh && bash tests/test_merger_main_rest.sh && bash tests/test_merger_retry_backoff.sh && bash tests/test_merger_early_on_main.sh && bash tests/test_landed_tip.sh && bash tests/test_verdict_post_order.sh && bash tests/test_merger_redo.sh && bash tests/test_merger_workers.sh && bash tests/test_merger_batch_dispatch.sh && bash tests/test_merger_slot_sync.sh && bash tests/test_merger_warm_refresh.sh && bash tests/test_merger_resync.sh && bash tests/test_merger_slot_budget.sh && bash tests/test_merger_badrow.sh && bash tests/test_merger_spool.sh && bash tests/test_merger_backoff.sh && bash tests/test_merger_review_vote_schedule.sh && bash tests/test_verdict_lint_local.sh && bash tests/test_merger_api_refs.sh && bash tests/test_merger_gm_ticks.sh && bash tests/test_merger_intake.sh && bash tests/test_git_merge_slot_batch.sh && bash tests/test_git_merge_local_main.sh
++        run: bash tests/test_verdict_slot_clean.sh && bash tests/test_merger_refresh_nonblock.sh && bash tests/test_merger_main_prefetch.sh && bash tests/test_merger_main_rest.sh && bash tests/test_merger_retry_backoff.sh && bash tests/test_merger_early_on_main.sh && bash tests/test_landed_tip.sh && bash tests/test_verdict_post_order.sh && bash tests/test_merger_redo.sh && bash tests/test_merger_workers.sh && bash tests/test_merger_batch_dispatch.sh && bash tests/test_merger_slot_sync.sh && bash tests/test_merger_warm_refresh.sh && bash tests/test_merger_resync.sh && bash tests/test_merger_slot_budget.sh && bash tests/test_merger_standby.sh && bash tests/test_merger_badrow.sh && bash tests/test_merger_spool.sh && bash tests/test_merger_backoff.sh && bash tests/test_merger_review_vote_schedule.sh && bash tests/test_verdict_lint_local.sh && bash tests/test_merger_api_refs.sh && bash tests/test_merger_gm_ticks.sh && bash tests/test_merger_intake.sh && bash tests/test_git_merge_slot_batch.sh && bash tests/test_git_merge_local_main.sh
+       - name: Cloudflare deployment state and retry
+         run: bash tests/test_cloudflare_deploy_state.sh
+       - name: Completed proof check discovery
+diff --git a/tests/test_merger_standby.sh b/tests/test_merger_standby.sh
+new file mode 100644
+index 0000000..db054df
+--- /dev/null
++++ b/tests/test_merger_standby.sh
+@@ -0,0 +1,85 @@
++#!/usr/bin/env bash
++# Standby slot copies (tools/merger_standby.sh): off without the switch; on, sparse copies of base/ in slots 1..count,
++# packs linked, kept under the disk floor; the merger's own copy (copy_review_checkout) over one gives the same tree
++# as a first copy; a stop at the takeover leaves no half-made copy.
++set -euo pipefail
++repo=$(cd "$(dirname "$0")/.." && pwd)
++ROOT=$(mktemp -d); trap 'rm -rf "$ROOT"' EXIT
++command -v rsync >/dev/null || { echo "standby copies: rsync missing, skipped"; exit 0; }
++mkdir -p "$ROOT/base/tools" "$ROOT/base/.github" "$ROOT/base/proofs" "$ROOT/base/statements" "$ROOT/bin"
++cp "$repo/tools/merger_workers.sh" "$repo/tools/merger_standby.sh" "$ROOT/base/tools/"
++for i in $(seq 1 40); do echo "proof $i" > "$ROOT/base/proofs/p$i.lean"; echo "st $i" > "$ROOT/base/statements/s$i.lean"; done
++# the control files and tools stay untracked (as if on main; ignored here so the copies read as clean)
++git -C "$ROOT/base" init -q && printf '/.github/\n/tools/\n' >> "$ROOT/base/.git/info/exclude" && git -C "$ROOT/base" add -A &&
++  git -C "$ROOT/base" -c user.name=t -c user.email=t@t commit -qm base && git -C "$ROOT/base" gc -q
++NOW=$(date -u +%s)
++echo "use 54 $(( NOW + 3600 ))" > "$ROOT/base/.github/merger-sparse-slots"
++echo "use 54 $(( NOW + 3600 )) budget" > "$ROOT/base/.github/merger-pack-slots"
++# df is stubbed: FREE_MIB free on the work disk
++cat > "$ROOT/bin/df" <<'EOF'
++#!/usr/bin/env bash
++printf 'Filesystem 1M-blocks Used Available Capacity Mounted\nstub 100000 0 %s 1%% /\n' "${FREE_MIB:-100000}"
++EOF
++chmod +x "$ROOT/bin/df"; export PATH="$ROOT/bin:$PATH" FREE_MIB=100000
++source "$ROOT/base/tools/merger_standby.sh"
++fail() { echo "standby copies: $*" >&2; exit 1; }
++run() { STANDBY_PID=""; standby_prebuild_start "$ROOT" "$NOW" > /dev/null; [[ -z ${STANDBY_PID:-} ]] || wait "$STANDBY_PID"; STANDBY_PID=""; }
++
++# off: no file, malformed, expired, out of range
++run; [[ ! -e $ROOT/base_1 ]] || fail "copied with no switch"
++for line in "use 3" "use 3 $(( NOW + 60 )) x" "use 3 $(( NOW - 1 ))" "use 0 $(( NOW + 60 ))" "use 57 $(( NOW + 60 ))" "off 3 $(( NOW + 60 ))"; do
++  echo "$line" > "$ROOT/base/.github/merger-standby-copies"; run
++  [[ ! -e $ROOT/base_1 ]] || fail "copied with '$line'"
++done
++
++# on: three sparse copies, packs linked, nothing else
++echo "use 3 $(( NOW + 3600 ))" > "$ROOT/base/.github/merger-standby-copies"; run
++for s in 1 2 3; do
++  [[ -f $ROOT/base_$s/statements/s7.lean && ! -e $ROOT/base_$s/proofs ]] || fail "slot $s is not a sparse copy"
++  [[ $(git -C "$ROOT/base_$s" config --bool core.sparseCheckout) == true ]] || fail "slot $s sparse checkout not set"
++  [[ -z $(git -C "$ROOT/base_$s" status --porcelain) ]] || fail "slot $s not clean"
++  pack=$(ls "$ROOT/base_$s"/.git/objects/pack/pack-*.pack); [[ $(stat -c %h "$pack") -gt 1 ]] || fail "slot $s pack not linked"
++done
++[[ ! -e $ROOT/base_4 ]] && ! ls -d "$ROOT"/standby_copy_* >/dev/null 2>&1 || fail "more than three copies or a leftover"
++grep -q "standby copies: 3 made" "$ROOT/merger_out.txt" || fail "no log line"
++
++# the merger's own copy over a standby copy gives the same tree as a first copy, after main moved on
++# (a second later: rsync, here as in the merger's own refreshes, skips a file of the same size and modification time)
++sleep 1.1; echo "st new" > "$ROOT/base/statements/new.lean"; rm "$ROOT/base/statements/s3.lean"; echo "p new" > "$ROOT/base/proofs/new.lean"
++git -C "$ROOT/base" add -A && git -C "$ROOT/base" -c user.name=t -c user.email=t@t commit -qm next
++( source "$ROOT/base/tools/merger_workers.sh"; SZ=100000
++  copy_review_checkout 1 "$SZ" >/dev/null; rm -rf "$ROOT/base_9"; copy_review_checkout 9 "$SZ" >/dev/null )
++diff -r -x index "$ROOT/base_1" "$ROOT/base_9" > /dev/null || fail "refreshed standby copy differs from a first copy"
++[[ -f $ROOT/base_1/statements/new.lean && ! -e $ROOT/base_1/statements/s3.lean && ! -e $ROOT/base_1/proofs ]] || fail "refresh missed a change"
++[[ $(git -C "$ROOT/base_1" rev-parse HEAD) == $(git -C "$ROOT/base" rev-parse HEAD) && -z $(git -C "$ROOT/base_1" status --porcelain) ]] ||
++  fail "refreshed copy not at main"
++rm -rf "$ROOT"/base_*
++
++# present copies are kept; the disk floor stops new ones (sparse ~1 MiB: floor 3072 + 4 * 26 MiB + 26)
++mkdir -p "$ROOT/base_1"; echo keep > "$ROOT/base_1/marker"
++FREE_MIB=3100 run
++[[ -f $ROOT/base_1/marker && ! -e $ROOT/base_2 ]] || fail "floor or present copy not respected"
++grep -q "standby copies: 0 made (disk:" "$ROOT/merger_out.txt" || fail "no disk log line"
++rm -rf "$ROOT"/base_*
++
++# a slot past merger-sparse-slots' limit stops the copies
++echo "use 2 $(( NOW + 3600 ))" > "$ROOT/base/.github/merger-sparse-slots"; run
++[[ -d $ROOT/base_2 && ! -e $ROOT/base_3 ]] || fail "copied past the sparse limit"
++rm -rf "$ROOT"/base_*; echo "use 54 $(( NOW + 3600 ))" > "$ROOT/base/.github/merger-sparse-slots"
++
++# stop at the takeover: returns at once, the unfinished copy is removed, finished ones stay
++cat > "$ROOT/bin/rsync" <<'EOF'
++#!/usr/bin/env bash
++[[ ${!#} == *standby_copy_2/ ]] && { mkdir -p "${!#}x"; exec sleep 30; }
++for r in $(type -aP rsync); do [[ $r == "$0" ]] || exec "$r" "$@"; done; exit 127
++EOF
++chmod +x "$ROOT/bin/rsync"
++echo "use 3 $(( NOW + 3600 ))" > "$ROOT/base/.github/merger-standby-copies"
++STANDBY_PID=""; standby_prebuild_start "$ROOT" "$NOW" > /dev/null
++for (( t = 0; t < 100; t++ )); do [[ -d $ROOT/standby_copy_2 ]] && break; sleep 0.1; done
++[[ -d $ROOT/standby_copy_2 ]] || fail "test setup: slot 2 copy never started"
++start=$SECONDS; standby_prebuild_stop "$ROOT"
++(( SECONDS - start <= 6 )) || fail "stop took $(( SECONDS - start )) s"
++[[ -d $ROOT/base_1 && ! -e $ROOT/base_2 && ! -e $ROOT/base_3 ]] || fail "stop: wrong slots kept"
++! ls -d "$ROOT"/standby_copy_* >/dev/null 2>&1 && [[ ! -e $ROOT/standby-stop && -z $STANDBY_PID ]] || fail "stop left files"
++echo "standby copies: switch, sparse copies, refresh equivalence, floor, sparse limit and stop passed."
+diff --git a/tools/merger_loop.sh b/tools/merger_loop.sh
+index 81ab868..886d1c5 100644
+--- a/tools/merger_loop.sh
++++ b/tools/merger_loop.sh
+@@ -186,10 +186,16 @@ if [ -z "${MERGER_RESUME:-}" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
+     # pass, and a job started after it waits on standby for that instead of leaving
+     [ "$(date -u -d "$OSTART" +%s)" -lt "$TKO" ] && [ "$(date -u -d "$MINE" +%s)" -ge "$TKO" ] && [ "$OTHERS" = 0 ] && LEFT=1
+     if [ "$OTHERS" -gt 0 ] || [ "$LEFT" -gt 4500 ]; then
++      if declare -F standby_prebuild_stop >/dev/null; then standby_prebuild_stop "$ROOT"; fi
+       echo "merger: another merger is running (${LEFT}s left, $OTHERS on standby): nothing to do"; exit 0
+     fi
++    # slot copies made while waiting (tools/merger_standby.sh; switch .github/merger-standby-copies, off by default)
++    if [[ -z ${STANDBY_PID:-} && -r base/tools/merger_standby.sh ]] && source base/tools/merger_standby.sh; then
++      standby_prebuild_start "$ROOT" "$(date -u +%s)"
++    fi
+     echo "merger: standby, the running merger ends in about ${LEFT}s"; TOOK_OVER=1; sleep 60
+   done
++  if declare -F standby_prebuild_stop >/dev/null; then standby_prebuild_stop "$ROOT"; fi
+   # taking over from a merger that just ended: it handled everything but the last minutes
+   [ "$TOOK_OVER" = 1 ] && INITIAL_BACK=2400
+ fi
+diff --git a/tools/merger_standby.sh b/tools/merger_standby.sh
+new file mode 100644
+index 0000000..1be18bc
+--- /dev/null
++++ b/tools/merger_standby.sh
+@@ -0,0 +1,72 @@
++# Slot copies made on standby (switch .github/merger-standby-copies, "use <count> <expiry>", count 1-56; no file,
++# anything else or a past expiry: off, and the standby does exactly what it did before).
++# A new merger job waits on standby, on its own runner, until the running merger ends (up to 75 minutes). After the
++# takeover it copies main into each review slot, three at a time (merger-cold-checkouts): 26 Dec, about 100 merges
++# lost at each hand-over while the slots filled. On standby the runner is idle, so this makes the sparse copies there
++# (proofs/ left out, packs linked: the same steps as copy_review_checkout in merger_workers.sh), slot 1 upwards.
++# Nothing here is trusted afterwards: the merger keeps no stamp for these copies, so each slot is copied again from
++# the merger's own base/ before its first review, as now. The rsync then finds the files already there and writes
++# only what changed (26 Dec, in a scratch test: 0.77 s against 2.9 s for a first copy, 83,000 files outside proofs/).
++# Copies stop while the disk would keep less than room for the reserve and four copies (the merger's own reserve and
++# three refreshing copies, merger_workers.sh), so the slots' first refreshes after the takeover need no reclaim.
++# At the takeover the copy in progress is stopped and its directory removed: the takeover is not delayed.
++
++standby_copies_count() {  # $1 root, $2 now: prints the count while the switch is on
++  local mode="" count="" expiry="" extra=""
++  { read -r mode count expiry extra < "$1/base/.github/merger-standby-copies"; } 2>/dev/null || [[ -n $mode ]] || return 1
++  [[ $mode == use && -z $extra && $count =~ ^[1-9][0-9]?$ && $expiry =~ ^[1-9][0-9]{9}$ ]] &&
++    (( 10#$count <= 56 && $2 < expiry )) || return 1
++  printf '%s\n' "$(( 10#$count ))"
++}
++
++standby_prebuild() (  # $1 root, $2 count: run in the background by standby_prebuild_start
++  ROOT=$1; local count=$2 slot sparse need floor free tmp made=0 why="all $2 made or present"
++  # shellcheck source=/dev/null
++  source "$ROOT/base/tools/merger_workers.sh" || exit 1
++  command -v rsync >/dev/null || { echo "merger: standby copies: no rsync" >> "$ROOT/merger_out.txt"; exit 0; }
++  sparse=$(du -sm --exclude="$ROOT/base/proofs" "$ROOT/base" 2>/dev/null | cut -f1)
++  [[ $sparse =~ ^[1-9][0-9]*$ ]] || exit 0
++  need=$(( (sparse + 20) * 5 / 4 )); floor=$(( 3072 + 4 * need ))
++  for (( slot = 1; slot <= count; slot++ )); do
++    [[ ! -e $ROOT/standby-stop ]] || { why="stopped at the takeover"; break; }
++    # Only the slots that the merger copies sparse: the others would be full copies, priced differently.
++    review_sparse_planned "$slot" || { why="slot $slot is not a sparse slot"; break; }
++    [[ ! -e $ROOT/base_$slot ]] || continue
++    free=$(review_disk_free) || { why="free space unreadable"; break; }
++    (( free >= floor + need )) || { why="disk: $free MiB free, $(( floor + need )) MiB kept"; break; }
++    tmp=$ROOT/standby_copy_$slot; rm -rf -- "$tmp" || break
++    seed_review_packs "$slot" "$ROOT/base" "$tmp"
++    if timeout -k 10 600 rsync -a --exclude='/proofs/' "$ROOT/base/" "$tmp/" &&
++        timeout -k 10 180 git -C "$tmp" sparse-checkout set --no-cone '/*' '!/proofs/' &&
++        [[ ! -e $ROOT/standby-stop ]] && mv -T -- "$tmp" "$ROOT/base_$slot"; then
++      made=$(( made + 1 ))
++    else
++      rm -rf -- "$tmp"; why="copy of slot $slot failed or stopped"; break
++    fi
++  done
++  echo "$(date -u +%H:%M:%S) merger: standby copies: $made made ($why)" >> "$ROOT/merger_out.txt"
++)
++
++standby_prebuild_start() {  # $1 root, $2 now: start once, while the switch is on (STANDBY_PID)
++  local count
++  [[ -z ${STANDBY_PID:-} ]] || return 0
++  count=$(standby_copies_count "$1" "$2") || return 0
++  rm -f -- "$1/standby-stop"
++  standby_prebuild "$1" "$count" & STANDBY_PID=$!
++  echo "merger: standby copies: preparing up to $count slot copies"
++}
++
++standby_prebuild_stop() {  # $1 root: stop at once; finished copies stay, the unfinished one is removed
++  local pid=${STANDBY_PID:-}
++  [[ -n $pid ]] || return 0
++  : > "$1/standby-stop"
++  # TERM to the copy's timeout processes, which pass it on to rsync or git, then to the copying shell itself.
++  pkill -TERM -P "$pid" 2>/dev/null || :; kill -TERM "$pid" 2>/dev/null || :
++  wait "$pid" 2>/dev/null || :
++  local t
++  for (( t = 0; t < 25; t++ )); do pgrep -f "$1/standby_copy_" >/dev/null 2>&1 || break; sleep 0.2; done
++  pkill -KILL -f "$1/standby_copy_" 2>/dev/null || :
++  rm -rf -- "$1"/standby_copy_* "$1/standby-stop"
++  STANDBY_PID=""
++  return 0
++}
+diff --git a/tools/merger_workers.sh b/tools/merger_workers.sh
+index 2d3e965..bf9182b 100644
+--- a/tools/merger_workers.sh
++++ b/tools/merger_workers.sh
+@@ -512,7 +512,7 @@ REVIEW_TOOLS_EXEMPT="merger_priority.txt merger_batch_dispatch.sh requeue.tsv ba
+   physics_merge.py physics_record.py physics_requirements.txt physics_run.sh proposal_check.py proposal_vote.py
+   review_vote.py writeup_check.py ledger_backfill.mjs fleet.sh audit_solved.txt
+   batch_lib.sh site_batch.sh site_batch_remote.sh site_lane.sh site_split.sh lane_rest.sh api_commits.py accept_mirror.sh
+-  proof_checkout.py pr_ledger.py pr_ingest.py
++  proof_checkout.py pr_ledger.py pr_ingest.py merger_standby.sh
+   mirror_snapshot.sh mirror_artifact.py mirror_workflow.py mirror_publish_dir.sh mirror_manifest.py ws_mirror_fetch.sh"
+ review_tools_rev() {  # $1 a checkout of main: a digest of tools/ without the exempt files
+   local repo=$1 list
