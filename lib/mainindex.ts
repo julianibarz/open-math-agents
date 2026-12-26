@@ -115,6 +115,12 @@ export type MainSyncRequest = {
   added: MainEntry[]; removed: string[];
   /** the last chunk only (else null): facts of `commit`'s tree the accept lane's admission reads (MainFacts) */
   facts: MainFacts | null;
+  /**
+   * a delta's last chunk only (else null): the commits of main strictly between `base` and `commit` (tools/main_sync.py
+   * between), kept in main_sync_between so the accept lane's admission can take a receipt checked at one of them
+   * (lib/acceptadmit.ts). Null: not sent or not one (never a reason to refuse the chunk): such receipts stay deferred.
+   */
+  between: string[] | null;
 };
 /**
  * Facts of a commit of main that the batch job reads from its tree (tools/main_sync.py facts), sent on a sync's last
@@ -137,6 +143,8 @@ export const MAIN_RULE_FILES = ["tools/lint.py", "tools/large_proofs.txt"] as co
  * check and the index commit changes it (lib/acceptadmit.ts catalogue_changed) */
 export const MAIN_CATALOGUE_DIRS = ["content/proposals", "content/physics/problems"] as const;
 export const MAIN_FLAGGED_MAX = 5000;
+/** A delta's last chunk: at most this many commits strictly between base and commit (tools/main_sync.py BETWEEN_MAX). */
+export const MAIN_BETWEEN_MAX = 500;
 export const MAIN_FLAGGED_MAX_BYTES = 200_000;
 const FLAG_ID_RE = /^[A-Za-z0-9_.'-]{1,128}$/;
 /** A sync body's facts (null: none sent, or not one: never a reason to refuse the chunk, whose index is what counts). */
@@ -613,13 +621,23 @@ export function parseMainSync(b: Record<string, unknown>): MainSyncRequest | { e
   const paths = [...added.map((x) => x.path), ...(removedIn as string[])];
   if (new Set(paths).size !== paths.length) return bad("a path at most once a call");
   return { commit: b.commit, base, expect: reset ? expect : null, expectSync: reset ? expectSync : null, syncId: b.syncId, seq, reset, more, observedAt, added, removed: removedIn as string[],
-    facts: more ? null : parseMainFacts(b.facts) };
+    facts: more ? null : parseMainFacts(b.facts), between: more || reset || base === null ? null : parseBetween(b.between, base, b.commit) };
+}
+
+/** A delta's between (see MainSyncRequest): distinct 40-hex commits, neither base nor commit, at most MAIN_BETWEEN_MAX; else null. */
+export function parseBetween(v: unknown, base: string, commit: string): string[] | null {
+  if (!Array.isArray(v) || v.length > MAIN_BETWEEN_MAX) return null;
+  if (!v.every((c) => typeof c === "string" && SHA1_RE.test(c) && c !== base && c !== commit)) return null;
+  return new Set(v).size === v.length ? (v as string[]) : null;
 }
 
 /** The answer to a main_sync call: {ok, result: ok|base_mismatch, state} (state: mainSyncState after it; null if unreadable). */
-export async function mainSyncAction(store: MainIndexStore, b: Record<string, unknown>, now: Date) {
+export async function mainSyncAction(store: MainIndexStore, b: Record<string, unknown>, now: Date, betweenMode: 0 | 1 | 2 = 0) {
   const r = parseMainSync(b);
   if ("error" in r) return { status: 400, body: r };
+  // (OMA_ACCEPT_BETWEEN, lib/acceptenv.ts acceptBetweenMode: absent or "0", the default, a delta's between is dropped
+  // here, so main_sync_between is never created nor written; "1" and "2" write it after the publish)
+  if (betweenMode === 0) r.between = null;
   const result = await store.mainSync(r, now);
   const state = await store.mainSyncState().catch(() => null);
   return { status: 200, body: { ok: result === "ok", result, state } };

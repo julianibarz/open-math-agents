@@ -73,11 +73,23 @@ let laneKeys: { src: string; keys: Map<string, Uint8Array> } | null = null;
  * default 30).
  * null while no key is configured: every bearer token is then refused with today's 401.
  */
-export function acceptLaneEnv(): { keys: Map<string, Uint8Array>; policy: LanePolicy; db: D1Like | null } | null {
-  const e = env as unknown as { SUBMISSIONS?: D1Like; OMA_ACCEPT_LANE_KEYS?: unknown; OMA_ACCEPT_LANE_MAX_FILES?: unknown; OMA_ACCEPT_LANE_REJECT?: unknown; OMA_ACCEPT_LANE_RPM?: unknown; OMA_ACCEPT_LANE_SHADOW_FILES?: unknown };
+/**
+ * OMA_ACCEPT_BETWEEN: 0 (absent, "0" or anything else; the default) no main_sync_between at all: not created, not
+ * written, not read; 1 ("1") written after each publish (lib/submitstore.ts mainBetween), never read: to warm it and
+ * measure; 2 ("2") written and read by the accept lane's admission (lib/acceptadmit.ts betweenRow).
+ */
+export function acceptBetweenMode(): 0 | 1 | 2 {
+  const v = (env as unknown as { OMA_ACCEPT_BETWEEN?: unknown }).OMA_ACCEPT_BETWEEN;
+  return v === "2" ? 2 : v === "1" ? 1 : 0;
+}
+export function acceptLaneEnv(): { keys: Map<string, Uint8Array>; policy: LanePolicy; db: D1Like | null; between: boolean } | null {
+  const e = env as unknown as { SUBMISSIONS?: D1Like; OMA_ACCEPT_BETWEEN?: unknown; OMA_ACCEPT_LANE_KEYS?: unknown; OMA_ACCEPT_LANE_MAX_FILES?: unknown; OMA_ACCEPT_LANE_REJECT?: unknown; OMA_ACCEPT_LANE_RPM?: unknown; OMA_ACCEPT_LANE_SHADOW_FILES?: unknown };
   const src = typeof e.OMA_ACCEPT_LANE_KEYS === "string" ? e.OMA_ACCEPT_LANE_KEYS : "";
   if (!laneKeys || laneKeys.src !== src) laneKeys = { src, keys: parseLaneKeys(src || "{}") };
   if (!laneKeys.keys.size) return null;
   return { keys: laneKeys.keys, policy: lanePolicy(e.OMA_ACCEPT_LANE_MAX_FILES, e.OMA_ACCEPT_LANE_REJECT, e.OMA_ACCEPT_LANE_RPM, e.OMA_ACCEPT_LANE_SHADOW_FILES),
-    db: e.SUBMISSIONS ?? null };
+    db: e.SUBMISSIONS ?? null,
+    // OMA_ACCEPT_BETWEEN "2" only (acceptBetweenMode): the admission also reads main_sync_between (lib/acceptadmit.ts
+    // betweenRow); else an env_commit with no main_sync_hist row of its own stays env_unknown, as before
+    between: e.OMA_ACCEPT_BETWEEN === "2" };
 }

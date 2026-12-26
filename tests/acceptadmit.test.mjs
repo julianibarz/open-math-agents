@@ -450,3 +450,100 @@ test("hz1's own seq (prod 19 Dec): a lane accept whose record carries hz1's coun
   assert.deepEqual(b1.results.map((r) => [r.seq, r.credited, r.sigOk, r.refuse]), [[70, true, true, []]]);
   assert.equal(states(db)[70], "accepted");
 });
+
+test("(a') between: an env_commit between two published commits with the same facts is admitted; facts that differ, or a full load since: not", async () => {
+  const { db, dbx } = await setup();
+  const { k } = await laneSite(dbx);
+  const s = globalThis.__store, D = "d".repeat(40), F = "f".repeat(40), E1 = "1".repeat(40), E2 = "2".repeat(40), E3 = "3".repeat(40);
+  const at = (ms) => new Date(NOW.getTime() - ms);
+  const FC = { ...FACTS, catalogue: CAT };
+  assert.equal(await s.mainSync(syncChunk({ commit: MAIN, base: MAIN, facts: FC, syncId: syncId(), observedAt: ISO(-50_000) }), at(50_000)), "ok");
+  // D published from MAIN with E1, E2 between them (the same facts as MAIN): both admitted against D
+  assert.equal(await s.mainSync(syncChunk({ commit: D, base: MAIN, between: [E1, E2], facts: FC, syncId: syncId(), observedAt: ISO(-40_000) }), at(40_000)), "ok");
+  const btw = () => db.prepare("SELECT commit_sha, before_sha, after_sha FROM main_sync_between ORDER BY commit_sha").all().map((r) => [r.commit_sha, r.before_sha, r.after_sha]);
+  assert.deepEqual(btw(), [[E1, MAIN, D], [E2, MAIN, D]]);
+  const adm = async (env, on = true) => (await laneAdmit(dbx, [{ ...laneFile(70, "proofs/a.lean", await k.sign(record(70, "proofs/a.lean", { env_commit: env })), { envCommit: env }), admit: null, envOnMain: null }], NOW, globalThis.__acc.verify, undefined, null, on)).files.map((f) => [f.admit, f.envOnMain, f.admitAt]);
+  assert.deepEqual(await adm(E1, false), [["env_unknown", null, D]], "the read switch off (the default): as before");
+  assert.deepEqual(await adm(E1), [["ok", { env: E1, main: D }, D]]);
+  // F published from D with E3 between, but lint.py changed at F: E3 is not admitted (it may have been checked under either rule)
+  const F_FACTS = { ...FC, rules: `tools/lint.py=${"9".repeat(40)};tools/large_proofs.txt=${"7".repeat(40)}` };
+  assert.equal(await s.mainSync(syncChunk({ commit: F, base: D, between: [E3], facts: F_FACTS, syncId: syncId(), observedAt: ISO(-30_000) }), at(30_000)), "ok");
+  assert.deepEqual(await adm(E3), [["env_unknown", null, F]]);
+  // (E1, between MAIN and D whose rules F changed: proof_rules_changed against F, as a recorded commit would be)
+  assert.deepEqual((await adm(E1))[0][0], "proof_rules_changed");
+  // a commit sent again in another range (two syncs close together, or a bug): never left with the older range's row
+  const G = "e".repeat(40);
+  assert.equal(await s.mainSync(syncChunk({ commit: G, base: F, between: [E2], facts: F_FACTS, syncId: syncId(), observedAt: ISO(-25_000) }), at(25_000)), "ok");
+  assert.equal(btw().find((r) => r[0] === E2), undefined, "made unusable, then dropped with the rows no history matches");
+  assert.deepEqual((await adm(E2))[0][0], "env_unknown");
+  // a full load (main rewritten or rolled back): the rows of the older load_gen are never read again, even if their
+  // commits came back into the history (the switch off meanwhile: nothing written, nothing deleted), and the next
+  // write drops them
+  const C = "c".repeat(40);
+  assert.equal(await s.mainSync(syncChunk({ commit: C, expect: G, syncId: syncId(), observedAt: ISO(-20_000) }), at(20_000)), "ok");
+  assert.deepEqual(btw().map((r) => r[0]), [E1, E3], "kept until the next write (the switch may be off)");
+  db.prepare("INSERT INTO main_sync_hist (commit_sha, first_at, last_at, land_stop, rules, flagged, catalogue) SELECT ?, ?, ?, 0, ?, '[]', ? WHERE true").run(MAIN, ISO(-19_000), ISO(-19_000), RULES, CAT);
+  db.prepare("INSERT INTO main_sync_hist (commit_sha, first_at, last_at, land_stop, rules, flagged, catalogue) SELECT ?, ?, ?, 0, ?, '[]', ? WHERE true").run(D, ISO(-18_000), ISO(-18_000), RULES, CAT);
+  assert.deepEqual((await adm(E1))[0][0], "env_unknown", "an older load_gen's row: never read");
+  const H2 = "9".repeat(40);
+  assert.equal(await s.mainSync(syncChunk({ commit: H2, base: C, between: ["8".repeat(40)], facts: FC, syncId: syncId(), observedAt: ISO(-10_000) }), at(10_000)), "ok");
+  assert.deepEqual(btw().map((r) => r[0]), ["8".repeat(40)], "the next write drops the older load_gen's rows");
+});
+
+test("(a') between: a delta published after the admission's index read (clock skew between Workers) is never used against the older index", async () => {
+  const { db, dbx } = await setup();
+  const { k } = await laneSite(dbx);
+  const s = globalThis.__store, D = "d".repeat(40), E1 = "1".repeat(40);
+  const FC = { ...FACTS, catalogue: CAT };
+  assert.equal(await s.mainSync(syncChunk({ commit: MAIN, base: MAIN, facts: FC, syncId: syncId(), observedAt: ISO(-50_000) }), new Date(NOW.getTime() - 50_000)), "ok");
+  // the first batch (the index read) sees MAIN; right after it, D is published from MAIN with E1 between, its clock
+  // behind (D's first_at before MAIN's)
+  let n = 0, got = null;
+  const raced = { ...dbx, prepare: (q) => dbx.prepare(q), batch: async (st) => {
+    const r = await dbx.batch(st);
+    if (n++ === 0) {
+      got = await s.mainSync(syncChunk({ commit: D, base: MAIN, between: [E1], facts: FC, syncId: syncId(), observedAt: ISO(-49_000) }), new Date(NOW.getTime() - 49_000));
+      // (D's first_at as early as MAIN's: the skew case, where only the snapshot pin keeps E1 out)
+      db.prepare("UPDATE main_sync_hist SET first_at = (SELECT first_at FROM main_sync_hist WHERE commit_sha = ?) WHERE commit_sha = ?").run(MAIN, D);
+    }
+    return r;
+  } };
+  const f = { ...laneFile(70, "proofs/a.lean", await k.sign(record(70, "proofs/a.lean", { env_commit: E1 })), { envCommit: E1 }), admit: null, envOnMain: null };
+  const [r] = (await laneAdmit(raced, [f], NOW, globalThis.__acc.verify, undefined, null, true)).files;
+  assert.equal(got, "ok");
+  assert.equal(r.admit, "env_unknown", "judged against MAIN with rows of D's snapshot: never");
+  assert.equal(r.envOnMain, null);
+});
+
+test("(a') OMA_ACCEPT_BETWEEN off: no table at all; a failed write never blocks or fails the publish", async () => {
+  const { db } = await setup();
+  const { mainSyncAction } = await import("../lib/mainindex.ts");
+  const s = globalThis.__store, D = "d".repeat(40), E1 = "1".repeat(40);
+  const table = () => db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'main_sync_between'").get().n;
+  let obs = -30_000;
+  const body = (o) => ({ action: "main_sync", syncId: syncId(), seq: 1, observedAt: ISO(obs += 5000), added: [], removed: [], reset: false, more: false, facts: FACTS, ...o });
+  assert.equal(table(), 0, "init never creates it");
+  assert.equal((await mainSyncAction(s, body({ commit: MAIN, base: MAIN }), NOW)).body.result, "ok");
+  assert.equal((await mainSyncAction(s, body({ commit: D, base: MAIN, between: [E1] }), NOW, 0)).body.result, "ok");
+  assert.equal(table(), 0, "switch off: nothing created, nothing written");
+  // a table that cannot be written (here a view of that name): the publish still applies, the failure only logged
+  db.exec("CREATE VIEW main_sync_between AS SELECT 1 AS commit_sha");
+  const F = "f".repeat(40);
+  const [r] = await quietly(async () => mainSyncAction(s, body({ commit: F, base: D, between: [E1] }), NOW, 1));
+  assert.equal(r.body.result, "ok");
+  assert.equal(db.prepare("SELECT commit_sha FROM main_sync WHERE k = 1").get().commit_sha, F);
+  assert.ok(db.prepare("SELECT 1 FROM main_sync_hist WHERE commit_sha = ?").get(F), "published with its history row");
+});
+
+test("(a') between is parsed on a delta's last chunk only, and only when well-formed", async () => {
+  const { parseMainSync } = await import("../lib/mainindex.ts");
+  const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40);
+  const body = (o) => ({ action: "main_sync", commit: B, base: A, syncId: "abcdefgh1", seq: 1, observedAt: ISO(0), added: [], removed: [], reset: false, more: false, ...o });
+  assert.deepEqual(parseMainSync(body({ between: [C] })).between, [C]);
+  assert.equal(parseMainSync(body({ between: [C], more: true })).between, null);
+  assert.equal(parseMainSync(body({ between: [A] })).between, null, "the base itself");
+  assert.equal(parseMainSync(body({ between: [C, C] })).between, null, "duplicates");
+  assert.equal(parseMainSync(body({ between: ["x"] })).between, null);
+  assert.equal(parseMainSync(body({ between: Array.from({ length: 501 }, (_, i) => i.toString(16).padStart(40, "0")) })).between, null);
+  assert.equal(parseMainSync(body({ base: null, reset: true, between: [C] })).between, null, "a full load");
+});

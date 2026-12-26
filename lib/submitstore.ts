@@ -652,6 +652,8 @@ function observedSecond(t: string, now: Date): string {
 // The strict order of observations (c: the parameter of the commit observed, t: of when): the record's newest
 // observation is older, or of the same second and of the same commit. Two observations of different commits in the same
 // second are unordered: neither moves the record.
+/** How long main_sync waits for its between write (mainBetween) after the publish, at most. */
+const BETWEEN_WAIT_MS = 2000;
 /** The commits main_sync_hist keeps (the newest by first publish): the accept lane's env_commit window by count. */
 export const MAIN_HIST_KEEP = 500;
 const mainFresh = (c: string, t: string) => `NOT EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND observed_at IS NOT NULL AND
@@ -3198,7 +3200,6 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     }
     try {
       await this.db.batch(stmts);
-      return "ok";
     } catch (e) {
       // it did not apply (nothing was written): a retry of a chunk already applied, or another sync's record; any other
       // failure is the database's, and thrown
@@ -3207,6 +3208,48 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (Number(x?.dup ?? 0) > 0) return "ok";
       if (Number(x?.ok ?? 0) > 0) throw e;
       return "base_mismatch";
+    }
+    // (the publish is committed; the between write waits at most BETWEEN_WAIT_MS, so a slow one never delays the answer
+    // much: it goes on, or fails, on its own, logged either way)
+    if (!r.more && r.between?.length && r.base && r.base !== r.commit) {
+      await Promise.race([this.mainBetween(r.between, r.base, r.commit), new Promise((ok) => setTimeout(ok, BETWEEN_WAIT_MS))]);
+    }
+    return "ok";
+  }
+  /**
+   * A delta's between (lib/mainindex.ts MainSyncRequest; sent only while OMA_ACCEPT_BETWEEN is "1" or "2": lib/mainindex.ts
+   * mainSyncAction), AFTER its publish and in a batch of its own, so it never blocks or fails the publish (and mainSync
+   * waits for it at most BETWEEN_WAIT_MS): any
+   * failure is logged and dropped (the commits then stay unknown, deferred). main_sync_between is created here, on the
+   * first write (never by init: no database change while the switch is off). Each row carries the load_gen it was written
+   * under and is read only under that load_gen (lib/acceptadmit.ts), so a row from before a full load (main rewritten or
+   * rolled back: every invalidation is followed by one) is never used, whatever the switch did meanwhile; rows of another
+   * load_gen, or whose after commit left main_sync_hist, are dropped here. Written only while `commit` is still the
+   * published commit (another sync since: nothing) and `base` is in main_sync_hist. A commit already recorded under this
+   * load_gen from another range (never on one line of main) is made unusable (before and after ''), then dropped.
+   */
+  async mainBetween(between: string[], base: string, commit: string): Promise<void> {
+    const cur = "(SELECT load_gen FROM main_sync WHERE k = 1)";
+    try {
+      await this.db.batch([
+        this.db.prepare(`CREATE TABLE IF NOT EXISTS main_sync_between (commit_sha TEXT PRIMARY KEY, before_sha TEXT NOT NULL,
+           after_sha TEXT NOT NULL, load_gen INTEGER NOT NULL) WITHOUT ROWID`),
+        this.db.prepare(
+          `INSERT INTO main_sync_between (commit_sha, before_sha, after_sha, load_gen)
+           SELECT value, ?2, ?3, ${cur} FROM json_each(?1)
+           WHERE EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND pending IS NULL AND commit_sha = ?3 AND load_gen IS NOT NULL)
+             AND EXISTS (SELECT 1 FROM main_sync_hist WHERE commit_sha = ?2) AND value NOT IN (SELECT commit_sha FROM main_sync_hist)
+           ON CONFLICT (commit_sha) DO UPDATE SET
+             before_sha = CASE WHEN main_sync_between.load_gen IS NOT excluded.load_gen OR (main_sync_between.before_sha = excluded.before_sha
+               AND main_sync_between.after_sha = excluded.after_sha) THEN excluded.before_sha ELSE '' END,
+             after_sha = CASE WHEN main_sync_between.load_gen IS NOT excluded.load_gen OR (main_sync_between.before_sha = excluded.before_sha
+               AND main_sync_between.after_sha = excluded.after_sha) THEN excluded.after_sha ELSE '' END,
+             load_gen = excluded.load_gen`,
+        ).bind(JSON.stringify(between), base, commit),
+        this.db.prepare(`DELETE FROM main_sync_between WHERE load_gen IS NOT ${cur} OR after_sha NOT IN (SELECT commit_sha FROM main_sync_hist)`),
+      ]);
+    } catch (e) {
+      console.log({ event: "main_sync_between_failed", commit, n: between.length, error: String(e).slice(0, 200) });
     }
   }
   /**

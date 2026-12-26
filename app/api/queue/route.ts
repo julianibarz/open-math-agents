@@ -161,7 +161,7 @@ async function post(req: Request) {
   // main_state, with its own claim ids, rate limited per key, and only while the accept is on (shadow or credit; off:
   // renew and report only, for a claim in flight); the body passed on is the gate's, not the caller's
   const authz = req.headers.get("authorization");
-  let lane: LaneMode | null = null;
+  let lane: LaneMode | null = null, laneBetween = false;
   if (authz !== null && b.oidc === undefined) {
     const a = await acceptEnv();
     const le = a && typeof a.acceptLaneEnv === "function" ? a.acceptLaneEnv() : null;
@@ -185,6 +185,7 @@ async function post(req: Request) {
     }
     console.log({ event: "queue_lane", key: name, mode, action: gate.action });
     lane = mode;
+    laneBetween = le.between === true;
     if (gate.action === "report") {
       // the receipts the lane is done with: marked, so no lane claim takes them again; a rejection only on a signed receipt
       const marked = await laneSkipMarks(db, String(gate.body.claim), gate.body.results, now, mode);
@@ -303,7 +304,10 @@ async function post(req: Request) {
     }
     case "main_sync": {
       // (whether or not the site is live: the index is main's, and only read by the door while it is fresh)
-      const r = await mainSyncAction(store, b, now);
+      // (OMA_ACCEPT_BETWEEN: lib/acceptenv.ts acceptBetweenMode; the module or the function missing: 0, off)
+      const ae = await acceptEnv();
+      const bm = ae && typeof ae.acceptBetweenMode === "function" ? ae.acceptBetweenMode() : 0;
+      const r = await mainSyncAction(store, b, now, bm);
       return json(r.body, r.status);
     }
     case "purge_candidates":
@@ -344,7 +348,7 @@ async function post(req: Request) {
       if (lane) {
         // the accept lane (a lane key): admit, envOnMain, admitAt and the pre-state are the site's own (lib/acceptadmit.ts),
         // from the signed receipt, main_sync, main_sync_hist and main_files; whatever the lane sent for them is ignored
-        const ad = await laneAdmit(sh.db, files, now, sh.verify, undefined, b.claim);
+        const ad = await laneAdmit(sh.db, files, now, sh.verify, undefined, b.claim, laneBetween);
         files = ad.files;
         console.log({ event: "queue_lane_admit", mode: lane, main: ad.main, admit: ad.codes });
       }

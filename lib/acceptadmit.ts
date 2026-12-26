@@ -79,11 +79,31 @@ type Verify = (receipt: unknown, expect: ReceiptExpect, now: Date) => Promise<Re
 export type LaneAdmission = { files: AcceptFile[]; codes: Record<string, number>; main: string | null };
 
 /**
+ * An env_commit recorded only between two published commits (main_sync_between): taken as recorded when both are in the
+ * history and their facts agree (land stop, rule blobs, review flags, catalogue tree ids; and
+ * tools/main_sync.py sends only main's first-parent commits whose own fact paths equal the after commit's, so neither a
+ * merged branch's commit nor a change made and reverted between two syncs is ever a row); it then reads as the published commit after it (its first
+ * publish: when env_commit became an ancestor of the index), whose facts are the before commit's too. Else undefined:
+ * env_unknown, deferred, as before.
+ */
+function betweenRow(env: string, between: Map<string, { before: string; after: string }>, hist: Map<string, HistRow>): HistRow | undefined {
+  const b = between.get(env);
+  const bh = b ? hist.get(b.before) : undefined, ah = b ? hist.get(b.after) : undefined;
+  if (!bh || !ah) return undefined;
+  // (equal, unknown included: an unknown fact then defers the file below as it would for the after commit itself)
+  const same = (x: unknown, y: unknown) => (x ?? null) === (y ?? null);
+  if (!same(bh.land_stop === null || bh.land_stop === undefined ? null : Number(bh.land_stop), ah.land_stop === null || ah.land_stop === undefined ? null : Number(ah.land_stop))
+    || !same(bh.rules, ah.rules) || !same(bh.flagged, ah.flagged) || !same(bh.catalogue, ah.catalogue)) return undefined;
+  return { ...ah, commit_sha: env };
+}
+
+/**
  * Each lane file with the site's admit and envOnMain in place of the lane's (whatever it sent): read in ONE D1 batch (the
  * index record, the history rows of the index commit and of every env_commit, the files' paths in the index). A read
  * that fails: every file index_unknown (deferred).
  */
-export async function laneAdmit(db: D1Like, files: AcceptFile[], now: Date, verify: Verify, windowMs = ACCEPT_ENV_WINDOW_MS, claim: string | null = null): Promise<LaneAdmission> {
+export async function laneAdmit(db: D1Like, files: AcceptFile[], now: Date, verify: Verify, windowMs = ACCEPT_ENV_WINDOW_MS, claim: string | null = null,
+  useBetween = false): Promise<LaneAdmission> {
   const envs = new Map<number, string | null>(), blobs = new Map<number, string | null>(), refused = new Set<number>();
   for (const f of files) {
     const rc = await verify(f.receipt, { seq: f.seq, path: f.path, sha256: f.sha256, claim, gitBlob: f.gitBlob }, now);
@@ -92,29 +112,54 @@ export async function laneAdmit(db: D1Like, files: AcceptFile[], now: Date, veri
     envs.set(f.seq, typeof e === "string" && HEX40.test(e) ? e : null);
     blobs.set(f.seq, typeof b === "string" && HEX40.test(b) ? b : null);
   }
-  let main: string | null = null;
+  let main: string | null = null, loadGen: number | null = null;
+  const want = [...new Set([...envs.values()].filter((x): x is string => !!x))];
   // (onMain: each file's path on the index commit, with its blob there)
   const hist = new Map<string, HistRow>(), onMain = new Map<string, string>();
+  // (an env_commit with no history row of its own but recorded between two published commits: main_sync_between; the
+  // history rows of their before and after commits kept apart, in ends, never mixed into hist)
+  const between = new Map<string, { before: string; after: string }>(), ends = new Map<string, HistRow>();
   try {
-    const want = [...new Set([...envs.values()].filter((x): x is string => !!x))];
     const res = (await db.batch([
-      db.prepare("SELECT commit_sha, pending FROM main_sync WHERE k = 1"),
+      db.prepare("SELECT commit_sha, pending, load_gen FROM main_sync WHERE k = 1"),
       // (the index commit's row and every env_commit's, by primary key)
       db.prepare(`SELECT commit_sha, first_at, land_stop, rules, flagged, catalogue FROM main_sync_hist
          WHERE commit_sha IN (SELECT value FROM json_each(?1)) OR commit_sha = (SELECT commit_sha FROM main_sync WHERE k = 1)`).bind(JSON.stringify(want)),
       db.prepare(`SELECT path, blob FROM main_files WHERE path IN (SELECT value FROM json_each(?1))
          AND load_gen = (SELECT load_gen FROM main_sync WHERE k = 1)`).bind(JSON.stringify(files.map((f) => f.path))),
     ])) as { results?: Record<string, unknown>[] }[];
-    const m = res[0]?.results?.[0] as { commit_sha?: string; pending?: string | null } | undefined;
-    if (m && typeof m.commit_sha === "string" && HEX40.test(m.commit_sha) && !m.pending) main = m.commit_sha;
+    const m = res[0]?.results?.[0] as { commit_sha?: string; pending?: string | null; load_gen?: number | null } | undefined;
+    if (m && typeof m.commit_sha === "string" && HEX40.test(m.commit_sha) && !m.pending) { main = m.commit_sha; loadGen = m.load_gen ?? null; }
     for (const r of (res[1]?.results ?? []) as HistRow[]) hist.set(r.commit_sha, r);
     for (const r of (res[2]?.results ?? []) as { path: string; blob: string }[]) onMain.set(r.path, r.blob);
   } catch { main = null; }
+  // (OMA_ACCEPT_BETWEEN "2" only: the env_commits with no history row of their own, looked up in main_sync_between,
+  // and the history rows of their before and after commits, in ONE batch of its own, each read only while main_sync
+  // still holds exactly the index read above (its commit, no sync in progress, its load_gen): an index that moved
+  // meanwhile gives nothing, so every row is of the same snapshot as main; a missing table or any failure leaves them
+  // unknown, env_unknown as before, and never touches the reads above)
+  const missing = useBetween && main && loadGen !== null ? want.filter((e) => !hist.has(e)) : [];
+  if (missing.length) {
+    const same = "EXISTS (SELECT 1 FROM main_sync WHERE k = 1 AND commit_sha = ?2 AND pending IS NULL AND load_gen = ?3)";
+    try {
+      const r = (await db.batch([
+        db.prepare(`SELECT commit_sha, before_sha, after_sha FROM main_sync_between WHERE commit_sha IN (SELECT value FROM json_each(?1))
+           AND load_gen = ?3 AND ${same}`).bind(JSON.stringify(missing), main, loadGen),
+        db.prepare(`SELECT h.commit_sha, h.first_at, h.land_stop, h.rules, h.flagged, h.catalogue FROM main_sync_hist h
+           WHERE h.commit_sha IN (SELECT b.before_sha FROM main_sync_between b WHERE b.commit_sha IN (SELECT value FROM json_each(?1)) AND b.load_gen = ?3
+             UNION SELECT b.after_sha FROM main_sync_between b WHERE b.commit_sha IN (SELECT value FROM json_each(?1)) AND b.load_gen = ?3)
+           AND ${same}`).bind(JSON.stringify(missing), main, loadGen),
+      ])) as { results?: Record<string, unknown>[] }[];
+      for (const x of (r[1]?.results ?? []) as HistRow[]) ends.set(x.commit_sha, x);
+      for (const x of (r[0]?.results ?? []) as { commit_sha: string; before_sha: string; after_sha: string }[]) between.set(x.commit_sha, { before: x.before_sha, after: x.after_sha });
+    } catch { between.clear(); ends.clear(); }
+  }
   const mh = main ? hist.get(main) : undefined;
   const codes: Record<string, number> = {};
   const out = files.map((f) => {
     const env = envs.get(f.seq) ?? null;
-    const eh = env ? hist.get(env) : undefined;
+    // (useBetween: OMA_ACCEPT_BETWEEN "2", lib/acceptenv.ts acceptLaneEnv; else main_sync_between is never read)
+    const eh = env ? hist.get(env) ?? (useBetween ? betweenRow(env, between, ends) : undefined) : undefined;
     // (envOnMain decided on its own, whatever the admit code: the accept's env_commit_unknown then says only that)
     const envOk = !!env && !!main && (env === main ||
       (!!eh && !!mh && Date.parse(eh.first_at) <= Date.parse(mh.first_at) && Date.parse(eh.first_at) >= now.getTime() - windowMs));

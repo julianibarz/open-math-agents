@@ -57,6 +57,14 @@ fetch nothing (every read-only git call here runs with GIT_NO_LAZY_FETCH=1); no 
     only within FLAGGED_MAX ids and FLAGGED_MAX_BYTES of compact JSON (lib/mainindex.ts MAIN_FLAGGED_MAX_BYTES, which the
     site checks again), else left out (unknown: the site defers a new proof, never credits it); and the facts go on the
     last chunk only when it has room for them within BYTES, else on a chunk of their own after it, with no entries.
+  - between (on the LAST chunk only, a delta only; lib/mainindex.ts parseMainSync): the commits of main strictly between
+    BASE (the commit the site published before) and COMMIT on main's first-parent line (git rev-list --first-parent
+    BASE..COMMIT, COMMIT left out; a merged branch's own commits never), each only when its fact paths' object ids are
+    COMMIT's (a change made and reverted between two syncs: that commit left out), so the site
+    can admit an accept lane receipt checked at one of them (lib/acceptadmit.ts: only when BASE's and COMMIT's facts
+    are the same too). Left out (unknown: such receipts stay deferred) when BASE is not on COMMIT's first-parent line in
+    the clone, the range reaches a shallow boundary, there are more than BETWEEN_MAX, or git fails or runs out of time.
+    Nothing fetched (one ls-tree per commit, trees only).
 Chunks: at most MAX entries (MAIN_SYNC_MAX is 2,000) and BYTES of JSON (the site reads at most 512,000 bytes a call).
 """
 import hashlib, io, json, os, re, signal, subprocess, sys, tempfile, threading, time
@@ -81,6 +89,7 @@ REVIEW_FILES = ["content/open_review.json", "content/community_review.json"]   #
 CATALOGUE_DIRS = ["content/proposals", "content/physics/problems"]   # lib/mainindex.ts MAIN_CATALOGUE_DIRS
 FLAGGED_MAX = 5000                                                 # lib/mainindex.ts MAIN_FLAGGED_MAX
 FLAGGED_MAX_BYTES = 200000                                         # lib/mainindex.ts MAIN_FLAGGED_MAX_BYTES
+BETWEEN_MAX = 500                                                  # lib/mainindex.ts MAIN_BETWEEN_MAX
 FLAG_RE = re.compile(r"^[A-Za-z0-9_.'-]{1,128}$")
 
 
@@ -465,7 +474,39 @@ def facts(ws, commit, end=None):
     return f
 
 
-def chunks(commit, base, added, removed, sync_id="", observed_at="", expect=None, expect_sync=None, facts=None):
+def between(ws, commit, base, end=None):
+    """The commits strictly between BASE and COMMIT (see above), newest first, or None (unknown). Only main's own line:
+    the first-parent chain from COMMIT down to BASE (a merged branch's commits, checked on an older base, never), and
+    only commits whose fact paths (LAND_STOP_FILE, RULE_FILES, REVIEW_FILES, CATALOGUE_DIRS) have the same object ids
+    as COMMIT's (a change made and reverted between two syncs: those commits left out, so never admitted)."""
+    if not base or base == commit:
+        return None
+    def tm():
+        t = left(end)
+        return FETCH_MAX_S if t is None else max(0.5, min(FETCH_MAX_S, t))
+    paths = [LAND_STOP_FILE, *RULE_FILES, *REVIEW_FILES, *CATALOGUE_DIRS]
+    try:
+        got = git(ws, "rev-list", "--first-parent", f"--max-count={BETWEEN_MAX + 2}", f"{base}..{commit}", timeout=tm()).decode().split()
+        if not got or got[0] != commit or len(got) > BETWEEN_MAX + 1 or not all(SHA_RE.match(c) for c in got):
+            return None
+        # (the chain reaches BASE itself: the oldest commit's first parent is BASE, else BASE is not on main's line)
+        if git(ws, "rev-parse", f"{got[-1]}^1", timeout=tm()).decode().strip() != base:
+            return None
+        if shallow_commits(ws) & set(got):
+            return None
+        want = git(ws, "ls-tree", "-z", commit, "--", *paths, timeout=tm())
+        out = []
+        for c in got[1:]:
+            if left(end) is not None and left(end) <= 0:
+                return None
+            if git(ws, "ls-tree", "-z", c, "--", *paths, timeout=tm()) == want:
+                out.append(c)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
+        return None
+    return out
+
+
+def chunks(commit, base, added, removed, sync_id="", observed_at="", expect=None, expect_sync=None, facts=None, between=None):
     entries = [("removed", p) for p in removed] + [("added", e) for e in added]
     out, cur, size = [], {"removed": [], "added": []}, 0
     for kind, e in entries:
@@ -476,7 +517,8 @@ def chunks(commit, base, added, removed, sync_id="", observed_at="", expect=None
         cur[kind].append(e); size += n
     out.append(cur)   # (an empty delta is one empty chunk: it confirms the index as of now)
     # (the facts on the last chunk when it has room for them within BYTES; else on a chunk of their own, no entries)
-    if facts is not None and (cur["removed"] or cur["added"]) and size + len(json.dumps(facts)) + 12 > BYTES:
+    tail = (len(json.dumps(facts)) + 12 if facts is not None else 0) + (len(json.dumps(between)) + 12 if between is not None else 0)
+    if tail and (cur["removed"] or cur["added"]) and size + tail > BYTES:
         out.append({"removed": [], "added": []})
     bodies = []
     for i, c in enumerate(out):
@@ -487,6 +529,8 @@ def chunks(commit, base, added, removed, sync_id="", observed_at="", expect=None
             b["expectSync"] = expect_sync
         if facts is not None and i == len(out) - 1:
             b["facts"] = facts
+        if between is not None and base is not None and i == len(out) - 1:
+            b["between"] = between
         bodies.append(b)
     return bodies
 
@@ -518,7 +562,8 @@ def main():
             sys.exit(4)
     commit, base, added, removed = plan(ws, commit, base, deadline(), os.environ.get("MAIN_SYNC_ADDED_INDEX") or None,
                                         read_backfill(os.environ.get("MAIN_SYNC_BACKFILL")) if base else ())
-    bodies = chunks(commit, base, added, removed, sync_id, observed, expect, expect_sync, facts(ws, commit, deadline()))
+    bodies = chunks(commit, base, added, removed, sync_id, observed, expect, expect_sync, facts(ws, commit, deadline()),
+                    between(ws, commit, base, deadline()))
     os.makedirs(outdir, exist_ok=True)
     for i, b in enumerate(bodies, 1):
         with open(os.path.join(outdir, f"{i:04d}.json"), "w") as f: json.dump(b, f, separators=(",", ":"))

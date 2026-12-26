@@ -489,7 +489,7 @@ test("freshMainIndex fails open", async () => {
 test("main_sync bodies are validated", () => {
   const ok = { commit: C1, base: null, syncId: "sync-abcdef", seq: 1, observedAt: "2026-12-05T10:00:00Z", reset: true, added: [e("proofs/a.lean", "a", 3, "2026-11-01T00:00:00Z")], removed: [] };
   const p = parseMainSync(ok);
-  assert.deepEqual(p, { commit: C1, base: null, expect: null, expectSync: null, syncId: "sync-abcdef", seq: 1, observedAt: "2026-12-05T10:00:00.000Z", reset: true, more: false, added: [e("proofs/a.lean", "a", 3, "2026-11-01T00:00:00.000Z")], removed: [], facts: null });
+  assert.deepEqual(p, { commit: C1, base: null, expect: null, expectSync: null, syncId: "sync-abcdef", seq: 1, observedAt: "2026-12-05T10:00:00.000Z", reset: true, more: false, added: [e("proofs/a.lean", "a", 3, "2026-11-01T00:00:00.000Z")], removed: [], facts: null, between: null });
   const bad = (o) => assert.equal(parseMainSync({ ...ok, ...o }).error, "bad_request", JSON.stringify(o));
   bad({ commit: "abc" }); bad({ base: "x" }); bad({ base: C2 });   // (reset: base null)
   bad({ reset: false }); bad({ seq: 2 }); bad({ seq: 0 }); bad({ seq: 1.5 }); bad({ syncId: "x" }); bad({ syncId: undefined });
