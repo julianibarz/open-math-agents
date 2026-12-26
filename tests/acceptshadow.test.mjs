@@ -1949,6 +1949,17 @@ async function requeueFixtureFinal(credit = 'owed', attempts = 1, legacy = false
   }
   return { ...t, k, f, ids: (await t.store.mirrorPending(10, 0, 1000)).files.map(x => x.acceptance) };
 }
+test('legacy reacceptance of a row without credited_at still answers credited false', async () => {
+  const t = await requeueFixtureFinal('owed', 1, true);
+  try {
+    assert.equal(await t.store.mirrorRequeue(t.ids, 'basis changed', NOW), 1);
+    t.db.prepare("UPDATE sub_queue SET state = 'claimed', claim = ?, claim_until = ?").run(CLAIM, ISO(3600_000));
+    t.db.prepare('UPDATE sub_accept SET credited_at = NULL WHERE seq = 800').run();
+    const [result] = await run(t, [{ ...t.f, receipt: await receiptFor(t.k, t.f) }], new Date(ISO(60_000)));
+    assert.equal(result.accepted, true);
+    assert.equal(result.credited, false);
+  } finally { t.db.close(); }
+});
 const requeueSnapshotFinal = db => JSON.stringify(['sub_queue', 'sub_accept', 'sub_path_reserve', 'sub_lane_skip2', 'sub_accept_double']
   .map(name => db.prepare(`SELECT * FROM ${name}`).all()));
 
@@ -1961,9 +1972,11 @@ test('legacy reacceptance and landing preserve the original credit, due date and
       assert.equal(await t.store.mirrorRequeue(t.ids, 'basis changed', NOW), 1);
       t.db.prepare("UPDATE sub_queue SET state = 'claimed', claim = ?, claim_until = ?").run(CLAIM, ISO(3600_000));
       if (finish !== 'landed') {
+        const creditedAt = t.db.prepare('SELECT credited_at FROM sub_accept WHERE seq = 800').get()?.credited_at ?? null;
         const [result] = await run(t, [{ ...t.f, receipt: await receiptFor(t.k, t.f) }], later);
         assert.equal(result.accepted, true);
-        assert.equal(result.credited, false, 'the response reports mirror finality, independently of retained credit');
+        // (r10 point 1: the answer follows credited_at; a credit once shown never reads false again)
+        assert.equal(result.credited, creditedAt !== null, 'credited follows the row\'s credited_at');
         if (finish === 'mirrored') {
           const ids = (await t.store.mirrorPending(10, 0, 1000)).files.map(x => x.acceptance);
           assert.equal(await t.store.mirrored(ids, 'a'.repeat(40), later), 1);
@@ -1972,7 +1985,9 @@ test('legacy reacceptance and landing preserve the original credit, due date and
         await t.store.report(CLAIM, [{ seq: 800, outcome: 'landed', sha: 'a'.repeat(40) }], later);
       }
       assert.equal(t.db.prepare('SELECT state FROM sub_queue').get().state, finish === 'mirrored' ? 'accepted' : finish);
-      assert.deepEqual(snapshot(), before, `${credit}: ${finish} must not reschedule or rescore existing credit`);
+      // (the mirror's landing ends an owed credit's retry wait: due now, never later; r10-9)
+      const ended = finish === 'mirrored' && credit === 'owed';
+      assert.deepEqual(snapshot(), ended ? { ...before, credit_due: null } : before, `${credit}: ${finish} must not reschedule or rescore existing credit`);
       const rec = await t.store.receiptForCredit(800);
       assert.equal(rec.credit, credit, 'verdict receives the durable credit state');
       assert.equal(rec.landedAt, ISO(0));
