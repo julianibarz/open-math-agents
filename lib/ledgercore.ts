@@ -391,8 +391,9 @@ export function computeWorld(
     const from = statementHolds.get(statementOf(s.problem_id));
     return from !== undefined && Date.parse(s.created_at) >= from;
   };
+  // (why: a disproof the escrow holds for good, of one's own reduction, keeps that reason)
   const held: Held = !statementHolds.size ? escrowHeld : Object.assign((s: Payable) => byStatement(s) || escrowHeld(s), {
-    why: (s: Payable) => (byStatement(s) ? "statement" as const : null),
+    why: (s: Payable) => (byStatement(s) && !(s.polarity === "disproof" && escrowHeld(s)) ? "statement" as const : null),
   });
   for (const c of credits) {
     if (c.points > 0 && held(c)) {
@@ -730,7 +731,9 @@ export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM): Held
   const escrow = escrowFromRows(byId, escrowFrom);
   if (!statements.size) return escrow;
   const byStatement = (s: Payable) => { const from = statements.get(statementOf(s.problem_id)); return from !== undefined && Date.parse(s.created_at) >= from; };
-  return Object.assign((s: Payable) => byStatement(s) || escrow(s), { why: (s: Payable) => (byStatement(s) ? "statement" as const : null) });
+  return Object.assign((s: Payable) => byStatement(s) || escrow(s), {
+    why: (s: Payable) => (byStatement(s) && !(s.polarity === "disproof" && escrow(s)) ? "statement" as const : null),
+  });
 }
 function escrowFromRows(byId: Map<string, Exclude<EscrowRow, StatementRow>>, escrowFrom: number): (s: Payable) => boolean {
   return (s) => {

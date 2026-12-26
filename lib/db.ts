@@ -1414,7 +1414,11 @@ async function profileMeanwhile(handle: string): Promise<Profile | null> {
   // Without the escrow table: a step's points are on hold when the list gives it none, or does not have it yet.
   const points = new Map(rows.map((s) => [s.problem_id, s.points]));
   const table = await K.readEscrowHeld();
-  const held = table ?? ((s) => STEP_RE.test(s.problem_id) && Date.parse(s.created_at) >= ESCROW_FROM && !points.get(s.problem_id));
+  // (OMA_STATEMENT_HOLD_FROM on: the statement hold too, which the table would carry)
+  const { statementHoldsFromEnv } = await import("@/lib/ledger"), { statementHeld } = await import("@/lib/statementholdcore");
+  const stmt = table ? null : statementHeld(await statementHoldsFromEnv());
+  const step = (s: { problem_id: string; created_at: string }) => STEP_RE.test(s.problem_id) && Date.parse(s.created_at) >= ESCROW_FROM && !points.get(s.problem_id);
+  const held = table ?? (stmt ? Object.assign((s: Parameters<typeof step>[0]) => stmt(s) || step(s), { why: stmt.why }) : step);
   const value = applyProfileSlice(p, handle, slice?.slice ?? { name: rows[0]?.handle ?? null, events: [], closures: [], rows: rows.map((s) => ({ pk: prKey(s.pr_url),
     row: { problem_id: s.problem_id, polarity: s.polarity, pr_url: s.pr_url, agent: s.agent, model: s.model, points: s.points, created_at: s.created_at } })) }, held, compensationList());
   if (!value) return null;
@@ -1453,7 +1457,9 @@ async function profileFromSlice(handle: string): Promise<{ value: Profile | null
   const { compensationList, hasCompensation } = await import("@/lib/compensation");
   // Without a step proof with points in the database's profile or a compensation, the escrow holds nothing (held is
   // false for any other id).
-  const held = needsEscrow(p?.solutions) || hasCompensation(handle) ? await K.readEscrowHeld() : noneHeld;
+  // (OMA_STATEMENT_HOLD_FROM on: any proof may be held, so the table is always read then)
+  const { statementHoldsFromEnv } = await import("@/lib/ledger");
+  const held = needsEscrow(p?.solutions) || hasCompensation(handle) || (await statementHoldsFromEnv()).size ? await K.readEscrowHeld() : noneHeld;
   if (!held) return null;
   const value = applyProfileSlice(p, handle, s.slice, held, compensationList()), asked = p !== null;
   // (PROFILE_SLICES_LATE) A late copy lacks the newest merges the database lacks too. It is what the pages since were made from, so

@@ -390,7 +390,7 @@ fs.writeFileSync(path.join(ROOT, "data", "gen", "settled_ids.json"), JSON.string
     const prizes = J("content", "prizes.json").prizes ?? {};
     holds = statementHolds({ ids: Object.keys(statements).filter((id) => id.startsWith("mo-")), blob, history,
       community: J("content", "community_review.json"), open: J("content", "open_review.json"),
-      prize: (id) => Object.hasOwn(prizes, id), now: new Date().toISOString() });
+      prize: (id) => Object.hasOwn(prizes, id) });
   } else console.warn("statement holds: no statements/ or data/history.json here, so the list is empty");
   fs.writeFileSync(path.join(ROOT, "data", "gen", "statement_holds.json"), JSON.stringify(holds));
 }

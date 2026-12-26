@@ -4,6 +4,8 @@ import { CRON, deskOnline, dropBase, freeForTables, getStepRows, mergesDue, SOLV
 import { kvJsonKey } from "@/lib/edgecache";
 import { escrowStoreFromEnv, ledgerInParts, physics, statementHoldsFromEnv } from "@/lib/ledger";
 import { ESCROW_FROM, prKey, type EscrowRow, type LedgerEntry, type ProfileSlice } from "@/lib/ledgercore";
+import { points as pointsOf } from "@/lib/points";
+import { statementHeld } from "@/lib/statementholdcore";
 import { bucketOf, decodeSlice, encodeSlice, joinEscrow, joinSlices, mergedOrder, type MergedEntry, type SliceJSON } from "@/lib/profileslice";
 import { longPr } from "@/lib/solvedrows";
 import { bucketKey, copiesStored, ESCROW, lastCopies, LIGHT_ESCROW, lightKey, MAX_AGE_MS, putBucket, putEscrow, slicesLateOn } from "@/lib/profileslicekv";
@@ -206,6 +208,13 @@ export async function makeSlices(buckets: number[], escrow: boolean, until = Inf
     if (c.first) won.add(c.problem_id);
     if (here(c.handle.toLowerCase())) add(results, c.handle.toLowerCase(), c);
   }
+  // What a row the list gives no points was worth: a step's points under the escrow; under the statement hold
+  // (OMA_STATEMENT_HOLD_FROM), a step's or the catalogue problem's, as computeWorld counts them.
+  const stmt = statementHeld(await statementHoldsFromEnv());
+  const heldOf = (id: string, at: string): number => {
+    if (stmt?.({ problem_id: id, created_at: at })) { const p = getProblem(id); return steps.get(id) ?? (p ? pointsOf({ ...p, id }, at) : 0); }
+    return Date.parse(at) >= ESCROW_FROM ? steps.get(id) ?? 0 : 0;
+  };
   const sliceOf = (k: string): ProfileSlice => {
     const credits: { t: number; handle: string; row: ProfileSlice["rows"][number] }[] = [], events: ProfileSlice["events"] = [];
     const event = (handle: string, kind: string, problem_id: string, detail: string, created_at: string, pr: string) =>
@@ -222,7 +231,7 @@ export async function makeSlices(buckets: number[], escrow: boolean, until = Inf
         const f = formalized.get(e.id), d = record.get(String(e.pr));
         if (problem ? problem.kind === "unformalized" && !(f && order(f, e) < 0) : !(STEP_RE.test(e.id) && isStep(e.id, e))) continue;
         if (!d && !solved.has(e.id)) continue; // (merged since the list was made: with the next copy)
-        const held = d && !d.points && Date.parse(d.created_at) >= ESCROW_FROM ? steps.get(e.id) : 0;
+        const held = d && !d.points ? heldOf(e.id, d.created_at) : 0;
         credit(e.merged_at, e.handle, { ...(held ? { held } : {}), problem_id: d?.problem_id ?? e.id, polarity: d?.polarity ?? e.polarity, pr_url: pr,
           agent: d?.agent ?? e.agent, model: d?.model ?? e.model, points: d?.points ?? 0, created_at: d?.created_at ?? e.merged_at });
         event(e.handle, "accepted", e.id, pr, e.merged_at, pr);
@@ -231,7 +240,8 @@ export async function makeSlices(buckets: number[], escrow: boolean, until = Inf
     for (const s of closed.get(k) ?? []) {
       const pr = prKey(s.pr_url).slice(0, -7), rid = byPr.get(pr), link = `${url(Number(pr))}#closed`, when = new Date(s.created_at).toISOString();
       if (!rid) continue; // (not a reduction of the ledger: the database's profile has it)
-      credit(s.created_at, s.handle, { problem_id: s.problem_id, polarity: s.polarity, pr_url: link, agent: s.agent ?? "reduction", model: s.model, points: s.points, created_at: s.created_at });
+      const held = !s.points && stmt?.(s) ? heldOf(s.problem_id, s.created_at) : 0;
+      credit(s.created_at, s.handle, { ...(held ? { held } : {}), problem_id: s.problem_id, polarity: s.polarity, pr_url: link, agent: s.agent ?? "reduction", model: s.model, points: s.points, created_at: s.created_at });
       event(s.handle, "accepted", s.problem_id, `closed by reduction ${rid}`, when, link);
     }
     credits.sort((a, b) => a.t - b.t);
