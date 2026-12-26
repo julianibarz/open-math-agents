@@ -92,7 +92,21 @@ class Corrections(unittest.TestCase):
         self.refused("correction number must be 4")
 
     def test_nested_suffix(self):
-        self.refused("parent statements/sample-c2-c2.lean must exist on main", pid="sample-c2-c3", header="-- corrects: sample-c2\n")
+        self.refused("is not a problem waiting for a statement", pid="sample-c2-c3", header="-- corrects: sample-c2-c2\n")
+        self.write("statements/sample-c2.lean", statement("sample-c2", "-- corrects: sample\n"))
+        self.write("statements/sample-c3.lean", statement("sample-c3", "-- corrects: sample-c2\n"))
+        self.refused("is not a problem waiting for a statement", pid="sample-c3-c2", header="-- corrects: sample-c3\n")
+
+    def test_orphan_statement_base(self):
+        self.write("statements/orphan.lean", statement("orphan"))
+        self.refused("is not a problem waiting for a statement", pid="orphan-c2", header="-- corrects: orphan\n")
+
+    def test_line_breaks_as_the_build_reads_them(self):
+        self.refused("first line must be exactly", source="-- corrects: sample\r-- note\n" + statement("sample-c2"))
+
+    def test_twin_base(self):
+        self.write("data/twins.json", {"pairs": [["sample", "known"]]})
+        self.refused("has a twin in data/twins.json", header="-- corrects: sample\n")
 
     def test_other_headers(self):
         for key in ("difficulty", "title", "source", "kind", "prize", "Credit", "custom-key", "corrects"):

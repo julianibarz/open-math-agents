@@ -254,6 +254,8 @@ const inheritedDetails = new Map(core.map(p => [p.id, p]));
 for (const id of correctionRows) {
   const { parent } = correctionId(id), st = statements[id], p = inherited.get(parent);
   if (st.corrects !== parent || !statements[parent] || !p) throw new Error(`${id}: missing correction parent ${parent}`);
+  // (the base is never an edition: a second -c on an edition is refused, as tools/lint.py refuses it)
+  if (correctionId(id).k === 2 && statements[parent].corrects) throw new Error(`${id}: corrects an edition (${parent}); use the next number of its chain`);
   if (inherited.has(id)) throw new Error(`${id}: correction ID already has a catalogue entry`);
   const target = { id, decl: st.decl, module: st.module, lean: st.lean, file: st.file, formalizedHere: true };
   const row = { ...p, ...target }, detail = { ...inheritedDetails.get(parent), ...target };
