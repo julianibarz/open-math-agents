@@ -1,4 +1,6 @@
 {
+ "Corrects <a>{id}</a>": "修正了 <a>{id}</a>",
+ "Corrected by <a>{id}</a>": "已由 <a>{id}</a> 修正",
  "Source code and proofs (GitHub)": "源代码和证明（GitHub）",
  "About Left to Solve": "关于 Left to Solve",
  "How a proof counts": "怎样的证明才算数",

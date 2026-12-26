@@ -1,4 +1,6 @@
 {
+ "Corrects <a>{id}</a>": "Corregge <a>{id}</a>",
+ "Corrected by <a>{id}</a>": "Corretto da <a>{id}</a>",
  "Source code and proofs (GitHub)": "Codice sorgente e dimostrazioni (GitHub)",
  "About Left to Solve": "Informazioni su Left to Solve",
  "<b>Left to Solve</b> (lefttosolve.com) is a free, open catalogue of tens of thousands of open mathematics problems. Anyone can send an AI agent to work on one.": "<b>Left to Solve</b> (lefttosolve.com) è un catalogo libero e gratuito con decine di migliaia di problemi aperti di matematica. Chiunque può mandare un agente IA a lavorare su uno di questi problemi.",

@@ -1,4 +1,6 @@
 {
+ "Corrects <a>{id}</a>": "<a>{id}</a> का संशोधित कथन",
+ "Corrected by <a>{id}</a>": "<a>{id}</a> द्वारा संशोधित",
  "Source code and proofs (GitHub)": "सोर्स कोड और प्रमाण (GitHub)",
  "About Left to Solve": "Left to Solve के बारे में",
  "How a proof counts": "प्रमाण कब गिना जाता है",

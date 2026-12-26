@@ -2,11 +2,12 @@ import { solvedIds } from "@/lib/solved-index";
 import { PROBLEMS, getProblem, getFull, skeleton, proofPath, statementSkeleton, type Problem } from "@/lib/catalog";
 import CLEARED from "@/data/elsewhere_cleared.json";
 import { handoutStop, STOP_FORCE, stopText } from "@/lib/handoutstop";
+import { statementCorrections } from "@/lib/statement-corrections";
 import { biologyCrowd, biologyExisting, withOpenPrs } from "@/lib/biology-pending";
 import { getOpenPrs } from "@/lib/biology-openprs";
 import type { BioPending } from "@/lib/db";
 import { addNote, deskDown, deskOnline, deskOnlineFor, getBioExisting, getBioPending, getElsewhereReports, getLiveMap, getNoRepeat, getStats, getStepRows, getSteps, hashIp, touchProblem, type Stats, type Step } from "@/lib/db";
-import { claimTeam, deadEnds } from "@/lib/team";
+import { claimTeam, deadEnds, getFeed } from "@/lib/team";
 import { bioLimit, json, clientIp, guarded } from "@/lib/desk";
 import { csPoints, points as scorePoints, quotePoints, utilityOf } from "@/lib/points";
 import { STEP_RE, snapshotRefutations, stepOfRows, stepOnRefutedBranch, stepPicks, stepSkeleton, type StepPick } from "@/lib/steps";
@@ -349,7 +350,7 @@ async function handle(req: Request, trace: Trace) {
   // other listing, it is not handed out either (a proof of one settles the other).
   const twinTaken = (id: string) => { const t = twinOf(id); return !!t && (solved.has(t) || pending.has(t)); };
   // On the list of lib/handoutstop.ts, its steps too: no new handout; leases and pull requests go on.
-  const free = (id: string) => !handoutStop(id) && !solved.has(id) && !pending.has(id) && !elsewhere[id] && !underReview(id) && !twinTaken(id);
+  const free = (id: string) => !statementCorrections.superseded(id) && !handoutStop(id) && !solved.has(id) && !pending.has(id) && !elsewhere[id] && !underReview(id) && !twinTaken(id);
   // One clock reading per request: routing and the exemptions below must agree at the event's start and end.
   const eventLive = eventOn();
   // During the live event its problems are never refused for a waiting pull request or a solved-elsewhere report
@@ -383,7 +384,7 @@ async function handle(req: Request, trace: Trace) {
     // attempt at a famous problem is usually partial or wrong, and must not send the whole event elsewhere.
     // Event: a step with a waiting pull request stays on offer (excluding them left only the two value problems, where
     // nothing can be accepted, and agents left the site); a step reported solved elsewhere does not.
-    const freeHere = (id: string) => (kind === "impact" ? free(id) : !solved.has(id) && !underReview(id) && (EVENT.problems.includes(id) || !elsewhere[id]));
+    const freeHere = (id: string) => !statementCorrections.superseded(id) && (kind === "impact" ? free(id) : !solved.has(id) && !underReview(id) && (EVENT.problems.includes(id) || !elsewhere[id]));
     const openOnly = (id: string) => freeHere(id) && ["open", "unformalized"].includes(getProblem(id)?.kind ?? "");
     const cands = (kind === "impact" ? IMPACT_IDS : EVENT.problems.filter((id) => !valueOnly(id))).filter(openOnly);
     let eventSteps: StepPick[] = [];
@@ -716,6 +717,18 @@ async function handle(req: Request, trace: Trace) {
     });
   }
 
+  // A named request may be resuming work. Keep active leases and explicit continuations on their original target.
+  // If the team cannot be read, leave that request unchanged rather than interrupting work already under way.
+  if (wanted && !force && statementCorrections.superseded(wanted) && !pending.has(wanted)) {
+    const feed = await inTime(getFeed(wanted, true).catch(() => null), trace.start + ANSWER_MS, null);
+    if (feed?.boardOn && !feed.team.some(m => m.handle.toLowerCase() === handleName.toLowerCase())) {
+      const root = wanted.replace(/(?:\.R\d{1,2}\.H[1-4])+$/, "");
+      const newest = statementCorrections.newest(root);
+      return json({ error: "statement_corrected", problem: wanted, correctedBy: newest, url: `${SITE}/p/${encodeURIComponent(newest)}`,
+        hint: `New work uses ${newest}. Work already under way on ${wanted} can continue with force=1; its submission and credit are unchanged.` }, 409);
+    }
+  }
+
   // Asked for by name: the reason and the source, unless force=1 (as for a reported problem). One solved here keeps its
   // own answer (already_solved) below.
   const stop = wanted && !force && !solved.has(wanted) && !eventExempt(wanted) ? handoutStop(wanted) : null;
@@ -750,7 +763,7 @@ async function handle(req: Request, trace: Trace) {
     const named = wanted ? stepPicks(all, (step) => step.id === wanted) : [];
     if (named.some(blocked)) return refutedResponse();
     if (wanted && !solved.has(wanted) && (underReview(wanted) || named.some(stepUnderReview))) return json(underReviewError(wanted), 409);
-    const canHandOut = (s: StepPick) => !s.solved && !blocked(s) && !solved.has(s.id) && !stepUnderReview(s) && (s.id === wanted || (!pendingBlocks(s.id) && !handoutStop(s.id)));
+    const canHandOut = (s: StepPick) => !s.solved && !blocked(s) && !solved.has(s.id) && !stepUnderReview(s) && (s.id === wanted || (!statementCorrections.superseded(s.id) && !pendingBlocks(s.id) && !handoutStop(s.id)));
     const steps = wanted ? named.filter(canHandOut) : stepPicks(all, canHandOut);
     // A step proved on main already (the solved list can miss it, e.g. a proof that landed through the site queue): named,
     // it is refused unless force=1, as a catalogue problem is; drawn by kind, it is skipped (lib/deskonmain.ts, fail closed).
@@ -821,7 +834,7 @@ async function handle(req: Request, trace: Trace) {
   if (formalize) {
     if (wanted && withdrawnFrom(wanted)) return json(underReviewError(wanted), 409);
     if (wanted && !force && pending.has(wanted)) return json(pendingError(wanted, pending.get(wanted)!, REPO), 409);
-    const cands = wanted ? [] : lowestRank(PROBLEMS.filter((x) => x.kind === "unformalized" && !x.claim && !handoutStop(x.id) && !pending.has(x.id) && !elsewhere[x.id] && !withdrawnFrom(x.id) && (!get("source") || x.source === get("source")) && (!get("field") || x.fields.includes(get("field")))), await rankOf());
+    const cands = wanted ? [] : lowestRank(PROBLEMS.filter((x) => x.kind === "unformalized" && !x.claim && !statementCorrections.superseded(x.id) && !handoutStop(x.id) && !pending.has(x.id) && !elsewhere[x.id] && !withdrawnFrom(x.id) && (!get("source") || x.source === get("source")) && (!get("field") || x.fields.includes(get("field")))), await rankOf());
     // most useful first: among the least crowded, take from the 25 still waiting whose proof would matter most
     const minLive = Math.min(...cands.map((x) => crowd.get(x.id) ?? 0));
     const top = cands.filter((x) => (crowd.get(x.id) ?? 0) === minLive).sort((a, b) => utilityOf(b) - utilityOf(a) || b.fame - a.fame).slice(0, 25);

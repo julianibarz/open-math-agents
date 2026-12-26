@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { splitLean } from "../lib/auditstatic.ts";
+import { correctionId, correctionHeaderErrors } from "../lib/corrections.ts";
 
 const dir = path.join(process.cwd(), "statements");
 const san = (id) => "S_" + id.replace(/[^A-Za-z0-9]/g, "_");
@@ -41,16 +42,24 @@ const originals = new Map(Object.values(records).map(r => [r.id, null]));
 
 const out = {};
 if (fs.existsSync(dir)) {
+  const ids = new Set(fs.readdirSync(dir).filter(f => f.endsWith(".lean")).map(f => f.slice(0, -5)));
   for (const f of fs.readdirSync(dir)) {
     if (!f.endsWith(".lean")) continue;
     const id = f.slice(0, -5);
     const src = fs.readFileSync(path.join(dir, f), "utf8");
+    // (a correction says so on its first line: an ordinary problem whose id ends in -c<k> stays as it is)
+    const correction = /^-- corrects:/.test(src) ? correctionId(id) : null;
+    if (correction) {
+      const errors = correctionHeaderErrors(id, src, ids);
+      if (errors.length) throw new Error(`${f}: ${errors.join("; ")}`);
+    }
     if (originals.has(id)) originals.set(id, src.replaceAll("\r\n", "\n"));
     out[id] = {
       decl: `OMA.${san(id)}.main`,
       module: `OMAStatements.${san(id)}`,
       lean: signature(src),
       file: `statements/${f}`,
+      ...(correction ? { corrects: correction.parent } : {}),
     };
   }
 }
