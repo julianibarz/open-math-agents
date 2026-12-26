@@ -100,6 +100,9 @@ export const ESCROW_FROM = Date.parse("2026-11-30T16:00:00Z");
  * steps, dbSteps: step -> its points and reduction), not only those of the credit ledger. A step proof merged then is
  * held until every step of its reduction is proved, and so on up to the catalogue problem, through ledger and store
  * reductions alike. A step proof merged before that date keeps the answer of the ledger's reductions alone.
+ * Setting it: the date must be later than the deploy that sets it (no proof already paid is held), and once set it is
+ * never moved earlier. Only where the store is read (the database's steps): while on, no world is built from a failed
+ * or partial steps read (lib/ledger.ts getWorld).
  */
 export function escrowStoreFrom(v: unknown): number {
   if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}(T[0-9:.]+Z)?$/.test(v.trim())) return NaN;
