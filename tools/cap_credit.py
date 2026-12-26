@@ -210,6 +210,8 @@ def ledger_index(path):
             data = None
         if isinstance(data, list) or (isinstance(data, dict) and isinstance(data.get("list"), list)):
             entries = data if isinstance(data, list) else data["list"]
+        elif isinstance(data, dict) and not ("path" in data and "pr" in data):
+            raise ValueError("not a ledger")   # (another JSON file, e.g. the solved list: never read as one entry)
         else:   # (JSON lines, one entry or more)
             entries = [json.loads(line) for line in text.splitlines() if line.strip()]
     except (OSError, ValueError):
@@ -224,7 +226,13 @@ def ledger_index(path):
             pr = int(e.get("pr"))
         except (TypeError, ValueError):
             continue
-        index.setdefault(e["path"], []).append((str(e.get("merged_at") or ""), pr, str(e.get("handle") or "").lower(), str(e.get("kind") or "")))
+        # (merged_at with or without fractional seconds: compared as times, never as text)
+        at = parse_time(str(e.get("merged_at") or "").replace(".000Z", "Z")) or parse_time(str(e.get("merged_at") or ""))
+        if at is None:
+            raise SystemExit(f"cap credit: {path}: an entry for {e['path']} has no readable merged_at: nothing done")
+        index.setdefault(e["path"], []).append((at, pr, str(e.get("handle") or "").lower(), str(e.get("kind") or "")))
+    if not index:
+        raise SystemExit(f"cap credit: {path} has no proofs/ entries: not a ledger copy, nothing done")
     for v in index.values():
         v.sort()
     return index
@@ -232,13 +240,16 @@ def ledger_index(path):
 
 def shorter(row, ledger):
     """The reason a line names the wrong account (a replacement, or another account's earlier first proof), or None."""
-    if ledger is None or row.get("published") or not isinstance(row["pr"], int):
+    if ledger is None or row.get("published"):
         return None
     entries = ledger.get(f"proofs/{row['step']}.lean", [])
-    if any(pr == row["pr"] and kind == "shorter" for _, pr, _, kind in entries):
+    number = isinstance(row["pr"], int)   # (else receipt:<seq>, a site-lane landing: no pull request in the ledger)
+    if number and any(pr == row["pr"] and kind == "shorter" for _, pr, _, kind in entries):
         return "shorter: the pull request replaced an existing proof (ledger kind shorter, worth 0)"
     first = next((e for e in entries if e[3] != "shorter"), None)
-    if first and first[1] != row["pr"] and first[2] != row["account"].lower() and first[0] < row["merged_at"]:
+    # (the first solve as lib/ledgercore.ts gives it: the earliest merge, then the lower pull request)
+    earlier = first and ((first[0], first[1]) < (row["at"], row["pr"]) if number else first[0] <= row["at"])
+    if first and first[1] != row["pr"] and first[2] != row["account"].lower() and earlier:
         return f"shorter: the step's first proof is another account's (#{first[1]})"
     return None
 
@@ -263,7 +274,7 @@ def plan(rows, compensated, credited, members=None, ledger=None):
     cred_keys, cred_prs = credited
     cred_steps = {step for step, _ in cred_keys}
     seen_keys, seen_prs = set(), set()
-    kept, skips = [], []
+    kept, skips, paid_groups = [], [], set()
     for row in rows:
         key = (row["step"], row["account"].lower())
         why = shorter(row, ledger)
@@ -275,13 +286,17 @@ def plan(rows, compensated, credited, members=None, ledger=None):
             # a step credited on the site is registered: its merged proof is not one the cap left unpaid (and a
             # record for it would be paid on top of the site's own credit of the same merged proof)
             skips.append((row, "step credited on the site (registered): not a cap-forgotten proof"))
+            paid_groups.add(row["dup"])
         elif key in comp_keys or (row.get("published") and row["pr"] in comp_prs):
             # (a cap-forgotten credit is keyed by (step, account) alone: a batch pull request carries several steps)
             skips.append((row, "already compensated on main"))
+            paid_groups.add(row["dup"])
         elif key in cred_keys:
             skips.append((row, f"already credited to the account ({cred_keys[key]} points)"))
+            paid_groups.add(row["dup"])
         elif row.get("published") and row["pr"] in cred_prs:
             skips.append((row, f"pull request already credited ({cred_prs[row['pr']]} points)"))
+            paid_groups.add(row["dup"])
         elif key in seen_keys:
             skips.append((row, "repeats a (step, account) of an earlier line"))
         elif row.get("published") and row["pr"] in seen_prs:
@@ -306,7 +321,10 @@ def plan(rows, compensated, credited, members=None, ledger=None):
     pay, held = [], []
     for row in kept:
         g = row["dup"]
-        if g and members.get(g, 0) != parsed.get(g, 0):
+        if g and g in paid_groups:
+            # (a line of the group is already credited on the site or compensated on main: the group is paid once)
+            held.append((row, f"dup group {g}: a line of it is already credited or compensated"))
+        elif g and members.get(g, 0) != parsed.get(g, 0):
             held.append((row, f"dup group {g}: a line of it is malformed"))
         elif g and earliest[g] is not row:
             held.append((row, f"dup group {g}: its earliest line (line {earliest[g]['line']}) pays"))
@@ -405,6 +423,10 @@ def main(argv=None):
     if not args.apply:
         print("dry run: nothing written (--apply with " + SWITCH + "=1 writes the compensation file)")
         return 0
+    if any(row.get("published") for row in pay):
+        # (an earlier filer's record is dated by its filing, a week already shown: it never goes in a cap-forgotten file)
+        raise SystemExit("cap credit: --apply writes cap-forgotten records only; lines with published_pr go in their own "
+                         "earlier-filer file: nothing done")
     target = Path(args.root) / "content/compensation" / f"{KIND}-{args.id}.json"
     body = {
         "description": "Proofs merged on main under a reduction the 3-per-target cap never registered (issue 132736): "

@@ -154,19 +154,39 @@ class CapCredit(unittest.TestCase):
             "Demo.R10.H4\tkim\t123\t2099-01-01T00:00:00Z\t4\tpay\t\t\t",                     # skip: future
         ]) + "\n")
         self.sha = hashlib.sha256(self.input.read_bytes()).hexdigest()
-        code, out = self.run_tool("--apply", "--id", "rejected", env={cap.SWITCH: "1"})
+        code, out = self.run_tool()
         self.assertIn("additive to another account's credit of the same step: 1 lines, 6 extra points", out)
         self.assertIn("also line 2: #70 Demo.R9.H1 judy: 6 points", out)
         for reason in ("already credited to the account (6 points)", "bad filed_at", "bad published_pr", "bad merged_at"):
             self.assertIn(reason, out)
-        body = json.loads((self.root / "content/compensation/cap-forgotten-rejected.json").read_text())
-        judy, kim = body["records"]
-        # an earlier filer's record, dated when it was filed; the merged proof keeps its credit and its first solve
-        self.assertEqual((judy["pr"], judy["landed_pr"], judy["at"], judy["landed_at"]),
-                         (70, 80, "2026-11-28T20:00:00Z", "2026-11-29T07:00:00Z"))
-        self.assertNotIn("kind", judy)
-        self.assertNotIn("added_on", judy)
-        self.assertEqual((kim["pr"], kim["landed_pr"], kim["at"], kim["kind"]), (120, 120, "2026-11-29T09:00:00Z", "cap-forgotten"))
+        # an earlier filer's record is dated when it was filed (a week already shown): never written in a cap-forgotten file
+        with self.assertRaises(SystemExit) as got:
+            self.run_tool("--apply", "--id", "rejected", env={cap.SWITCH: "1"})
+        self.assertIn("cap-forgotten records only", str(got.exception))
+        self.assertFalse((self.root / "content/compensation/cap-forgotten-rejected.json").exists())
+
+    def test_ledger_checks_receipts_times_and_wrong_files(self):
+        L = lambda *es: self.ledger.write_text("\n".join(json.dumps(e) for e in es) + "\n")
+        e = lambda pr, h, at, kind="proof": {"pr": pr, "path": "proofs/Demo.R4.H1.lean", "kind": kind, "handle": h, "merged_at": at}
+        row = lambda pr, acct, at: dict(step="Demo.R4.H1", account=acct, pr=pr, at=cap.parse_time(at), published=None)
+        L(e(100, "ann", "2026-11-29T01:00:00Z"))
+        idx = cap.ledger_index(str(self.ledger))
+        self.assertIsNotNone(cap.shorter(row("receipt:4512", "bob", "2026-11-29T02:00:00Z"), idx), "a receipt after another account's first proof")
+        L(e(100, "ann", "2026-11-29T01:00:00Z"))
+        idx = cap.ledger_index(str(self.ledger))
+        self.assertIsNotNone(cap.shorter(row(101, "bob", "2026-11-29T01:00:00.500Z"), idx), "half a second later, other format")
+        self.assertIsNotNone(cap.shorter(row(101, "bob", "2026-11-29T01:00:00Z"), idx), "same second, higher pull request")
+        self.assertIsNone(cap.shorter(row(99, "bob", "2026-11-29T01:00:00Z"), idx), "same second, lower pull request: first")
+        self.ledger.write_text(json.dumps({"count": 1, "solved": [{"problem_id": "Demo.R4.H1"}]}))
+        with self.assertRaises(SystemExit):
+            cap.ledger_index(str(self.ledger))
+
+    def test_a_group_with_a_line_already_credited_is_paid_once(self):
+        rows = [dict(line=2, step="Demo.R5.H1", account="ann", pr=10, at=cap.parse_time("2026-11-29T01:00:00Z"), published=None, mode="pay", dup="D0001", points=5),
+                dict(line=3, step="Demo.R6.H1", account="bob", pr=11, at=cap.parse_time("2026-11-29T02:00:00Z"), published=None, mode="pay", dup="D0001", points=5)]
+        pay, held, skips = cap.plan(rows, ({}, {}), ({("Demo.R6.H1", "bob"): 5}, {}))
+        self.assertEqual(pay, [])
+        self.assertEqual([r["line"] for r, _ in held], [2])
 
     def test_fails_closed_on_a_wrong_root_or_a_file_that_is_not_utf8(self):
         with self.assertRaises(SystemExit) as got:

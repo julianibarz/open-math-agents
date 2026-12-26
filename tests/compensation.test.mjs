@@ -489,7 +489,6 @@ test("cap-forgotten files: new ones dated in the week of their commit; one on th
   const { weekStart } = await import("../lib/weekrank.ts");
   const dir = new URL("../content/compensation/", import.meta.url);
   const files = readdirSync(dir).filter((x) => /^cap-forgotten-.+\.json$/.test(x));
-  if (!files.length) return t.skip("no cap-forgotten file here");
   const git = (args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
   let base; // name -> blob sha
   const env = process.env.CAP_BASE_LIST;
@@ -500,6 +499,11 @@ test("cap-forgotten files: new ones dated in the week of their commit; one on th
     try { git(["rev-parse", "--verify", "-q", "HEAD^1"]); } catch { return t.skip("no base commit here"); }
     base = new Map(git(["ls-tree", "HEAD^1", "content/compensation/"]).split("\n").filter(Boolean).map((l) => { const [m, , sha, path] = l.split(/\s+/); return [path.split("/").pop(), sha]; }));
   }
+  // (a file of the base commit never goes away: its credits were shown)
+  for (const f of [...base.keys()].filter((x) => /^cap-forgotten-.+\.json$/.test(x))) assert.ok(files.includes(f), `${f} is on the base commit: never removed`);
+  if (!files.length) return;
+  // (every record of every file read as the site reads it, once per (step, account) across files)
+  const others = readdirSync(dir).filter((x) => x.endsWith(".json") && !files.includes(x)).flatMap((x) => JSON.parse(readFileSync(new URL(x, dir), "utf8")).records ?? []);
   let day;
   try { day = Date.parse(git(["log", "-1", "--format=%cI", "HEAD"]).trim()); } catch { day = Date.now(); }
   const monday = new Date(weekStart(day)).toISOString().slice(0, 10), today = new Date(day).toISOString().slice(0, 10);
@@ -507,7 +511,15 @@ test("cap-forgotten files: new ones dated in the week of their commit; one on th
     const bytes = readFileSync(new URL(f, dir));
     const sha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     if (base.has(f)) { assert.equal(sha, base.get(f), `${f} is on the base commit: never edited`); continue; }
-    for (const r of JSON.parse(bytes.toString("utf8")).records ?? [])
-      assert.ok(r.added_on >= monday && r.added_on <= today, `${f} ${r.problem} ${r.handle}: added_on ${r.added_on} must be in ${monday}..${today}`);
+    const parsed = JSON.parse(bytes.toString("utf8"));
+    assert.ok(Array.isArray(parsed.records) && parsed.records.length, `${f} has a records list`);
+    const out = compensationRecords(parsed.records, REPO);
+    assert.equal(out.length, parsed.records.length, `${f}: every record is read by the site (none dropped)`);
+    assert.equal(compensationRecords([...others, ...parsed.records], REPO).length, compensationRecords(others, REPO).length + out.length, `${f}: no record repeats another file's`);
+    for (const c of out) {
+      assert.equal(c.cap, true, `${f} ${c.problem}: a cap-forgotten file holds cap-forgotten records only`);
+      const d = c.credit.created_at.slice(0, 10);
+      assert.ok(d >= monday && d <= today, `${f} ${c.problem} ${c.credit.handle}: counted on ${d}, must be in ${monday}..${today}`);
+    }
   }
 });
