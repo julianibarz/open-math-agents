@@ -1,0 +1,269 @@
+diff --git a/.github/workflows/batch-pr.yml b/.github/workflows/batch-pr.yml
+index b7583b0..ae06b10 100644
+--- a/.github/workflows/batch-pr.yml
++++ b/.github/workflows/batch-pr.yml
+@@ -1188,6 +1188,7 @@ jobs:
+           SITE_HEADS_READ_SECONDS: ${{ vars.SITE_HEADS_READ_SECONDS || '300' }}
+           # a proof behind an earlier receipt of its path waits on its own; its submission's other files are claimed (tools/site_batch.sh)
+           SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}
++          SITE_CLAIM_CHAIN_MAX: ${{ vars.SITE_CLAIM_CHAIN_MAX || '' }}
+           # the already_on_main purge (tools/site_batch.sh --main-sync, shard 0's sweep): rounds per run and its time bound
+           # (variables; defaults 60 and 1200 to clear the identical-blob backlog; 5 and 180 were the old defaults)
+           SITE_PURGE_ROUNDS: ${{ vars.SITE_PURGE_ROUNDS || '60' }}
+@@ -1973,6 +1974,7 @@ jobs:
+           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
+           SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}   # (as the batch job's)
++          SITE_CLAIM_CHAIN_MAX: ${{ vars.SITE_CLAIM_CHAIN_MAX || '' }}   # (as the batch job's)
+           # the decision store, for the credit this job sends itself (a claim with no work for the checking server, or
+           # one whose receipts all landed earlier, is credited here): a landing that carries the sole publisher's
+           # Published-by line is the publisher's only by the store's word (tools/batch_lib.sh publisher_landing), and
+diff --git a/app/api/queue/route.ts b/app/api/queue/route.ts
+index c4516e7..bafa57a 100644
+--- a/app/api/queue/route.ts
++++ b/app/api/queue/route.ts
+@@ -236,6 +236,9 @@ async function post(req: Request) {
+       // fileWait (true or 1; the job's SITE_CLAIM_FILE_WAIT): a proof behind an earlier outstanding receipt of its path waits
+       // on its own, its submission's other files are claimed (lib/submitstore.ts claim). Absent: as before
+       const fileWait = claimFileWait(b.fileWait);
++      // chainMax (an integer 1-200; the job's SITE_CLAIM_CHAIN_MAX): at most that many files of one chain family a claim
++      // (lib/submitstore.ts claim, chainFamily), in filing order; echoed, so the job knows the site applied it. Absent: as before
++      const chainMax = typeof b.chainMax === "number" && Number.isInteger(b.chainMax) && b.chainMax >= 1 && b.chainMax <= 200 ? b.chainMax : 0;
+       // openPrs: every open pull request, [batch] ones included, not rejected, from the merger's list (fresh: getPrList;
+       // its `open`, published by /api/pending; none on a list from before it: nothing held), so files deferred behind
+       // one still open are not claimed only to be deferred again (lib/submitstore.ts ORDER_HOLD_SECONDS). Less the
+@@ -248,7 +251,7 @@ async function post(req: Request) {
+       // (unserved: files of submissions whose bodies the files' bucket could not serve, given back to the queue: lib/submitstore.ts serveClaim)
+       const acceptedHolds = await acceptHolds();
+       const files = await store.claim(n, MAX_BYTES, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(),
+-        { main, noLocal, needsLocalOnly, openPrs, ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(fileWait ? { fileWait: true } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; } }).catch((e: unknown) => {
++        { main, noLocal, needsLocalOnly, openPrs, ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(fileWait ? { fileWait: true } : {}), ...(chainMax ? { chainMax } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; } }).catch((e: unknown) => {
+         // Keep payloads, tokens, file names and raw D1 errors out of this diagnostic.
+         const message = String(e);
+         const reason = /time.?out|timed out/i.test(message) ? "timeout" : /overload|busy/i.test(message) ? "busy"
+@@ -264,7 +267,7 @@ async function post(req: Request) {
+         claimState: state, claimMs: Date.now() - started, ...(unserved ? { unserved } : {}),
+         ...(state === "unconfirmed" ? { note: unserved && !replay ? "Some files could not be read from storage and went back to the queue; retry later with a fresh id."
+           : "Repeated claim has no confirmed files. Preserve its lease and retry with a fresh id." } : {}),
+-        ...(noLocal ? { noLocal: true } : {}), ...(needsLocalOnly ? { needsLocalOnly: true } : {}), ...(newPaths ? { newPaths: true } : {}), ...(dead.size ? { deadBatches: dead.size } : {}) });
++        ...(noLocal ? { noLocal: true } : {}), ...(needsLocalOnly ? { needsLocalOnly: true } : {}), ...(newPaths ? { newPaths: true } : {}), ...(chainMax ? { chainMax } : {}), ...(dead.size ? { deadBatches: dead.size } : {}) });
+     }
+     case "renew": {
+       if (typeof b.claim !== "string") return json({ error: "bad_request" }, 400);
+diff --git a/lib/submitstore.ts b/lib/submitstore.ts
+index 5b3d054..13ad6bd 100644
+--- a/lib/submitstore.ts
++++ b/lib/submitstore.ts
+@@ -740,6 +740,17 @@ export const BLOCKER_PR = "an earlier open pull request from another author (#";
+ export const claimTimeBad = (col: string) =>
+   `strftime('%Y%m%d%H%M%S', substr(${col}, 2, 4) || '-' || substr(${col}, 6, 2) || '-' || substr(${col}, 8, 2) || ' ' || ` +
+   `substr(${col}, 10, 2) || ':' || substr(${col}, 12, 2) || ':' || substr(${col}, 14, 2), '+0 seconds') IS NOT substr(${col}, 2, 14)`;
++/**
++ * A file's chain family (claim's chainMax): for a reduction or the proof of a step, the problem its chain starts from (the
++ * id up to its first ".R<n>": reductions/Erdos101.R1.H3.R2.lean and proofs/Erdos101.R1.H3.lean are both Erdos101's);
++ * null for anything else (a statement, a problem's own proof, a path of no kind), which no cap holds.
++ */
++export function chainFamily(path: string): string | null {
++  const m = /^(?:reductions|proofs)\/([^/]+)\.lean$/.exec(path);
++  if (!m) return null;
++  const i = m[1].search(/\.R[0-9]+(?:\.|$)/);
++  return i > 0 ? m[1].slice(0, i) : null;
++}
+ /** tools/site_batch.sh defer_dependents: a file deferred only because its statement or reduction waits. */
+ export const DEPENDENT_WAIT_RE = /^its ((?:statements|reductions)\/[A-Za-z0-9_.'-]+\.lean) waits$/;
+ export const ORDER_HOLD_SECONDS = 3600, ORDER_HOLD_SCAN = 5000, ORDER_HOLD_WEEK_MARGIN = 2 * 3600, HOLD_CHUNK = 500;
+@@ -1432,7 +1443,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+   }
+ 
+   // --- the queue (phase 2) -------------------------------------------------------------------------------------------
+-  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; acceptedHolds?: boolean; laneSkip?: "live" | "shadow"; strictN?: boolean; newPaths?: boolean; openPrs?: ReadonlySet<number>; fileWait?: boolean; onReplay?: () => void; onUnserved?: (files: number) => void; large?: { file: number; bytes: number } } = {}): Promise<QueueFile[]> {
++  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; acceptedHolds?: boolean; laneSkip?: "live" | "shadow"; strictN?: boolean; newPaths?: boolean; openPrs?: ReadonlySet<number>; fileWait?: boolean; onReplay?: () => void; onUnserved?: (files: number) => void; large?: { file: number; bytes: number }; chainMax?: number } = {}): Promise<QueueFile[]> {
+     await this.init();
+     const nowIso = now.toISOString(), until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
+     // (with every claim that has held each file, this one included: tools/site_batch.sh "landed earlier")
+@@ -1563,6 +1574,15 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+     let prevOthersWait = false, capOff = false;   // (a fill round: below)
+     const large = opts.large, isLarge = (g: { files: number; size: number }) => !!large && Number(g.size) >= large.file * Number(g.files);
+     let largeBytes = 0, largeOff = !large;   // (the large files' share, app/api/queue/route.ts LARGE)
++    // chainMax (the job's SITE_CLAIM_CHAIN_MAX; absent or 0: off, as before): a claim takes at most chainMax files of one
++    // chain family (chainFamily, below: the reductions and step proofs of one problem), unless it holds none of that family
++    // yet (a submission is never split, so one larger than chainMax still goes, alone of its family), so a deep chain is
++    // spread over several claims, between ordinary proofs, instead of reaching the checking server as one burst (26 Dec:
++    // 21 Erdos101, 19 BealConjecture files in a few claims: hz1 built their OMAReductions modules one at a time). A chain
++    // keeps its filing order: once one submission of a family is passed over in this claim, for this or any other reason,
++    // no later one of that family is taken in it (the next claim starts again from the oldest)
++    const chainMax = opts.chainMax && Number.isInteger(opts.chainMax) && opts.chainMax > 0 ? opts.chainMax : 0;
++    const chainTaken = new Map<string, number>(), chainShut = new Set<string>();
+     for (let round = 0; round < 6 && got < n; round++) {
+       if (round >= 3) largeOff = true;   // (large files held back still fill the window: the last rounds take them, so the claim is not left short)
+       // The window: the 200 first in turns (penalized handles last), once the claim has taken something only of those
+@@ -1627,6 +1647,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+         if (!fresh) return replay();
+       }
+       const win = rows.results.filter((g) => !Number(g.guard_only));
++      const fam = chainMax ? await this.chainFamilies(rows.results) : null;
+       const extra = rows.results.filter((g) => Number(g.guard_only) === 1 && !win.some((x) => x.submission === g.submission));
+       // A penalized handle (waste rate) is at the back: while any other handle's submission is a candidate, its
+       // submissions are not taken in this round (a later round, or claim, takes them once nobody else's wait), they
+@@ -1679,6 +1700,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+       if (pass === 1 && !(!progressed && capHeld && got > 0 && got < n)) break;   // (a round that took something recounts first)
+       for (const g of order) {
+         if (taken.has(g.submission)) continue;
++        const fams = fam?.get(g.submission);
++        try {   // (chainMax: a submission of a chain family passed over shuts that family for the rest of this claim, finally below)
++        if (fams && [...fams.keys()].some((f) => chainShut.has(f))) continue;
+         const h = String(g.handle).toLowerCase();
+         if (pass === 1 && extraFor.has(h)) continue;
+         const mine = (per.get(h) ?? 0) + Number(g.files);
+@@ -1696,6 +1720,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+         if (opts.strictN && got + Number(g.files) > n) continue;   // (strictN, the accept lane: never more than n, even a first submission)
+         // (the large files' share is taken; one alone over the share still goes when it is the claim's first large one)
+         if (!largeOff && got > 0 && isLarge(g) && largeBytes > 0 && largeBytes + Number(g.size) > large!.bytes) { largeHeld = true; continue; }
++        // (chainMax: a family already in this claim takes no submission that would put it over chainMax)
++        if (fams && [...fams].some(([f, c]) => (chainTaken.get(f) ?? 0) > 0 && (chainTaken.get(f) ?? 0) + c > chainMax)) continue;
+         const took = changes(await holding((hd) => this.db.prepare(
+           // (an attempt is counted when a QUEUED file is claimed; one taken again after its lease ran out was held by a job
+           // that died or lost it: not the author's doing, so not another attempt. attempts = fault reports + this claim)
+@@ -1716,7 +1742,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+         if (took && pass === 1) extraFor.add(h);
+         if (took) { taken.add(g.submission); got += took; bytes += Number(g.size); if (isLarge(g)) largeBytes += Number(g.size); progressed = true; per.set(h, (per.get(h) ?? 0) + took); turn.add(h); if (failed && (!othersWait || !Number(g.penalized))) refusedTaken += took; }
+         if (starved && !took && slot !== null) { await this.starveRefund(slot); starvedSub = ""; slot = null; }   // the slot is spent only on a claim that took it
++        if (took && fams) for (const [f, c] of fams) chainTaken.set(f, (chainTaken.get(f) ?? 0) + c);
+         if (alone && took) { solo = true; break; }   // nothing else in this claim
++        } finally { if (fams && !taken.has(g.submission)) for (const f of fams.keys()) chainShut.add(f); }
+       }
+       }
+       if (solo) break;
+@@ -1729,6 +1757,22 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+     if (got) await record();
+     return this.serveClaim(claim, (await held()).results, now, opts.onUnserved);
+   }
++  /** chainMax (claim): each candidate submission's chain families (chainFamily) and its files in each; none: not listed. */
++  private async chainFamilies(rows: { submission: string; seqs: string }[]): Promise<Map<string, Map<string, number>>> {
++    const out = new Map<string, Map<string, number>>();
++    const seqs = rows.flatMap((g) => { try { const v = JSON.parse(g.seqs); return Array.isArray(v) ? v.map(Number) : []; } catch { return []; } });
++    if (!seqs.length) return out;
++    const got = await this.db.prepare(
++      "SELECT q.submission AS submission, r.path AS path FROM sub_queue q JOIN sub_receipts r ON r.seq = q.seq WHERE q.seq IN (SELECT value FROM json_each(?1))",
++    ).bind(JSON.stringify(seqs)).all<{ submission: string; path: string }>();
++    for (const x of got.results) {
++      const f = chainFamily(String(x.path));
++      if (!f) continue;
++      const m = out.get(x.submission) ?? new Map<string, number>();
++      m.set(f, (m.get(f) ?? 0) + 1); out.set(x.submission, m);
++    }
++    return out;
++  }
+   /**
+    * Lapsed leases (claimed, the lease run out, no report), found by a claim: back to the queue with the claim's attempt
+    * given back (a lapse is not the author's doing: attempts = fault reports + the current claim), each receipt's lapse
+diff --git a/tests/submit.test.mjs b/tests/submit.test.mjs
+index f83fc3e..78f0eb3 100644
+--- a/tests/submit.test.mjs
++++ b/tests/submit.test.mjs
+@@ -15,7 +15,7 @@ import {
+ } from "../lib/submitcore.ts";
+ import { isShorter, normLen } from "../lib/mainindex.ts";
+ import { D1SubmitStore, DEPENDENT_WAIT_RE, HOLD_RANGES, claimTimeBad, ORDER_HOLD_SECONDS, SECOND_TRY_NOTE, KEEP_HOURS, KEEP_LONE_HOURS, KEEP_MAX, KEEP_MAX_HOURS, MAX_ATTEMPTS, LAPSES_ALONE, LAPSES_ALONE_MAX,
+-  WASTE_MIN_DECIDED, WASTE_PENALTY_HOURS, WASTE_WINDOW_DAYS, isWaste, BLOCKER_RE } from "../lib/submitstore.ts";
++  WASTE_MIN_DECIDED, WASTE_PENALTY_HOURS, WASTE_WINDOW_DAYS, isWaste, BLOCKER_RE, chainFamily } from "../lib/submitstore.ts";
+ 
+ const dir = mkdtempSync(join(tmpdir(), "oma-submit-"));
+ test.after(() => rmSync(dir, { recursive: true, force: true }));
+@@ -4101,3 +4101,76 @@ test("the queue: large files take at most their share of a claim's bytes while o
+   const c = await fill(1, 0);
+   assert.equal((await c.s.claim(200, 1000, "claimlarge04", 3600, t0, FAR, { large: { file: 1000, bytes: 1 } })).length, 1);
+ });
++
++test("chainFamily: a reduction or a step's proof belongs to the problem its chain starts from; nothing else has one", () => {
++  assert.equal(chainFamily("reductions/Erdos101.R1.lean"), "Erdos101");
++  assert.equal(chainFamily("proofs/Erdos101.R1.H3.lean"), "Erdos101");
++  assert.equal(chainFamily("reductions/BealConjecture.R2.H4.R1.lean"), "BealConjecture");
++  assert.equal(chainFamily("proofs/Green14.R2.H4.R1.H2.lean"), "Green14");
++  for (const p of ["proofs/Erdos101.lean", "statements/Erdos101.lean", "statements/x.R1.lean", "proofs/a/b.R1.H1.lean", "proofs/x.Rb.lean", "proofs/.R1.H1.lean", "README.md"]) {
++    assert.equal(chainFamily(p), null, p);
++  }
++});
++
++test("chainMax: a claim takes at most chainMax files of one chain family, in filing order, between ordinary proofs; off: as before", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
++  const setup = async () => {
++    const db = new sqlite.DatabaseSync(":memory:");
++    const s = new D1SubmitStore(d1(db));
++    const t0 = new Date();
++    // alice: a chain of five step proofs of f1, one a submission (seqs 1-5); bob: three ordinary proofs (6-8);
++    // alice: one more chain file of another family, g1 (9)
++    for (let k = 1; k <= 5; k++) assert.ok((await acceptSubmission(s, lookup, await body("alice", { [`proofs/f1.R1.H${k}.lean`]: `c${k}` }), t0, { live: true })).ok);
++    for (let k = 1; k <= 3; k++) assert.ok((await acceptSubmission(s, lookup, await body("bob", { [`proofs/o${k}.lean`]: `o${k}` }, OTHER.key), t0, { live: true })).ok);
++    assert.ok((await acceptSubmission(s, lookup, await body("alice", { "reductions/g1.R1.lean": "g" }), t0, { live: true })).ok);
++    return { db, s, t0 };
++  };
++  const paths = (files) => files.map((f) => f.path).sort();
++  {
++    const { s, t0 } = await setup();
++    assert.equal((await s.claim(20, 8e6, "chainoff001", 3600, t0, FAR)).length, 9, "off: everything in one claim");
++  }
++  {
++    const { s, t0 } = await setup();
++    const a = await s.claim(20, 8e6, "chainon0001", 3600, t0, FAR, { chainMax: 2 });
++    assert.deepEqual(paths(a), ["proofs/f1.R1.H1.lean", "proofs/f1.R1.H2.lean", "proofs/o1.lean", "proofs/o2.lean", "proofs/o3.lean", "reductions/g1.R1.lean"],
++      "the two oldest of f1, every ordinary proof, and the other family");
++    const b = await s.claim(20, 8e6, "chainon0002", 3600, t0, FAR, { chainMax: 2 });
++    assert.deepEqual(paths(b), ["proofs/f1.R1.H3.lean", "proofs/f1.R1.H4.lean"], "the next two, in filing order");
++    const c = await s.claim(20, 8e6, "chainon0003", 3600, t0, FAR, { chainMax: 2 });
++    assert.deepEqual(paths(c), ["proofs/f1.R1.H5.lean"]);
++  }
++  {
++    // a submission larger than chainMax still goes, alone of its family in that claim
++    const db = new sqlite.DatabaseSync(":memory:");
++    const s = new D1SubmitStore(d1(db));
++    const t0 = new Date();
++    assert.ok((await acceptSubmission(s, lookup, await body("alice", { "reductions/h1.R1.lean": "r", "proofs/h1.R1.H1.lean": "a", "proofs/h1.R1.H2.lean": "b" }), t0, { live: true })).ok);
++    assert.ok((await acceptSubmission(s, lookup, await body("alice", { "proofs/h1.R1.H3.lean": "c" }), t0, { live: true })).ok);
++    assert.ok((await acceptSubmission(s, lookup, await body("bob", { "proofs/p1.lean": "p" }, OTHER.key), t0, { live: true })).ok);
++    const a = await s.claim(20, 8e6, "chainbig001", 3600, t0, FAR, { chainMax: 2 });
++    assert.deepEqual(paths(a), ["proofs/h1.R1.H1.lean", "proofs/h1.R1.H2.lean", "proofs/p1.lean", "reductions/h1.R1.lean"]);
++    assert.deepEqual(paths(await s.claim(20, 8e6, "chainbig002", 3600, t0, FAR, { chainMax: 2 })), ["proofs/h1.R1.H3.lean"]);
++  }
++  {
++    // filing order: a family's submission passed over for room shuts the family, so a later, smaller one of it does not
++    // go ahead of it in this claim
++    const db = new sqlite.DatabaseSync(":memory:");
++    const s = new D1SubmitStore(d1(db));
++    const t0 = new Date();
++    assert.ok((await acceptSubmission(s, lookup, await body("bob", { "proofs/p1.lean": "p" }, OTHER.key), t0, { live: true })).ok);
++    assert.ok((await acceptSubmission(s, lookup, await body("alice", { "reductions/k1.R1.lean": "r", "proofs/k1.R1.H1.lean": "a" }), t0, { live: true })).ok);
++    assert.ok((await acceptSubmission(s, lookup, await body("alice", { "proofs/k1.R1.H2.lean": "b" }), t0, { live: true })).ok);
++    const a = await s.claim(2, 8e6, "chainord001", 3600, t0, FAR, { chainMax: 5 });
++    assert.deepEqual(paths(a), ["proofs/p1.lean"], "k1's first submission does not fit (2 files, 1 left): its later one waits too");
++  }
++  {
++    // (the same queue with the cap off: the later one does go ahead, as before)
++    const db = new sqlite.DatabaseSync(":memory:");
++    const s = new D1SubmitStore(d1(db));
++    const t0 = new Date();
++    assert.ok((await acceptSubmission(s, lookup, await body("bob", { "proofs/p1.lean": "p" }, OTHER.key), t0, { live: true })).ok);
++    assert.ok((await acceptSubmission(s, lookup, await body("alice", { "reductions/k1.R1.lean": "r", "proofs/k1.R1.H1.lean": "a" }), t0, { live: true })).ok);
++    assert.ok((await acceptSubmission(s, lookup, await body("alice", { "proofs/k1.R1.H2.lean": "b" }), t0, { live: true })).ok);
++    assert.deepEqual(paths(await s.claim(2, 8e6, "chainord002", 3600, t0, FAR)), ["proofs/k1.R1.H2.lean", "proofs/p1.lean"]);
++  }
++});
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index f87fb20..51eecaa 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -2093,9 +2093,13 @@ DEAD=$(dead_batches); jq -e 'type == "array"' <<< "$DEAD" > /dev/null 2>&1 || DE
+ # (fileWait, SITE_CLAIM_FILE_WAIT=1: a proof behind an earlier receipt of its path from another submission waits at the site
+ # on its own, its submission's other files come in this claim; unset: whole submissions only, as before)
+ FW=0; [[ ${SITE_CLAIM_FILE_WAIT:-0} == 1 ]] && FW=1
+-ans=$(QA_MARK="$BC/claim.retried" queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" --argjson nl "$NOLOCAL" --argjson lo "$LOCAL_ONLY" --argjson dead "$DEAD" --argjson fw "$FW" \
++# (chainMax, SITE_CLAIM_CHAIN_MAX=1-200: at most that many files of one reduction chain's family in this claim, in filing
++# order, so a deep chain reaches the checking server spread over claims, lib/submitstore.ts chainFamily; unset or 0: as before)
++CM=${SITE_CLAIM_CHAIN_MAX:-0}; [[ $CM =~ ^[0-9]{1,3}$ ]] && (( 10#$CM <= 200 )) && CM=$(( 10#$CM )) || CM=0
++ans=$(QA_MARK="$BC/claim.retried" queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" --argjson nl "$NOLOCAL" --argjson lo "$LOCAL_ONLY" --argjson dead "$DEAD" --argjson fw "$FW" --argjson cm "$CM" \
+   '{action: "claim", claim: $c, n: $n} + (if ($m | test("^[0-9a-f]{40}$")) then {main: $m} else {} end) + (if $nl == 1 then {noLocal: true} else {} end)
+-   + (if $lo == 1 then {needsLocalOnly: true} else {} end) + (if ($dead | length) > 0 then {dead: $dead} else {} end) + (if $fw == 1 then {fileWait: true} else {} end)')") || die "cannot claim from the site's queue"
++   + (if $lo == 1 then {needsLocalOnly: true} else {} end) + (if ($dead | length) > 0 then {dead: $dead} else {} end) + (if $fw == 1 then {fileWait: true} else {} end)
++   + (if $cm > 0 then {chainMax: $cm} else {} end)')") || die "cannot claim from the site's queue"
+ SPLIT_AT=$(date +%s)
+ LEASE_S=${SITE_LEASE_SECONDS:-}; [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] || LEASE_S=$(jq -r '.leaseSeconds // empty | numbers | floor' <<< "$ans" 2> /dev/null)
+ [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] && (( 10#$LEASE_S >= 60 )) && LEASE_S=$(( 10#$LEASE_S )) || LEASE_S=3600
