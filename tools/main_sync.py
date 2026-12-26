@@ -64,7 +64,9 @@ fetch nothing (every read-only git call here runs with GIT_NO_LAZY_FETCH=1); no 
     can admit an accept lane receipt checked at one of them (lib/acceptadmit.ts: only when BASE's and COMMIT's facts
     are the same too). Left out (unknown: such receipts stay deferred) when BASE is not on COMMIT's first-parent line in
     the clone, the range reaches a shallow boundary, there are more than BETWEEN_MAX, or git fails or runs out of time.
-    Nothing fetched (one ls-tree per commit, trees only).
+    Nothing fetched (one ls-tree per commit, trees only). Computed only when MAIN_SYNC_BETWEEN is "1" (else never sent,
+    nothing run: the site's OMA_ACCEPT_BETWEEN off needs none), and within BETWEEN_MAX_S of its own (and the deadline):
+    past it, left out, so the chunks are written and the index still publishes.
 Chunks: at most MAX entries (MAIN_SYNC_MAX is 2,000) and BYTES of JSON (the site reads at most 512,000 bytes a call).
 """
 import hashlib, io, json, os, re, signal, subprocess, sys, tempfile, threading, time
@@ -90,6 +92,7 @@ CATALOGUE_DIRS = ["content/proposals", "content/physics/problems"]   # lib/maini
 FLAGGED_MAX = 5000                                                 # lib/mainindex.ts MAIN_FLAGGED_MAX
 FLAGGED_MAX_BYTES = 200000                                         # lib/mainindex.ts MAIN_FLAGGED_MAX_BYTES
 BETWEEN_MAX = 500                                                  # lib/mainindex.ts MAIN_BETWEEN_MAX
+BETWEEN_MAX_S = 5.0                                                # between()'s own time budget (then left out)
 FLAG_RE = re.compile(r"^[A-Za-z0-9_.'-]{1,128}$")
 
 
@@ -481,6 +484,8 @@ def between(ws, commit, base, end=None):
     as COMMIT's (a change made and reverted between two syncs: those commits left out, so never admitted)."""
     if not base or base == commit:
         return None
+    own = time.time() + BETWEEN_MAX_S
+    end = own if end is None else min(end, own)
     def tm():
         t = left(end)
         return FETCH_MAX_S if t is None else max(0.5, min(FETCH_MAX_S, t))
@@ -563,7 +568,7 @@ def main():
     commit, base, added, removed = plan(ws, commit, base, deadline(), os.environ.get("MAIN_SYNC_ADDED_INDEX") or None,
                                         read_backfill(os.environ.get("MAIN_SYNC_BACKFILL")) if base else ())
     bodies = chunks(commit, base, added, removed, sync_id, observed, expect, expect_sync, facts(ws, commit, deadline()),
-                    between(ws, commit, base, deadline()))
+                    between(ws, commit, base, deadline()) if os.environ.get("MAIN_SYNC_BETWEEN") == "1" else None)
     os.makedirs(outdir, exist_ok=True)
     for i, b in enumerate(bodies, 1):
         with open(os.path.join(outdir, f"{i:04d}.json"), "w") as f: json.dump(b, f, separators=(",", ":"))

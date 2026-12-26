@@ -120,5 +120,26 @@ if node --version > /dev/null 2>&1; then
   [[ $site == '[null,1500]' ]] || fail "10. the site's parse of the facts' own chunk: $site"
 fi
 
+# 11. between (a'): computed only when MAIN_SYNC_BETWEEN is "1" (else no key, nothing run); within its own time budget:
+# a slow git leaves it out (None) and the chunks are still written
+echo "theorem s3 : True" > "$fx/seed/statements/s3.lean"; cm=$(commit mid)
+echo "theorem s4 : True" > "$fx/seed/statements/s4.lean"; ct=$(commit tip)
+delta() {  # <outdir> [env...]: the last body's between (or "absent")
+  rm -rf "$1"; env "${@:2}" python3 -I "$here/tools/main_sync.py" "$fx/seed" "$ct" "$cm~1" "$1" sync-b-1 2026-12-19T10:00:00Z > /dev/null || { echo ERR; return; }
+  jq -c 'if has("between") then .between else "absent" end' "$(ls "$1"/*.json | sort | tail -1)"
+}
+[[ $(delta "$fx/o11a") == '"absent"' ]] || fail "11a. switch absent: between sent"
+[[ $(delta "$fx/o11b" MAIN_SYNC_BETWEEN=1) == "[\"$cm\"]" ]] || fail "11b. switch on: $(delta "$fx/o11b" MAIN_SYNC_BETWEEN=1)"
+slow=$(cd "$here/tools" && timeout 60 python3 -c '
+import sys, time; sys.argv = ["x"]; import main_sync as m
+real = m.git
+def slow(ws, *a, **k):
+    if a and a[0] == "ls-tree": time.sleep(2)
+    return real(ws, *a, **k)
+m.git = slow; m.BETWEEN_MAX_S = 1.0
+t = time.time(); r = m.between(sys.argv[0] if False else "'"$fx/seed"'", "'"$ct"'", "'"$cm"'~1")
+print(r, round(time.time() - t))' 2>&1)
+[[ $slow == "None "[0-4] ]] || fail "11c. a slow between left out within its budget: $slow"
+
 if (( FAILS )); then echo "main sync facts: $FAILS FAILED"; exit 1; fi
 echo "main sync facts: all checks passed"
