@@ -3560,6 +3560,85 @@ retip() {
   log "main moved since the plan ($HELD_N paths, none of this landing's): the landing made on ${new:0:12}"
   LIVE=$new; C=$c
 }
+# --- the already-proved rules at the push (.github/site-land-recheck "on" on main; 26 Dec) ----------------------------
+# Until now a lane judged a file's twin, target and ancestors (tools/lint.py lineage) only inside lint, at its check: on
+# the main the check was prepared on (tools/batch_check.sh stage_lint_base), often an hour old by the push, or with the
+# checking server's answer, whose lint named no base (lint skips those rules then, silently). Two steps of Dec 22
+# (receipts 96830, 96998) landed so, under a proof already on main. With the switch on, right before each push the lane
+# runs tools/landing_recheck.py, the accept mirror's gate (tools/accept_mirror.sh recheck_on_live), on the EXACT main it
+# pushes onto: a file it refuses is rejected ("already proved at the push: ..."); two files of this push that settle
+# each other: the later one keeps its place (held_by). Missing or unreadable base files, a failed run or an answer not
+# understood: HOLD, never pass: every file of the push keeps its place, planned again after a pause, with the reason
+# logged; after SITE_LAND_RECHECK_FAILS (3) such failures in a row the lane stops pushing (one error), its files keep
+# their place. The switch file is told by its blob (no read): "on" and a newline. Absent or anything else: as before.
+LAND_RECHECK_ON=b3d86404ab540b6e27a80c1e6db0d9c0113e2ddd
+LR_FAILS=0; LR_REJ=0; LR_WHY=""
+land_recheck_on() {   # ("on" with or without its newline, as land_coalesce_on; ls-tree failing: off, as before)
+  local row
+  row=$(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree "$1" -- .github/site-land-recheck 2>/dev/null) || return 1
+  [[ $row == $'100644 blob '"$LAND_RECHECK_ON"$'\t.github/site-land-recheck' ||
+     $row == $'100644 blob e8fd903040e47074997a7e14b6fcb3e41f6606d6\t.github/site-land-recheck' ]]
+}
+# land_recheck: 0 push (the switch off, or nothing refused or held); 1 plan again (files refused or held, or the
+# recheck failed: nothing deferred, the same files planned again after a pause, review r1 P1); 2 the lane stops
+# (SITE_LAND_RECHECK_FAILS failures in a row: land_finish keeps their place, stop=recheck); 3 no time left for it
+# (land_until, the run's deadline or the landing's bound: the caller stops as at every cut step, not a failure)
+land_recheck() {
+  local i reason winner rc=0 n=0 max=${SITE_LAND_RECHECK_FAILS:-3} w=180 r
+  [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
+  land_recheck_on "$LIVE" || return 0
+  # (its time: 180 s at most, cut at land_until, 60 s before the run's deadline and at the landing's bound, review r1 P1)
+  w=$(lu_cap "$w")
+  (( deadline == 0 )) || { r=$(( deadline - 60 - $(date +%s) )); (( r < w )) && w=$r; }
+  (( LAND_WAIT_T0 == 0 || land_wait_max == 0 || land_until > 0 )) || { r=$(( LAND_WAIT_T0 + land_wait_max - $(date +%s) )); (( r < w )) && w=$r; }
+  (( w >= 20 )) || return 3
+  : > "$BC/land-recheck.err"; : > "$BC/land-recheck.json"
+  for i in "${LANDED[@]}"; do printf '%s\t%s\t%s\t%s\n' "$i" "${PATHS[$i]}" "${BLOB[$i]}" "${SEQ[$i]}"; done |
+    jq -Rn '[inputs | split("\t") | {index: (.[0] | tonumber), path: .[1], blob: .[2], seq: (.[3] | tonumber)}]' > "$BC/land-recheck-in.json" 2>> "$BC/land-recheck.err" || rc=1
+  (( rc )) || timeout -k 5 "$w" python3 -I "$ROOT/tools/landing_recheck.py" "$WS" "$LIVE" "$BC/land-recheck-in.json" \
+    > "$BC/land-recheck.json" 2>> "$BC/land-recheck.err" || rc=$?
+  # (cut by the time it was given, less than its own 180 s: no time, not a failure of the recheck)
+  if (( rc == 124 || rc == 137 )) && (( w < 180 )); then log "already-proved recheck at the push: cut at ${w}s (the time left): no push"; return 3; fi
+  # (the answer must name exactly the files asked about, in order, each an object of exactly index, reason and held_by:
+  # an integer index, a reason null or of the gate's own form, a held_by null or another file asked about; r1 P1)
+  (( rc )) || jq -es --slurpfile input "$BC/land-recheck-in.json" '
+      ($input[0] | map(.index)) as $asked |
+      length == 1 and (.[0] | type == "array" and map(.index) == $asked and
+      all(.[]; type == "object" and (keys == ["held_by", "index", "reason"]) and
+        (.index | type == "number" and (tojson | test("^[0-9]+$"))) and
+        (.reason == null or (.reason | type == "string" and startswith("already_proved:") and length <= 240)) and
+        (.held_by == null or (.held_by as $w | ($w | type == "number" and (tojson | test("^[0-9]+$"))) and .reason == null and .index != $w and ($asked | index([$w])) != null))))' \
+      "$BC/land-recheck.json" > /dev/null 2>> "$BC/land-recheck.err" || rc=1
+  if (( rc )); then lr_failed "$rc"; return $?; fi
+  while IFS=$'\t' read -r i winner; do
+    [[ $i =~ ^[0-9]+$ && $winner =~ ^[0-9]+$ ]] || { echo "an answer line not read: $i $winner" >> "$BC/land-recheck.err"; lr_failed 1; return $?; }
+    keep_place "$i" "settled by receipt ${SEQ[$winner]} (${PATHS[$winner]}) of the same push if that lands: tried again"; n=$(( n + 1 ))
+    log "${PATHS[$i]} (receipt ${SEQ[$i]}): held at the push for receipt ${SEQ[$winner]} (${PATHS[$winner]}), which settles it"
+  done < <(jq -r '.[] | select(.held_by != null) | [.index, .held_by] | @tsv' "$BC/land-recheck.json")
+  while IFS=$'\t' read -r i reason; do
+    [[ $i =~ ^[0-9]+$ ]] || { echo "an answer line not read: $i" >> "$BC/land-recheck.err"; lr_failed 1; return $?; }
+    VERDICT[$i]=rejected; REASON[$i]="already proved at the push: ${reason#already_proved:}"; n=$(( n + 1 )); LR_REJ=$(( LR_REJ + 1 ))
+    log "${PATHS[$i]} (receipt ${SEQ[$i]}): ${REASON[$i]}"
+  done < <(jq -r '.[] | select(.reason != null) | [.index, (.reason | gsub("[\t\n\r]"; " "))] | @tsv' "$BC/land-recheck.json")
+  LR_FAILS=0   # (a recheck that ran and was read: the count of failures in a row starts again)
+  (( n == 0 )) || return 1
+  return 0
+}
+# lr_failed <exit>: one more failure of the recheck in a row (logged): 1 plan again, 2 the lane stops (r2 P1: every
+# failure is counted, an answer line not read too)
+lr_failed() {
+  local max=${SITE_LAND_RECHECK_FAILS:-3}
+  [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
+  {
+    LR_FAILS=$(( LR_FAILS + 1 ))
+    LR_WHY=$(tr -s '[:space:][:cntrl:]' ' ' < "$BC/land-recheck.err" 2>/dev/null | cut -c1-160); [[ -n ${LR_WHY// /} ]] || LR_WHY="no answer understood (exit $1)"
+    # (nothing deferred here: the same files are planned again after the caller's pause; after max failures in a row the
+    # lane stops and land_finish keeps their place, review r1 P1)
+    log "already-proved recheck at the push: could not run on ${LIVE:0:12} ($LR_WHY), failure $LR_FAILS of $max in a row: the ${#LANDED[@]} files held, nothing pushed"
+    (( LR_FAILS < max )) || return 2
+    return 1
+  }
+}
 lu_flags() {  # under land_until: the review flags at $1 read (and cached: flags_of) within it, so plan() reads them here
   # (from the cache only: FLAGS_CACHE_ONLY). 0 once they are cached (or no land_until: plan() reads them as before);
   # 1 when they are not (the read cut at land_until or at 60 s, or failed): the wave then does not reach plan()
@@ -4133,6 +4212,15 @@ if (( has_accepted )); then
     # nothing pushed, no push counted; the loop's iters bound it)
     rt=0; retip || rt=$?
     if (( rt == 2 )); then lu_sleep 1; continue; fi
+    # (.github/site-land-recheck "on": the already-proved rules on the exact main pushed onto, land_recheck)
+    lr=0; land_recheck || lr=$?
+    if (( lr == 1 )); then KEPT=0; lu_sleep $(( LR_FAILS ? 30 : 1 )); continue; fi
+    if (( lr == 2 )); then stop=recheck; last_refusal=$LR_WHY; log "error: the already-proved recheck at the push failed $LR_FAILS times in a row ($LR_WHY): this lane pushes nothing more in this run; its files keep their place"; break; fi
+    if (( lr == 3 )); then
+      if (( land_until > 0 )); then lu_stop "no time left for the already-proved recheck"; return 0; fi
+      if land_wait_reaches 20; then stop=landwait; log "the landing's bound (${land_wait_max}s after the checks) leaves no time for the already-proved recheck: no more pushes"; break; fi
+      stop=deadline; log "the run's deadline leaves no time for the already-proved recheck: no more pushes"; break
+    fi
     # (the final reservation of every landed path, while .github/path-reserve is on on the main pushed onto
     # (tools/path_reserve.sh; Julian's P1, 19 Dec 13:36Z): each path as its receipt's own landing (never held by that
     # receipt's own acceptance); a path the site reserved for ANOTHER receipt credited at acceptance keeps its place,
@@ -4230,6 +4318,7 @@ fi
 # early return skipped it): pushes whose answers were lost looked for on main, the keeps of files refused alone, and
 # every accepted file not pushed back to the queue, keeping its place. Run again, it changes nothing
 land_finish() {
+  (( LR_REJ == 0 )) || log "already-proved recheck at the push: $LR_REJ files of this claim refused on the main they were pushed onto"
   (( has_accepted )) || return 0
   # the last pushes may have landed with their answers lost, and no fetch since: main once more
   if (( ${#TRIED_C[@]} )) && lu_fetch 2>/dev/null; then
@@ -4259,6 +4348,7 @@ land_finish() {
       elif [[ $stop == outage ]]; then keep_place "$i" "the push to main failed (${last_refusal}), a push with no file too: GitHub, not a file; tried again"
       elif [[ $stop == closed ]]; then keep_place "$i" "main refuses every push for a reason no file controls (${last_refusal}): tried again"
       elif [[ $stop == publisher ]]; then keep_place "$i" "not landed by the publisher in this run (${last_refusal}): tried again"
+      elif [[ $stop == recheck ]]; then keep_place "$i" "the already-proved recheck at the push could not run (${last_refusal}): tried again"
       elif [[ ${ONEAUTH[$i]:-0} == 1 ]]; then   # one of its author's files is refused: at least "lone" (an end in time)
         keep_place "$i" "not pushed alone in this run; last refused in a push of only its author's files (${SMALL[$i]} files): tried again"; KEEP[$i]=lone
       elif [[ -n ${KEPT_BEFORE[$i]:-} ]] && (( ! any_landed )); then   # the job's budget never breaks a run of lone keeps
