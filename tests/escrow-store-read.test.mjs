@@ -105,37 +105,16 @@ test("switch off: as before, a failed steps read still builds a world", async ()
   assert.ok(w.credits.length > 0);
 });
 
-test("switch on, no world at hand: every step proof from the date is held on board, solved list and profile (never paid for the moment)", async () => {
-  const kv = fakeKV(); globalThis.__KV = kv; globalThis.__STORE_FROM = STORE;
-  const L = await import(`../lib/ledger.ts?isolate=${++iso}`);
-  const { mergeBoard, mergeSolved } = await import("../lib/ledgercore.ts");
-  const w = await L.holdingWorld();
-  assert.deepEqual(w.compensation ?? [], [], "no compensation: whether a step's is held needs the ledger");
-  const row = (id, handle, points, at) => ({ problem_id: id, handle, agent: null, model: null, polarity: "proof", pr_url: `https://github.com/example/demo/pull/${points}`, points, contributors: null, created_at: at });
-  const dbSolved = [row("Demo.R7.H1", "ann", 19, "2026-12-02T00:00:00.000Z"), row("Demo.R7.H2", "bob", 18, "2026-11-20T00:00:00.000Z"), row("Other", "cy", 30, "2026-12-02T00:00:00.000Z")];
-  const extra = extraCredits(w, dbSolved);
-  const board = mergeBoard(["ann", "bob", "cy"].map((h) => ({ handle: h, solved: 1, disproofs: 0, points: dbSolved.find((r) => r.handle === h).points, agent: null, model: null, claims: 0, handed_back: 0, last_seen: null })), undefined, dbSolved, undefined, extra, w);
-  assert.deepEqual(["ann", "bob", "cy"].map((h) => board.find((r) => r.handle === h).points), [0, 18, 30]);
-  assert.deepEqual(mergeSolved(dbSolved, extra, w).map((s) => s.points), [0, 18, 30]);
-  const p = mergeProfile({ handle: "ann", solutions: [{ ...dbSolved[0], handle: undefined }], points: 19, live: [], events: [], claims: 0 }, "ann", w, dbSolved, extra);
-  assert.equal(p.points, 0);
-  globalThis.__STORE_FROM = undefined;
-  assert.equal(await (await import(`../lib/ledger.ts?isolate=${++iso}`)).holdingWorld(), null, "switch off: the database's rows as before");
-});
-
-test("both switches on, the statement holds' D1 read fails: holdingWorld still holds the steps and every mo-* statement (never the database's rows)", async () => {
+test("both switches on, the statement holds' D1 read fails: no world is built from it (an error, never fail-closed holds)", async () => {
   const kv = fakeKV(); globalThis.__KV = kv; globalThis.__STORE_FROM = STORE; globalThis.__STMT_FROM = "2026-12-01";
   globalThis.__HOLDS = { v: 2, upTo: "2026-12-09", built: "2026-12-09T00:00:00.000Z", known: "mo-5", s: { "mo-5": ["2026-12-02", "r", "k5"] } };
   globalThis.__D1 = { prepare: () => ({ bind: () => ({}) }), async batch() { throw new Error("D1 down"); } };
   try {
+    putLedger(kv, list, "a");
     const L = await import(`../lib/ledger.ts?isolate=${++iso}`);
-    await assert.rejects(L.getWorld(async () => []), "the full world is not built from it (nothing published)");
-    const w = await L.holdingWorld();
-    assert.ok(w, "a holding world, not null");
-    const p = (id, at) => ({ problem_id: id, handle: "ann", polarity: "proof", created_at: at, pr_url: "https://github.com/example/demo/pull/9", points: 5 });
-    assert.ok(w.held(p("mo-5", "2026-12-03T00:00:00.000Z")), "a mo-* proof from the date: held");
-    assert.ok(w.held(p("mo-77", "2026-12-03T00:00:00.000Z")), "any mo-* statement: held (fails closed)");
-    assert.ok(w.held(p("Demo.R7.H1", "2026-12-03T00:00:00.000Z")), "a step proof from the store date: held");
-    assert.equal(w.held(p("mo-5", "2026-11-20T00:00:00.000Z")), false, "before the date: as before");
+    await assert.rejects(L.getWorld(async () => [{ id: "Demo.R7.H1", points: 19, reduction: "Demo.R7" }]));
+    assert.equal("holdingWorld" in L, false, "no world of fail-closed holds exists any more");
+    assert.equal(L.holdSwitchOn(), true);
   } finally { globalThis.__STMT_FROM = undefined; globalThis.__D1 = undefined; globalThis.__STORE_FROM = undefined; }
+  assert.equal((await import(`../lib/ledger.ts?isolate=${++iso}`)).holdSwitchOn(), false);
 });

@@ -1008,7 +1008,9 @@ async function ledgerBase(): Promise<LedgerBase | null> {
       return value;
     } catch (e) {
       console.error("ledger", e);
-      return BASE?.value ?? await holdingBase().catch(() => null);
+      // (the last good base, or none: with a hold switch on, withLedger then answers an error, never a world made from a
+      // failed read of the holds or the steps, which could show a total lower for a moment)
+      return BASE?.value ?? null;
     }
   })().finally(() => {
     if (BASE_FLIGHT.get("base")?.p === p) BASE_FLIGHT.delete("base");
@@ -1017,16 +1019,6 @@ async function ledgerBase(): Promise<LedgerBase | null> {
   return p;
 }
 
-/** (OMA_ESCROW_STORE_FROM on) With no base yet: one that holds every step proof from the date (lib/ledger.ts
- * holdingWorld), marked part, so nothing is shared or published from it. null with the switch off. */
-async function holdingBase(): Promise<LedgerBase | null> {
-  const L = await import("@/lib/ledger");
-  const world = await L.holdingWorld();
-  if (!world) return null;
-  // (no solved list: none of its rows can be shown, so a failure here is no points rather than the database's rows)
-  const solved = await solvedDb().catch(() => []);
-  return { L, read: 0, part: true, world, solved, solvedAt: readAt(SOLVED_FN, {}), extra: L.extraCredits(world, solved) };
-}
 /** After a build, every person's part of the ledger for the profile pages (lib/profileslicekv.ts), in the background: at
  * most every 4 minutes for the whole network, and never from a base without the database's solved list or the ledger
  * (the last good slices stay). */
@@ -1047,10 +1039,7 @@ async function withLedger<T>(key: string, raw: () => Promise<T>, merge: (v: T, b
   const [v, b] = await Promise.all([raw(), ledgerBase()]);
   // (a hold switch on: never the database's rows as they are, which pay what is held; the last good copy, kept by
   // cachedIfOk's callers, or an error)
-  const holdsOn = async () => {
-    const { escrowStoreFromEnv, statementHoldsClosed } = await import("@/lib/holdsenv");
-    return Number.isFinite(escrowStoreFromEnv()) || statementHoldsClosed().size > 0;
-  };
+  const holdsOn = async () => (await import("@/lib/holdsenv")).holdSwitchOn();
   if (!b) {
     if (await holdsOn()) throw new Error("ledger: no base while a hold switch is on");
     return { value: v, ok: false };
