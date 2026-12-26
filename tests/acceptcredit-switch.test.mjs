@@ -877,3 +877,39 @@ test("r10-11: FINAL off, a landing of a path a provisional row waits on keeps it
   assert.equal(f.db.prepare("SELECT at FROM sub_landed_commit WHERE seq = 2").get()?.at, ACCEPTED);
   assert.ok(landedWith > 1, "written in the landing's own batch");
 });
+
+test("r10-12: FINAL on, a late owed answer about an attempt before the mirror's landing sets no new retry timer", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[4], true);
+  await f.accept();
+  await redeploy(f, {OMA_ACCEPT_CREDIT_FINAL:"1"});
+  t.mock.timers.setTime(Date.parse(LANDED));
+  assert.equal((await queue("mirrored", {seqs:[1], mirror_sha:MIRROR})).body.updated, 1);
+  assert.equal((await queue("credit", {results:[{seq:1, credit:"owed"}]})).body.updated, 1);
+  assert.equal(f.db.prepare("SELECT credit_due FROM sub_queue WHERE seq = 1").get().credit_due, null);
+  assert.deepEqual((await owed()).map(([s]) => s), [1]);
+  // held keeps its own due time (a real answer about a later attempt)
+  assert.equal((await queue("credit", {results:[{seq:1, credit:"held", due:"2027-01-01T00:00:00.000Z"}]})).body.updated, 1);
+  assert.equal(f.db.prepare("SELECT credit_due FROM sub_queue WHERE seq = 1").get().credit_due, "2027-01-01T00:00:00.000Z");
+});
+
+test("r10-13: both switches off, an acceptance retry of a row credited at acceptance answers main's fields (no accepted)", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[4], true);
+  assert.equal((await f.accept()).body.results[0].accepted, true, "on: said");
+  await redeploy(f, {OMA_ACCEPT_CREDIT:"0", OMA_ACCEPT_CREDIT_FINAL:"0"});
+  const r = (await f.accept()).body.results[0];
+  assert.equal("accepted" in r, false);
+});
+
+test("r10-14: both switches off, an accept table without credited_at: an ordinary landing with its commit time lands", async t => {
+  t.mock.timers.enable({apis:["Date"], now:new Date(ACCEPTED)});
+  const f = await setup(t, MODES[0], true);
+  f.db.exec("DROP TABLE IF EXISTS sub_accept; CREATE TABLE sub_accept (seq INTEGER PRIMARY KEY, claim TEXT, would_credit INTEGER)");
+  await redeploy(f, {});
+  const r = await f.store.report(CLAIM, [{seq:1, outcome:"landed", sha:LATER, committedAt:ACCEPTED}], new Date(LANDED));
+  assert.ok(r);
+  assert.equal(f.db.prepare("SELECT state FROM sub_queue WHERE seq = 1").get().state, "landed");
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM sub_landed_commit").get().n, 0, "main keeps none");
+  assert.equal((await queue("credit", {results:[{seq:1, credit:"ok"}]})).body.updated, 1);
+});

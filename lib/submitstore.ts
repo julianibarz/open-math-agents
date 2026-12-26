@@ -781,12 +781,17 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private blobs: BlobStoreOpts;
   private creditFinal: boolean;
   private acceptTable: boolean | null = null;
-  /** Whether the accept table exists here (made by lib/acceptshadow.ts ensureAcceptSchema): once found, kept. */
+  /** Whether the accept table has its credited_at column here (lib/acceptshadow.ts ensureAcceptSchema; without it no row
+   * is provisional): once found, kept; a missing one is asked again, so a later upgrade is seen. */
   private async hasAcceptTable(): Promise<boolean> {
     if (this.acceptTable) return true;
-    const r = await this.db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'sub_accept'").first<{ x: number }>();
-    this.acceptTable = Boolean(r);
-    return this.acceptTable;
+    try {
+      await this.db.prepare("SELECT credited_at FROM sub_accept LIMIT 0").all();
+      return (this.acceptTable = true);
+    } catch (e) {
+      if (/no such table|no such column/i.test(String(e))) return false;
+      throw e;
+    }
   }
   readonly blobStats: BlobStats = { put: 0, exists: 0, putFailed: 0, got: 0, getFailed: 0 };
   readonly mirrorStats: MirrorStats = { put: 0, exists: 0, failed: 0, got: 0, getFailed: 0 };
@@ -3159,17 +3164,21 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       // ok, or refused (the ledger's answer is final): none, and owed() never selects them
       // An in-flight award may be acknowledged after mirror requeue, while its credit label is still retained.
       const due = r.credit === "held" ? (r.due ?? null) : r.credit === "ok" || r.credit === "refused" ? null : (r.due ?? new Date(now.getTime() + 2 * 3600_000).toISOString());
+      // (final credit on: a retry timer for an accepted row the mirror has already landed is a late answer about an earlier
+      // attempt; the landing ended it, so the row stays due now, in the same statement)
+      const dueSql = this.creditFinal && accepted.has(r.seq)
+        ? `CASE WHEN state = 'accepted' AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.mirror_state = 'done') AND ?2 NOT IN ('held', 'ok', 'refused') THEN NULL ELSE ?3 END` : "?3";
       n += changes(await this.db.prepare(
         !this.creditFinal
           // (main's update, and never a row left provisional by an earlier final-credit deployment: PROVISIONAL_ROW)
           ? `UPDATE sub_queue SET credit = ?, credit_due = ?, updated_at = ? WHERE seq = ? AND (state IN ('landed', 'accepted') OR (? = 'ok' AND credit IS NOT NULL)) AND (credit IS NULL OR credit != 'ok')
-            ${accepted.has(r.seq) ? `AND NOT ${PROVISIONAL_ROW("sub_queue")}` : ""}`
-          : `UPDATE sub_queue SET credit = ?, credit_due = ?, updated_at = ? WHERE seq = ?
+            ${accepted.has(r.seq) && await this.hasAcceptTable() ? `AND NOT ${PROVISIONAL_ROW("sub_queue")}` : ""}`
+          : `UPDATE sub_queue SET credit = ?2, credit_due = ${dueSql}, updated_at = ?4 WHERE seq = ?5
           AND (state = 'landed' ${accepted.has(r.seq) ? `OR (state = 'accepted' AND
             ((${ACCEPT_FINAL("sub_queue.seq")} AND landed_at IS NOT NULL) OR EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = sub_queue.seq AND a.credited_at IS NOT NULL)))` : ""}
-            OR (? = 'ok' AND credit IS NOT NULL AND landed_at IS NOT NULL))
+            OR (?2 = 'ok' AND credit IS NOT NULL AND landed_at IS NOT NULL))
           AND (credit IS NULL OR credit NOT IN ('ok', 'refused'))`,
-      ).bind(r.credit, due, now.toISOString(), r.seq, r.credit).run());
+      ).bind(...(this.creditFinal ? [null, r.credit, due, now.toISOString(), r.seq] : [r.credit, due, now.toISOString(), r.seq, r.credit])).run());
     }
     if (n) this.countsMem = null;
     return n;

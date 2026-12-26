@@ -675,7 +675,8 @@ export async function acceptShadow(db: D1Like, claim: string, files: AcceptFile[
     // (from the row's own record, whatever the switches: credited_at, set at acceptance or by the mirror's latch for the
     // receipt that owns the credit; a duplicate the mirror latched without credit has none)
     credited: x.state === "accepted" && x.credited_at !== null,
-    ...(x.state === "accepted" ? { accepted: true as const } : {}),
+    // (accepted: with a credit switch on, or for a row still provisional (final credit's record); main's fields otherwise)
+    ...(x.state === "accepted" && (deps.live || deps.creditFinal || x.credited_at === null) ? { accepted: true as const } : {}),
   }));
 }
 
