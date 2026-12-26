@@ -286,3 +286,12 @@ test("the rankings made from the list's copy and the slices are those of the who
     assert.ok(sum(want) >= total);
   } finally { Date.now = before; }
 });
+
+test("weekly ranks of the whole ledger: a cap-forgotten compensation pays against the database's credit of its step, as lib/tablesmake.ts", async () => {
+  const L = await import("../lib/ledger.ts");
+  const rec = { handle: "alice", problem: "Demo.R4.H1", pr: "receipt:4512", points: 20, landed_pr: "receipt:4512", landed_at: "2026-11-29T00:00:00Z", at: "2026-11-29T00:00:00Z", kind: "cap-forgotten", added_on: "2026-12-26", reason: "EXAMPLE" };
+  const world = L.computeWorld([], () => undefined, new Map(), "example/demo", L.ESCROW_FROM, [], [rec]);
+  const row = { problem_id: "Demo.R4.H1", handle: "alice", agent: null, model: null, polarity: "proof", pr_url: "https://github.com/example/demo/pull/90", points: 12, contributors: null, created_at: "2026-12-20T00:00:00Z" };
+  const credits = [...rankCredits(world, [row], L.extraCredits(world, [row]), [])];
+  assert.equal(credits.filter((c) => c.handle.toLowerCase() === "alice").reduce((n, c) => n + c.points, 0), 20, "12 + max(0, 20 - 12)");
+});

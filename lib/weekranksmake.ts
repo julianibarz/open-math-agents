@@ -1,7 +1,7 @@
 import "server-only";
 import { getProblem, SETTLED } from "@/lib/catalog";
 import { outcomeOf, type Outcome } from "@/lib/outcome";
-import { COMPENSATION_PREFIX, CS_PREFIX, isCompensation, mergeSolved, PHYSICS_PREFIX, prKey, type Credit, type World } from "@/lib/ledgercore";
+import { capRepriced, COMPENSATION_PREFIX, CS_PREFIX, isCompensation, mergeSolved, PHYSICS_PREFIX, prKey, type Credit, type World } from "@/lib/ledgercore";
 import type { Solved } from "@/lib/db";
 import type { RankCredit } from "@/lib/weekrank";
 
@@ -65,8 +65,10 @@ export function* rankCredits(world: World, solved: Solved[], extra: Credit[], la
       put(s, true);
     }
   }
+  // (a cap-forgotten compensation pays against every normal row of its person counted here, as lib/tablesmake.ts ranksOf)
+  const counted = [...people.values()].flatMap((rows) => rows.map((r) => r.s));
   for (const [k, rows] of people) yield* personCredits(rows, (world.byHandle.get(k) ?? []).filter((c) => !isCompensation(c.problem_id)));
-  yield* pointCredits(extra);
+  yield* pointCredits(capRepriced(extra, world, counted));
 }
 
 /** One person's rows as credits: those of the solved list, then the later proofs. merged: the person's accepted proofs in the ledger,

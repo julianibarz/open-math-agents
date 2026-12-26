@@ -455,3 +455,18 @@ test("cap-forgotten and first-author-refused for the same account: both paid at 
   const page = readFileSync(new URL("../components/ProfileHistory.tsx", import.meta.url), "utf8");
   assert.match(page, /rows\.some\(\(c\) => c\.kind === "cap-forgotten"\) && <> And proofs merged under a reduction/);
 });
+
+test("cap-forgotten on the board: paid against the database's credit of the step, as on the profile (the ledger may lack that credit)", () => {
+  // (a site-lane landing: the ledger has no entry of alice's proof; the database credits the step to her, 12)
+  const rec = { handle: "alice", problem: "Demo.R4.H1", pr: "receipt:4512", points: 20, landed_pr: "receipt:4512", landed_at: "2026-11-29T00:00:00Z", at: "2026-11-29T00:00:00Z", kind: core.CAP_FORGOTTEN, added_on: "2026-12-26", reason: "cap-forgotten (EXAMPLE)" };
+  const w = computeWorld([], () => undefined, new Map(), REPO, core.ESCROW_FROM, [], [rec]);
+  const row = { problem_id: "Demo.R4.H1", handle: "alice", agent: null, model: null, polarity: "proof", pr_url: "https://github.com/example/demo/pull/90", points: 12, contributors: null, created_at: "2026-12-20T00:00:00Z" };
+  const extra = extraCredits(w, [row]);
+  const board = mergeBoard([{ handle: "alice", solved: 1, disproofs: 0, points: 12, agent: null, model: null, claims: 0, handed_back: 0, last_seen: null }], undefined, [row], undefined, extra, w);
+  const p = mergeProfile({ handle: "alice", solutions: [{ ...row, handle: undefined }], points: 12, live: [], events: [], claims: 0 }, "alice", w, [row], extra);
+  assert.equal(p.points, 20, "12 + max(0, 20 - 12)");
+  assert.equal(board.find((r) => r.handle === "alice").points, p.points);
+  // the same below the database's 200 rows (the board built from the solved list)
+  const full = Array.from({ length: 200 }, (_, i) => ({ handle: `h${i}`, solved: 1, disproofs: 0, points: 50, agent: null, model: null, claims: 0, handed_back: 0, last_seen: null }));
+  assert.equal(mergeBoard(full, undefined, [row], undefined, extra, w).find((r) => r.handle === "alice")?.points ?? p.points, p.points);
+});

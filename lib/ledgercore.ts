@@ -400,6 +400,27 @@ export const compensationHeld = (held: World["held"], r: CompensationCredit) =>
  */
 export const capPaid = (r: CompensationCredit, paid: number | undefined) =>
   r.cap && paid !== undefined && paid > 0 ? Math.max(0, r.credit.points - paid) : r.credit.points;
+/**
+ * `extra` with each cap-forgotten compensation credit paid capPaid against `normal`, the normal rows a page counts (its own
+ * rows of the database and the ledger, after escrow): the board and the weekly ranks pay what the profile pays, not the
+ * world's figure (made from the ledger's credits alone, which may lack the database's credit of the step).
+ */
+export function capRepriced(extra: Credit[], world: World, normal: Iterable<{ problem_id: string; handle?: string; points: number }>): Credit[] {
+  const caps = (world.compensation ?? []).filter((r) => r.cap);
+  if (!caps.length) return extra;
+  const keys = new Set(caps.map((r) => capKey(r.problem, r.credit.handle)));
+  const paid = new Map<string, number>();
+  for (const s of normal) {
+    if (isCompensation(s.problem_id) || !s.handle) continue;
+    const k = capKey(s.problem_id, s.handle);
+    if (keys.has(k)) paid.set(k, (paid.get(k) ?? 0) + s.points);
+  }
+  const byCredit = new Map(caps.map((r) => [`${r.credit.problem_id} ${r.credit.handle.toLowerCase()}`, r]));
+  return extra.map((c) => {
+    const r = isCompensation(c.problem_id) ? byCredit.get(`${c.problem_id} ${c.handle.toLowerCase()}`) : undefined;
+    return r ? { ...c, points: capPaid(r, paid.get(capKey(r.problem, r.credit.handle))) } : c;
+  });
+}
 /** The key capPaid's callers index the normal credits by: the step and the account in lower case. */
 export const capKey = (problem: string, handle: string) => `${problem} ${handle.toLowerCase()}`;
 /** One person's compensations for the profile (Profile["compensation"]), newest first; held as compensationHeld. Made
@@ -787,9 +808,11 @@ export function mergeBoard(
       changed = true;
     }
     if (!changed && !extra.length && dbBoard.length < 200) return dbBoard;
-    for (const s of chrono(escrowSolved(world, dbSolved))) if (!inBoard.has(s.handle.toLowerCase()) && Date.parse(s.created_at) >= since) add(s);
+    const solvedHere = escrowSolved(world, dbSolved);
+    for (const s of chrono(solvedHere)) if (!inBoard.has(s.handle.toLowerCase()) && Date.parse(s.created_at) >= since) add(s);
     const gapFrom = boardAt && solvedAt && boardAt > solvedAt ? solvedAt - 60_000 : Infinity;
-    for (const c of chrono(extra)) {
+    // (a cap-forgotten compensation pays against the database's credit of its step too, as on the profile)
+    for (const c of chrono(capRepriced(extra, world, [...solvedHere, ...extra]))) {
       const t = Date.parse(c.created_at);
       if (t < since) continue;
       // (a compensation is never in the database's board: never left out)
