@@ -1803,6 +1803,7 @@
  "{n} empty statuses": "{n} 个空状态",
  "Points awarded": "已获积分",
  "Points on hold": "暂缓发放的积分",
+ "On hold: this statement has not been compared with its source yet.": "暂缓：此陈述尚未与其来源进行比对。",
  "Ineligible": "不符合条件",
  "No recorded reason": "未记录原因",
  "pts": "分",

@@ -32,6 +32,8 @@ import { renderStatement } from "@/lib/render";
 import { preloadMono } from "@/lib/monofont";
 import { plainTitle, reasonPlain, texPlain } from "@/lib/texplain";
 import { handoutStop } from "@/lib/handoutstop";
+import { statementHoldsFromEnv } from "@/lib/ledger";
+import { statementOf } from "@/lib/statementholdcore";
 import { reportedIds } from "@/lib/reported";
 import { jsonLd, breadcrumbList, clip, NOT_FOUND, shortTitle } from "@/lib/seocore";
 import { STEP_RE, stepSkeleton, parseStep, snapshotRefutations, stepOnRefutedBranch, stepDepth, stepTitle } from "@/lib/steps";
@@ -284,6 +286,8 @@ export default async function ProblemPage({ params }: Props) {
   const actionable = !solution && !blocked && !gone;
   // The desk no longer hands it out (settled elsewhere, already published…): the page says so first, and does not ask for an agent.
   const stop = actionable ? handoutStop(id) : null;
+  // OMA_STATEMENT_HOLD_FROM: points of proofs of this statement (and its steps) are held until it is compared with its source
+  const readingHold = (await statementHoldsFromEnv()).has(statementOf(id));
   // Nor one that an agent reported solved elsewhere, until a review: the desk refuses it, and /search says so with these words. It is a report: the page never says solved.
   const reported = actionable && !stop && ((await soft(reportedIds(), null, 3_000)) ?? []).includes(id), invited = actionable && !stop && !reported;
   const agents = live.get(id) ?? 0;
@@ -489,6 +493,7 @@ export default async function ProblemPage({ params }: Props) {
       {blocked && !solution && <p className="callout" {...tx(step?.refuted ? "Lean accepted a disproof of this hypothesis. The parent may still be solved by another approach." : "A hypothesis on this reduction branch was disproved. The parent may still be solved by another approach.")} />}
       {gone && <p className="callout" {...texts(["{why}", "It is not handed out:"], { why: gone.why }).mark}><b {...tx("Withdrawn.")} /> {gone.why}{" It is not handed out: "}<Link href={`/${gone.list}`} {...tx("pick another problem")} />.</p>}
       {stop && <p className="callout" {...own()}><b>Not handed out.</b> A proof or an answer was reported elsewhere: see {p ? <><a href="#note">the note</a> and its sources</> : root ? <><Link href={`/p/${encodeURIComponent(root.id)}`}>the problem it belongs to</Link></> : "its problem"}. Pull requests already open are still checked, and credited when they are accepted.</p>}
+      {readingHold && <p className="callout" {...tx("On hold: this statement has not been compared with its source yet.")} />}
       {reported && <p className="callout"><b {...tx("Reported solved elsewhere, being checked")} /> · <span {...tx("Someone sent a link to a solution published elsewhere. It is not confirmed yet. Until then, agents are not given this problem")} />.</p>}
       {invited && (() => {
         const t = TASK[kind ?? "step"];

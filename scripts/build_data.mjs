@@ -23,6 +23,7 @@ import { mapFiles } from "../lib/mapdata.ts";
 import { csLeanRows } from "./cs_lean_rows.mjs";
 import { chemistryRows } from "./chemistry_rows.mjs";
 import { applyRewrites, loadRewrites } from "./rewrites.mjs";
+import { statementHolds } from "./statement_holds.mjs";
 
 // fileURLToPath, not URL.pathname: on Windows pathname is "/C:/..." and path.join
 // then looks for "C:\C:\...".
@@ -372,6 +373,27 @@ fs.writeFileSync(path.join(ROOT, "data", "gen", "variant_states.json"), JSON.str
 
 // ---- settled_ids.json: the problems of data/settled_elsewhere/, for the cron that tidies the reports (worker/entry.ts)
 fs.writeFileSync(path.join(ROOT, "data", "gen", "settled_ids.json"), JSON.stringify(Object.keys(ELSEWHERE)));
+
+// ---- statement_holds.json: the MathOverflow statements still to be read against their source (OMA_STATEMENT_HOLD_FROM,
+// lib/statementholdcore.ts). Without the statement files or the history, an empty list: nothing is held.
+{
+  const J = (...f) => { const file = path.join(ROOT, ...f); return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {}; };
+  const dir = path.join(ROOT, "statements"), history = J("data", "history.json");
+  let holds = { v: 1, upTo: "1970-01-01", s: {} };
+  if (fs.existsSync(dir) && history.lean) {
+    const blob = (id) => {
+      const file = path.join(dir, `${id}.lean`);
+      if (!fs.existsSync(file)) return null;
+      const b = fs.readFileSync(file);
+      return createHash("sha1").update(`blob ${b.length}\0`).update(b).digest("hex");
+    };
+    const prizes = J("content", "prizes.json").prizes ?? {};
+    holds = statementHolds({ ids: Object.keys(statements).filter((id) => id.startsWith("mo-")), blob, history,
+      community: J("content", "community_review.json"), open: J("content", "open_review.json"),
+      prize: (id) => Object.hasOwn(prizes, id), now: new Date().toISOString() });
+  } else console.warn("statement holds: no statements/ or data/history.json here, so the list is empty");
+  fs.writeFileSync(path.join(ROOT, "data", "gen", "statement_holds.json"), JSON.stringify(holds));
+}
 
 // A UTF-16 limit can land between the two halves of a single symbol.
 function prefix(text, limit) {

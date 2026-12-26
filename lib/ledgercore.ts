@@ -13,6 +13,7 @@ import type { Kind } from "@/lib/catalog";
 import type { Event, Leader2, Profile, Solved, Stats } from "@/lib/db";
 import { CS_POINTS_FROM, csPoints, PHYSICS_POINTS_FROM, physicsPoints, points as pointsOf } from "@/lib/points";
 import { REDUCTION_FILE_RE, STEP_RE } from "@/lib/steps";
+import { statementOf } from "@/lib/statementholdcore";
 import { SETTLED_ZERO_FROM, settledBefore } from "@/lib/settled";
 import { twinOf } from "@/lib/taken-core";
 
@@ -130,7 +131,7 @@ export type World = {
   handles: number;
   entries: number;
   /** Whether a solution's points are held in escrow (see ESCROW_FROM): a proof of a step of an unreleased tree. */
-  held: (s: Payable) => boolean;
+  held: Held;
   /** What `held` looks at, one row per registered reduction: [id, number of steps, 1 if its tree is released else 0,
    * its author in lower case]. heldFromTable answers as `held` from these rows alone (lib/profileslice.ts). With
    * OMA_ESCROW_STORE_FROM on, every row has three more: [..., 1 if released counting store reductions too, 1 if the
@@ -142,7 +143,13 @@ export type World = {
    * (compensationRows), never from a profile slice. */
   compensation?: CompensationCredit[];
 };
-export type EscrowRow = [string, number, 0 | 1, string] | [string, number, 0 | 1, string, 0 | 1, 0 | 1, number];
+export type EscrowRow = [string, number, 0 | 1, string] | [string, number, 0 | 1, string, 0 | 1, 0 | 1, number] | StatementRow;
+/** OMA_STATEMENT_HOLD_FROM (lib/statementholdcore.ts): ["@<statement>", ms]: proofs of it and of the steps under it merged
+ * from ms are held until it counts as read. Only while the switch is on. */
+export type StatementRow = [string, number];
+/** `held`, and why: "statement" when the statement hold (OMA_STATEMENT_HOLD_FROM) holds it. */
+export type Held = ((s: Payable) => boolean) & { why?: (s: Payable) => "statement" | null };
+const isStatementRow = (r: EscrowRow): r is StatementRow => r.length === 2 && r[0].startsWith("@");
 
 export type Lookup = (id: string) => { difficulty: number; kind: Kind; fame?: number; prize?: string | null; forumPosts?: number; was?: { kind: Kind; fame?: number; until: string } | null } | undefined;
 
@@ -162,6 +169,7 @@ export type Lookup = (id: string) => { difficulty: number; kind: Kind; fame?: nu
 export function computeWorld(
   entries: LedgerEntry[], problem: Lookup, dbSteps: Map<string, { points: number; reduction: string }>, repo: string, escrowFrom = ESCROW_FROM,
   physics: Credit[] = [], compensation: CompensationRecord[] = [], settledFrom = SETTLED_ZERO_FROM, storeFrom = NaN,
+  statementHolds: ReadonlyMap<string, number> = new Map(),
 ): World {
   const sorted = [...entries].sort((a, b) => (a.merged_at < b.merged_at ? -1 : a.merged_at > b.merged_at ? 1 : a.pr - b.pr));
   const url = (n: number) => `https://github.com/${repo}/pull/${n}`;
@@ -363,7 +371,7 @@ export function computeWorld(
     releasedPre.set(rid, ok);
     return ok;
   };
-  const held = (s: Payable) => {
+  const escrowHeld = (s: Payable) => {
     const at = Date.parse(s.created_at);
     if (store && at >= storeFrom) {
       const st = stepOf(s.problem_id);
@@ -380,6 +388,15 @@ export function computeWorld(
     if (s.polarity === "disproof") return reductions.get(st.reduction)?.handle.toLowerCase() === s.handle.toLowerCase();
     return !(store ? isReleasedPre : isReleased)(st.reduction);
   };
+  // OMA_STATEMENT_HOLD_FROM: a statement still to be read holds the proofs of it and of its steps merged from its start
+  const byStatement = (s: Payable) => {
+    if (!statementHolds.size) return false;
+    const from = statementHolds.get(statementOf(s.problem_id));
+    return from !== undefined && Date.parse(s.created_at) >= from;
+  };
+  const held: Held = !statementHolds.size ? escrowHeld : Object.assign((s: Payable) => byStatement(s) || escrowHeld(s), {
+    why: (s: Payable) => (byStatement(s) ? "statement" as const : null),
+  });
   for (const c of credits) {
     if (c.points > 0 && held(c)) {
       c.held = c.points;
@@ -412,10 +429,12 @@ export function computeWorld(
       ...[...reductions.values()].map((r): EscrowRow => [r.id, r.steps.length, isReleasedPre(r.id) ? 1 : 0, r.handle.toLowerCase(), isReleasedStore(r.id) ? 1 : 0, before(r.id) ? 0 : 1, storeFrom]),
       ...[...storeOnly].map(([rid, l]): EscrowRow => [rid, l.length, 0, "", isReleasedStore(rid) ? 1 : 0, 1, storeFrom]),
     ];
+  const tableOf = (): EscrowRow[] => !statementHolds.size ? escrowTable()
+    : [...escrowTable(), ...[...statementHolds].map(([id, from]): EscrowRow => [`@${id}`, from])];
   const people = new Set<string>();
   for (const e of entries) people.add(e.handle.toLowerCase());
   for (const c of physics) people.add(c.handle.toLowerCase());
-  return { credits, firsts, byHandle, events, ids, handles: people.size, entries: entries.length, held, escrowTable, compensation: comp };
+  return { credits, firsts, byHandle, events, ids, handles: people.size, entries: entries.length, held, escrowTable: tableOf, compensation: comp };
 }
 
 /** Ids of physics credits: physics:<problem id>. A colon is in no catalogue, step or reduction id (lib/params.ts
@@ -708,10 +727,20 @@ const stepCount = (ids: string[]) => ids.reduce((n, id) => Math.max(n, Number(/\
 
 /** `held` of a world from its escrowTable alone: the same answer for any solution (the escrow looks only at the step's
  * reduction: its number of steps, whether its tree is released, its author). */
-export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM): (s: Payable) => boolean {
-  const byId = new Map<string, EscrowRow>();
+export function heldFromTable(rows: EscrowRow[], escrowFrom = ESCROW_FROM): Held {
+  const byId = new Map<string, Exclude<EscrowRow, StatementRow>>(), statements = new Map<string, number>();
   let storeFrom = NaN; // (OMA_ESCROW_STORE_FROM: its date, from any row of seven)
-  for (const r of rows) { byId.set(r[0], r); if (r.length === 7) storeFrom = r[6]; }
+  for (const r of rows) {
+    if (isStatementRow(r)) { statements.set(r[0].slice(1), r[1]); continue; }
+    byId.set(r[0], r);
+    if (r.length === 7) storeFrom = r[6];
+  }
+  const escrow = escrowFromRows(byId, escrowFrom, storeFrom);
+  if (!statements.size) return escrow;
+  const byStatement = (s: Payable) => { const from = statements.get(statementOf(s.problem_id)); return from !== undefined && Date.parse(s.created_at) >= from; };
+  return Object.assign((s: Payable) => byStatement(s) || escrow(s), { why: (s: Payable) => (byStatement(s) ? "statement" as const : null) });
+}
+function escrowFromRows(byId: Map<string, Exclude<EscrowRow, StatementRow>>, escrowFrom: number, storeFrom = NaN): (s: Payable) => boolean {
   return (s) => {
     const m = /^(.+)\.H(\d+)$/.exec(s.problem_id);
     const r = m ? byId.get(m[1]) : undefined;
@@ -952,6 +981,9 @@ export function mergeProfile(p0: Profile | null, handle: string, world: World, d
  * compensation records (the world's, or compensationRecords of the bundled files). */
 export function applyProfileSlice(p0: Profile | null, handle: string, slice: ProfileSlice, held: World["held"], comp: CompensationCredit[] = []): Profile | null {
   let p = p0;
+  // (OMA_STATEMENT_HOLD_FROM: a row held because its statement is still to be read says so: reading 1)
+  const why = <T extends { problem_id: string; polarity: string; created_at: string; held?: number }>(row: T): T =>
+    row.held && held.why?.({ ...row, handle }) === "statement" ? { ...row, reading: 1 as const } : row;
   if (p) {
     // The database's own points, less what is held in escrow.
     const original = p.solutions;
@@ -959,7 +991,7 @@ export function applyProfileSlice(p0: Profile | null, handle: string, slice: Pro
     const heldPts = p.solutions.reduce((a, s, i) => a + s.points - solutions[i].points, 0);
     // Only a positive amount actually removed by escrow supports a per-proof explanation.
     if (heldPts) p = { ...p, solutions: solutions.map((row, i) =>
-      row.points < original[i].points ? { ...row, held: original[i].points - row.points } : row),
+      row.points < original[i].points ? why({ ...row, held: original[i].points - row.points }) : row),
       points: Math.max(0, (p.points ?? p.solutions.reduce((a, s) => a + s.points, 0)) - heldPts) };
   }
   const evs = slice.events;
@@ -967,7 +999,7 @@ export function applyProfileSlice(p0: Profile | null, handle: string, slice: Pro
   const known = new Set((p?.solutions ?? []).map((s) => prKey(s.pr_url)));
   // Compensations add points but are listed apart, never as a solution (counts, badges, SEO). They come from the
   // bundled records (compensationRows), not from the slice: a slice row with a compensation id is ignored.
-  const added = slice.rows.filter((r) => !known.has(r.pk) && !isCompensation(r.row.problem_id)).map((r) => ({ ...r.row }));
+  const added = slice.rows.filter((r) => !known.has(r.pk) && !isCompensation(r.row.problem_id)).map((r) => why({ ...r.row }));
   const compensation = compensationRows(comp, handle, held);
   const gained = added.reduce((a, s) => a + s.points, 0) + compensation.reduce((a, c) => a + c.points, 0);
   const withCompensation = compensation.length ? { compensation } : {};

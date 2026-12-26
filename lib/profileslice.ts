@@ -93,8 +93,12 @@ export function joinEscrow(newer: EscrowRow[], older: EscrowRow[]): EscrowRow[] 
   const by = new Map(newer.map((r) => [r[0], r]));
   // (OMA_ESCROW_STORE_FROM: only rows of the same setting of the switch, and the same date, are joined: a row of four
   // and a row of seven do not say the same release, whichever way the switch was turned)
-  const off = newer.length > 0 && newer[0].length === 4, date = newer[0]?.length === 7 ? newer[0][6] : undefined;
+  // (OMA_STATEMENT_HOLD_FROM: a statement row ["@<id>", ms] is the newer table's alone: one the newer has not is
+  // released; it says nothing of the escrow rows' shape)
+  const first = newer.find((r) => r.length !== 2);
+  const off = first?.length === 4, date = first?.length === 7 ? first[6] : undefined;
   for (const o of older) {
+    if (o.length === 2) continue;
     if (off ? o.length !== 4 : date !== undefined && (o.length !== 7 || o[6] !== date)) continue;
     const r = by.get(o[0]);
     if (!r) newer.push(o);
