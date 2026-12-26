@@ -1,0 +1,144 @@
+diff -ruN A/.github/check_source.py B/.github/check_source.py
+--- a/.github/check_source.py
++++ b/.github/check_source.py
+@@ -59,6 +59,7 @@
+ NOT_WHOLE = (KeyError, ValueError, RuntimeError, OSError, EOFError, zipfile.BadZipFile, tarfile.TarError, zlib.error)
+ SHORT = 60  # for what a check can do without
+ SPLITS, SPLIT_SINCE = [4], 0.0  # failed comparisons of main asked in halves, and when the first failed (changes)
++LINES = {}  # main's last 100 commits up to a head, read once a run (main_line, between)
+ SINGLES, SINGLE_MOST = [16], 8  # commits of main read one by one in a run, and the longest failed range read so
+ SPLIT_PATIENCE = 12  # for a comparison that can still be split: GitHub's 500 for a pair is its answer, asked once more
+ LEAN_SECONDS = 240  # for the saved copy of Lean, 3.3 GB: both tries
+@@ -314,7 +315,7 @@
+         SPLIT_SINCE = SPLIT_SINCE or time.monotonic()
+         if not split_on or refused or time.monotonic() - SPLIT_SINCE > 240:
+             raise
+-        line = main_line(base, head) if SINGLES[0] > 0 else None
++        line = main_line(base, head) if SINGLES[0] > 0 else None   # (a refusal reading it: raised, nothing split)
+         if line and len(line) <= SINGLE_MOST and len(line) <= SINGLES[0]:
+             # (26 Dec 09:49Z: one commit, 27ad4fe7, failed every comparison that ended on it, 2 commits or 90, while
+             # every one starting from it answered: halving down to it took 8 splits. A short failed range is read as its
+@@ -323,9 +324,11 @@
+             try:
+                 return singles(line)
+             except Unreadable as failed:
++                if refusal(failed):
++                    raise
+                 log(f"{error}: its {len(line)} commits not read one by one ({failed})")
+-        if len(budget) < 2 or SPLITS[0] <= 0:
+-            raise
++        if len(budget) < 2 or SPLITS[0] <= 0 or not in_window():
++            raise error
+         middle, head = between(base, head)
+         if not middle:
+             raise
+@@ -350,17 +353,45 @@
+     return changes(base, middle, budget)[0] + changes(middle, last["sha"], budget)[0], last
+ 
+ 
++def refusal(error):
++    """A refusal (403, 404, 429: an HTTP status that is neither 5xx nor 422), as against GitHub's own failure."""
++    what = str(error)
++    return bool(re.search(r"HTTP (\d{3})", what) and not re.search(r"HTTP (5\d\d|422)\b", what))
++
++
++def in_window():
++    """Whether a split or a read one by one may still begin: within 240 s of the first failed comparison."""
++    return not SPLIT_SINCE or time.monotonic() - SPLIT_SINCE <= 240
++
++
++def last_commits(head):
++    """main's last 100 commits up to `head`, newest first, each with its parents: asked once a run for each head. A
++    refusal is raised; another failure, or an answer of the wrong shape, gives []."""
++    if head not in LINES:
++        try:
++            commits = api_json(f"commits?sha={urllib.parse.quote(head, safe='')}&per_page=100", patience=SHORT,
++                               fault_patience=SPLIT_PATIENCE)
++            if not isinstance(commits, list) or not all(isinstance(c, dict) and isinstance(c.get("sha"), str) for c in commits):
++                raise Unreadable("not a list of commits")
++        except Unreadable as error:
++            if refusal(error):
++                raise
++            log(f"main's line of commits not read: {error}")
++            commits = []
++        LINES[head] = commits
++    return LINES[head]
++
++
+ def main_line(base, head):
+     """main's first-parent commits after `base` up to `head` (a commit id, or "main"), oldest first, as GitHub lists them
+     (sha, commit, parents); None when `base` is not among the last 100 or that list is not read."""
++    commits = last_commits(head)
+     try:
+-        commits = api_json(f"commits?sha={urllib.parse.quote(head, safe='')}&per_page=100", patience=SHORT)
+         known, line, at = {c["sha"]: c for c in commits}, [], commits[0]["sha"]
+         while at in known and at != base:
+             line.append(known[at])
+             at = (known[at].get("parents") or [{"sha": ""}])[0]["sha"]
+-    except (Unreadable, TypeError, KeyError, IndexError, AttributeError) as error:
+-        log(f"main's line of commits not read: {type(error).__name__}: {error}")
++    except (TypeError, KeyError, IndexError, AttributeError):
+         return None
+     if at != base or not line or not all(re.fullmatch(r"[0-9a-f]{40}", c["sha"]) for c in line):
+         return None
+@@ -371,16 +402,19 @@
+     """(the files that each of `line`'s commits changes against its parent, in order: apply them in this order; GitHub's
+     answer for the last commit)."""
+     files, answer = [], None
++    merges = [c["sha"][:10] for c in line if len(c.get("parents") or []) != 1]
++    if merges:
++        raise Unreadable(f"{merges[0]} is not a commit with one parent")
+     for commit in line:
+-        if len(commit.get("parents") or []) != 1:
+-            raise Unreadable(f"{commit['sha'][:10]} is not a commit with one parent")
+-        if SINGLES[0] <= 0:
++        if SINGLES[0] <= 0 or not in_window():
+             raise Unreadable("no more commits are read one by one in this run")
+         SINGLES[0] -= 1
+         answer = api_json(f"commits/{commit['sha']}", patience=SHORT, fault_patience=SPLIT_PATIENCE)
+-        if answer.get("sha") != commit["sha"] or len(answer.get("files") or []) >= MOST_FILES:
++        listed = answer.get("files") if isinstance(answer, dict) else None
++        if (not isinstance(listed, list) or answer.get("sha") != commit["sha"] or len(listed) >= MOST_FILES
++                or not all(isinstance(f, dict) for f in listed)):
+             raise Unreadable(f"{commit['sha'][:10]}: not its whole list")
+-        files += answer["files"]
++        files += listed
+     return files, answer
+ 
+ 
+@@ -389,12 +423,11 @@
+     there is none. `head` may be "main": its commit is pinned here, so both halves end at the same commit. Not found
+     among main's last 100 commits, `base` is taken as older than all of them: the oldest of the line found is used, and
+     a wrong guess is a comparison GitHub refuses ("main is diverged"), never a wrong list."""
++    commits = last_commits(head)
+     try:
+-        commits = api_json(f"commits?sha={urllib.parse.quote(head, safe='')}&per_page=100", patience=SHORT)
+         known = {c["sha"]: c for c in commits}
+         at, line = commits[0]["sha"], []
+-    except (Unreadable, TypeError, KeyError, IndexError, AttributeError) as error:
+-        log(f"main's line of commits not read: {type(error).__name__}: {error}")
++    except (TypeError, KeyError, IndexError, AttributeError):
+         return "", head
+     while at in known and at != base:
+         line.append(at)
+diff -ruN A/tests/test_check_source.py B/tests/test_check_source.py
+--- a/tests/test_check_source.py
++++ b/tests/test_check_source.py
+@@ -712,7 +712,17 @@
+         ones = {f"commits/{sha}" for sha in line[1:]}
+         self.assertTrue(ones & set(self.github.calls), self.github.calls)
+         self.assertLessEqual(len(ones & set(self.github.calls)), 8)
++        # A refusal reading one commit alone (404): nothing more split or read alone, main's own list
++        sha = "|".join(line[1:])
++        self.github.faults = [{"path": "^compare/(" + "|".join(pairs) + ")$", "code": 500, "body": b"{}", "times": 10 ** 6},
++                              {"path": f"^commits/({sha})$", "code": 404, "body": b"{}", "times": 10 ** 6}]
++        self.rejected({STEP: PROOF}, "already proved: proofs/fixture.lean is on main")
++        self.assertIn("branches/main", self.github.calls)
++        first = next(i for i, c in enumerate(self.github.calls) if c in ones)
++        self.assertFalse([c for c in self.github.calls[first:] if c.startswith("compare/")], self.github.calls)
++        self.assertEqual(len({c for c in self.github.calls if c in ones}), 1, self.github.calls)
+         # Off (OMA_COMPARE_SPLIT=0): as before, main's own list
++        self.github.faults = [{"path": "^compare/(" + "|".join(pairs) + ")$", "code": 500, "body": b"{}", "times": 10 ** 6}]
+         self.vars["vars.OMA_COMPARE_SPLIT"] = "0"
+         self.rejected({STEP: PROOF}, "already proved: proofs/fixture.lean is on main")
+         self.assertIn("branches/main", self.github.calls)
