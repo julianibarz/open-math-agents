@@ -1,0 +1,138 @@
+diff --git a/tests/test_site_land_recheck.sh b/tests/test_site_land_recheck.sh
+new file mode 100644
+index 0000000..2074b60
+--- /dev/null
++++ b/tests/test_site_land_recheck.sh
+@@ -0,0 +1,43 @@
++#!/usr/bin/env bash
++# tools/site_batch.sh land_recheck (.github/site-land-recheck "on", 26 Dec): right before a push, the already-proved rules
++# (tools/landing_recheck.py, the accept mirror's gate) on the exact main pushed onto. A step under a proof already on that
++# main is refused; anything unreadable holds every file (never a pass), and SITE_LAND_RECHECK_FAILS failures in a row stop
++# the lane; the switch absent or another word: nothing is run. Run: bash tests/test_site_land_recheck.sh
++set -uo pipefail
++here=$(cd "$(dirname "$0")/.." && pwd); fail=0; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
++check() { if eval "[[ $1 ]]"; then echo "ok: $2"; else echo "FAIL: $2"; fail=1; fi; }
++eval "$(sed -n '/^LAND_RECHECK_ON=/p; /^land_recheck_on() /p; /^land_recheck() {/,/^}/p' "$here/tools/site_batch.sh")"
++declare -F land_recheck >/dev/null || { echo "FAIL: land_recheck not found"; exit 1; }
++WS=$T/ws; ROOT=$here; BC=$T/bc; mkdir -p "$WS" "$BC"; G=(git -C "$WS")
++git -C "$WS" init -q; git -C "$WS" config user.email t@t; git -C "$WS" config user.name t
++mkdir -p "$WS/tools" "$WS/data" "$WS/proofs" "$WS/.github"
++cp "$here/tools/lint.py" "$here/tools/landing_recheck.py" "$here/tools/prooflen.py" "$WS/tools/"; cp "$here/data/twins.json" "$WS/data/"
++T0=Erdos3.erdos_3.variants.gowers
++echo "theorem OMA.solution : True := trivial" > "$WS/proofs/$T0.lean"
++git -C "$WS" add -A; git -C "$WS" commit -qm base; OFF=$(git -C "$WS" rev-parse HEAD)
++printf 'on\n' > "$WS/.github/site-land-recheck"; git -C "$WS" add -A; git -C "$WS" commit -qm on; ON=$(git -C "$WS" rev-parse HEAD)
++check "\"$(git -C "$WS" rev-parse HEAD:.github/site-land-recheck)\" == $LAND_RECHECK_ON" "the switch's blob is \"on\" and a newline"
++blob() { printf '%s\n' "$1" | git -C "$WS" hash-object -w --stdin; }
++keep_place() { VERDICT[$1]=defer; REASON[$1]=$2; }
++log() { echo "$*" >> "$T/log"; }
++reset() { PATHS=("$@"); SEQ=(); BLOB=(); VERDICT=(); REASON=(); LANDED=(); local i; for i in "${!PATHS[@]}"; do SEQ[$i]=$(( 100 + i )); BLOB[$i]=$(blob "x $i ${PATHS[$i]}"); VERDICT[$i]=accepted; LANDED+=("$i"); done; LR_FAILS=0; LR_REJ=0; : > "$T/log"; }
++STEP=proofs/$T0.R1.H1.lean OTHER=proofs/Other.thing.R1.H1.lean
++reset "$STEP" "$OTHER"; LIVE=$OFF; rc=0; land_recheck || rc=$?
++check "$rc == 0 && ${VERDICT[0]} == accepted && ! -s $T/log" "switch absent: nothing run, the push goes"
++reset "$STEP" "$OTHER"; LIVE=$ON; rc=0; land_recheck || rc=$?
++check "$rc == 1 && ${VERDICT[0]} == rejected && \"${REASON[0]}\" == 'already proved at the push: '*\"proofs/$T0.lean is on main\"* && $LR_REJ == 1" "a step under a proof on the main pushed onto: refused (already proved at the push)"
++check "${VERDICT[1]} == accepted" "the other file of the push: unchanged, planned again without the refused one"
++reset "$OTHER"; LIVE=$ON; rc=0; land_recheck || rc=$?
++check "$rc == 0 && ${VERDICT[0]} == accepted" "nothing on main settles it: the push goes"
++# a main without the gate's files: held, never a pass; 3 in a row: the lane stops
++git -C "$WS" rm -q tools/prooflen.py; git -C "$WS" commit -qm broken; BAD=$(git -C "$WS" rev-parse HEAD)
++reset "$STEP" "$OTHER"; LIVE=$BAD; rcs=""
++for k in 1 2 3; do rc=0; land_recheck || rc=$?; rcs+="$rc"; done
++check "\"$rcs\" == 112 && ${VERDICT[0]} == defer && ${VERDICT[1]} == defer" "the gate's base files missing: every file held (1), the third failure in a row stops the lane (2)"
++grep -q 'could not run on' "$T/log"; check "$? == 0" "the hold's reason is logged"
++LIVE=$ON; reset "$OTHER"; rc=0; land_recheck || rc=$?; check "$rc == 0 && $LR_FAILS == 0" "a recheck that runs again resets the count"
++# an answer not understood (the gate's output replaced): held
++mkdir -p "$T/fake/tools"; printf '#!/usr/bin/env python3\nprint("[]")\n' > "$T/fake/tools/landing_recheck.py"
++reset "$STEP"; LIVE=$ON; ROOT=$T/fake; rc=0; land_recheck || rc=$?; ROOT=$here
++check "$rc == 1 && ${VERDICT[0]} == defer" "an answer that does not name every file asked about: held, never a pass"
++exit $fail
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index f87fb20..5bf485c 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -1879,6 +1879,7 @@ check_only_total() {
+     n=$(( n + 1 )); log "new checking server: ${PATHS[$i]} (receipt ${SEQ[$i]}): there ${RSAID[$i]}, not checked here: ${VERDICT[$i]:-no verdict} (${REASON[$i]:0:160})"
+   done
+   (( co_same + co_diff + co_none + n == 0 )) || log "new checking server: this claim: $co_same the same, $co_diff different, $co_none not compared, $n not checked here"
++  (( LR_REJ == 0 )) || log "already-proved recheck at the push: $LR_REJ files of this claim refused on the main they were pushed onto"
+ }
+ # check_only_strike <index>: the server gave a verdict that the check here could not judge (a fault, a time limit, a kill:
+ # the file goes back or is refused as ever, never landed on the server's word). It may hide a wrong one, so it counts:
+@@ -3560,6 +3561,57 @@ retip() {
+   log "main moved since the plan ($HELD_N paths, none of this landing's): the landing made on ${new:0:12}"
+   LIVE=$new; C=$c
+ }
++# --- the already-proved rules at the push (.github/site-land-recheck "on" on main; 26 Dec) ----------------------------
++# Until now a lane judged a file's twin, target and ancestors (tools/lint.py lineage) only inside lint, at its check: on
++# the main the check was prepared on (tools/batch_check.sh stage_lint_base), often an hour old by the push, or with the
++# checking server's answer, whose lint named no base (lint skips those rules then, silently). Two steps of Dec 22
++# (receipts 96830, 96998) landed so, under a proof already on main. With the switch on, right before each push the lane
++# runs tools/landing_recheck.py, the accept mirror's gate (tools/accept_mirror.sh recheck_on_live), on the EXACT main it
++# pushes onto: a file it refuses is rejected ("already proved at the push: ..."); two files of this push that settle
++# each other: the later one keeps its place (held_by). Missing or unreadable base files, a failed run or an answer not
++# understood: HOLD, never pass: every file of the push keeps its place, planned again after a pause, with the reason
++# logged; after SITE_LAND_RECHECK_FAILS (3) such failures in a row the lane stops pushing (one error), its files keep
++# their place. The switch file is told by its blob (no read): "on" and a newline. Absent or anything else: as before.
++LAND_RECHECK_ON=b3d86404ab540b6e27a80c1e6db0d9c0113e2ddd
++LR_FAILS=0; LR_REJ=0; LR_WHY=""
++land_recheck_on() { [[ $(GIT_NO_LAZY_FETCH=1 "${G[@]}" ls-tree "$1" -- .github/site-land-recheck 2>/dev/null | awk '$1 == "100644" { print $3 }') == "$LAND_RECHECK_ON" ]]; }
++# land_recheck: 0 push (the switch off, or nothing refused or held); 1 plan again (files refused, held, or all held for
++# a failure); 2 the lane stops (SITE_LAND_RECHECK_FAILS failures in a row)
++land_recheck() {
++  local i reason winner rc=0 n=0 max=${SITE_LAND_RECHECK_FAILS:-3}
++  [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
++  land_recheck_on "$LIVE" || return 0
++  for i in "${LANDED[@]}"; do printf '%s\t%s\t%s\t%s\n' "$i" "${PATHS[$i]}" "${BLOB[$i]}" "${SEQ[$i]}"; done |
++    jq -Rn '[inputs | split("\t") | {index: (.[0] | tonumber), path: .[1], blob: .[2], seq: (.[3] | tonumber)}]' > "$BC/land-recheck-in.json" || rc=1
++  (( rc )) || timeout -k 5 180 python3 -I "$ROOT/tools/landing_recheck.py" "$WS" "$LIVE" "$BC/land-recheck-in.json" \
++    > "$BC/land-recheck.json" 2> "$BC/land-recheck.err" || rc=1
++  # (the answer must name exactly the files asked about, each with a held_by and a reason of the gate's own form)
++  (( rc )) || jq -es --slurpfile input "$BC/land-recheck-in.json" '
++      length == 1 and (.[0] | type == "array" and (map(.index) == ($input[0] | map(.index))) and
++      all(.[]; has("held_by") and (.held_by == null or (.held_by as $w | .reason == null and .index != $w and any($input[0][]; .index == $w)))) and
++      all(.[]; .reason == null or (.reason | type == "string" and startswith("already_proved:") and length <= 240)))' "$BC/land-recheck.json" > /dev/null || rc=1
++  if (( rc )); then
++    LR_FAILS=$(( LR_FAILS + 1 ))
++    LR_WHY=$(tr -s '[:space:][:cntrl:]' ' ' < "$BC/land-recheck.err" 2>/dev/null | cut -c1-160); [[ -n $LR_WHY ]] || LR_WHY="no answer"
++    for i in "${LANDED[@]}"; do keep_place "$i" "the already-proved recheck at the push could not run on ${LIVE:0:12} ($LR_WHY): held, tried again" 300; done
++    log "already-proved recheck at the push: could not run on ${LIVE:0:12} ($LR_WHY), failure $LR_FAILS of $max in a row: the ${#LANDED[@]} files held, nothing pushed"
++    (( LR_FAILS < max )) || return 2
++    return 1
++  fi
++  LR_FAILS=0
++  while IFS=$'\t' read -r i winner; do
++    [[ $i =~ ^[0-9]+$ && $winner =~ ^[0-9]+$ ]] || continue
++    keep_place "$i" "settled by receipt ${SEQ[$winner]} (${PATHS[$winner]}) of the same push if that lands: tried again" 300; n=$(( n + 1 ))
++    log "${PATHS[$i]} (receipt ${SEQ[$i]}): held at the push for receipt ${SEQ[$winner]} (${PATHS[$winner]}), which settles it"
++  done < <(jq -r '.[] | select(.held_by != null) | [.index, .held_by] | @tsv' "$BC/land-recheck.json")
++  while IFS=$'\t' read -r i reason; do
++    [[ $i =~ ^[0-9]+$ ]] || continue
++    VERDICT[$i]=rejected; REASON[$i]="already proved at the push: ${reason#already_proved:}"; n=$(( n + 1 )); LR_REJ=$(( LR_REJ + 1 ))
++    log "${PATHS[$i]} (receipt ${SEQ[$i]}): ${REASON[$i]}"
++  done < <(jq -r '.[] | select(.reason != null) | [.index, (.reason | gsub("[\t\n\r]"; " "))] | @tsv' "$BC/land-recheck.json")
++  (( n == 0 )) || return 1
++  return 0
++}
+ lu_flags() {  # under land_until: the review flags at $1 read (and cached: flags_of) within it, so plan() reads them here
+   # (from the cache only: FLAGS_CACHE_ONLY). 0 once they are cached (or no land_until: plan() reads them as before);
+   # 1 when they are not (the read cut at land_until or at 60 s, or failed): the wave then does not reach plan()
+@@ -4133,6 +4185,10 @@ if (( has_accepted )); then
+     # nothing pushed, no push counted; the loop's iters bound it)
+     rt=0; retip || rt=$?
+     if (( rt == 2 )); then lu_sleep 1; continue; fi
++    # (.github/site-land-recheck "on": the already-proved rules on the exact main pushed onto, land_recheck)
++    lr=0; land_recheck || lr=$?
++    if (( lr == 1 )); then KEPT=0; lu_sleep $(( LR_FAILS ? 30 : 1 )); continue; fi
++    if (( lr == 2 )); then stop=recheck; last_refusal=$LR_WHY; log "error: the already-proved recheck at the push failed $LR_FAILS times in a row ($LR_WHY): this lane pushes nothing more in this run; its files keep their place"; break; fi
+     # (the final reservation of every landed path, while .github/path-reserve is on on the main pushed onto
+     # (tools/path_reserve.sh; Julian's P1, 19 Dec 13:36Z): each path as its receipt's own landing (never held by that
+     # receipt's own acceptance); a path the site reserved for ANOTHER receipt credited at acceptance keeps its place,
+@@ -4259,6 +4315,7 @@ land_finish() {
+       elif [[ $stop == outage ]]; then keep_place "$i" "the push to main failed (${last_refusal}), a push with no file too: GitHub, not a file; tried again"
+       elif [[ $stop == closed ]]; then keep_place "$i" "main refuses every push for a reason no file controls (${last_refusal}): tried again"
+       elif [[ $stop == publisher ]]; then keep_place "$i" "not landed by the publisher in this run (${last_refusal}): tried again"
++      elif [[ $stop == recheck ]]; then keep_place "$i" "the already-proved recheck at the push could not run (${last_refusal}): tried again"
+       elif [[ ${ONEAUTH[$i]:-0} == 1 ]]; then   # one of its author's files is refused: at least "lone" (an end in time)
+         keep_place "$i" "not pushed alone in this run; last refused in a push of only its author's files (${SMALL[$i]} files): tried again"; KEEP[$i]=lone
+       elif [[ -n ${KEPT_BEFORE[$i]:-} ]] && (( ! any_landed )); then   # the job's budget never breaks a run of lone keeps
