@@ -68,7 +68,7 @@ index eb0540b..41f42a1 100644
          const message = String(e);
          const reason = /time.?out|timed out/i.test(message) ? "timeout" : /overload|busy/i.test(message) ? "busy"
 diff --git a/lib/submitstore.ts b/lib/submitstore.ts
-index f6d6eb6..1f8321f 100644
+index f6d6eb6..e37f09d 100644
 --- a/lib/submitstore.ts
 +++ b/lib/submitstore.ts
 @@ -1429,7 +1429,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
@@ -89,7 +89,7 @@ index f6d6eb6..1f8321f 100644
          // (the message never breaks the claim: any value, any toString)
          let why = "unknown error";
          try {
-@@ -1481,8 +1481,20 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+@@ -1481,8 +1481,22 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
      // submission's are run once a submission (HAVING, per group; in the acquisition, once for the statement), not once
      // a file.
      const notHeld = (h: boolean, q: string, r: string, at: number) => h ? ` AND NOT ${prereqHeld(q, r, this.prereqDeps!.mainGenGuard, at, at + 1)}` : "";
@@ -99,28 +99,29 @@ index f6d6eb6..1f8321f 100644
 +    // whole). Only a proof: nothing in a submission needs it, while its statement or reduction may be what the
 +    // submission's other files need, so one of those behind an earlier receipt still keeps the submission waiting)
 +    // (and only in a submission of proofs alone: one with a statement or reduction outstanding is never split, so a proof
-+    // never leaves after the statement it needs, nor goes without the prerequisite record its submission gives it)
-+    const proofsOnly = (sub: string) => `NOT EXISTS (SELECT 1 FROM sub_queue qx JOIN sub_receipts rx ON rx.seq = qx.seq
-+                  WHERE qx.submission = ${sub} AND qx.state IN ('queued', 'claimed') AND substr(rx.path, 1, 7) != 'proofs/')`;
++    // never leaves after the statement it needs, nor goes without the prerequisite record its submission gives it. Not
++    // correlated: SQLite builds the set of such submissions once a statement, one read of the queued and claimed rows,
++    // never a read of a submission's files a row (review: 200-file submissions made that 30-60 times slower))
++    const proofsOnly = (sub: string) => `${sub} NOT IN (SELECT qx.submission FROM sub_queue qx JOIN sub_receipts rx ON rx.seq = qx.seq
++                  WHERE qx.state IN ('queued', 'claimed') AND substr(rx.path, 1, 7) != 'proofs/')`;
 +    const behind = (q: string, r: string) => `EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
 +                  WHERE r2.path = ${r}.path AND r2.seq < ${r}.seq AND q2.submission != ${q}.submission AND q2.state IN ('queued', 'claimed'))`;
-+    const fileWaits = (q: string, r: string) => opts.fileWait ? ` AND NOT (substr(${r}.path, 1, 7) = 'proofs/' AND ${proofsOnly(`${q}.submission`)} AND ${behind(q, r)})` : "";
++    const fileWaits = (q: string, r: string) => opts.fileWait ? ` AND NOT (substr(${r}.path, 1, 7) = 'proofs/' AND ${behind(q, r)} AND ${proofsOnly(`${q}.submission`)})` : "";
      const rowClaimable = (h: boolean, at: number) => `((q.state = 'queued' AND (q.retry_at IS NULL OR q.retry_at <= ?1)) OR (q.state = 'claimed' AND q.claim_until < ?1))
 -      AND r.received_at <= ?2${notHeld(h, "q", "r", at)}`;
 +      AND r.received_at <= ?2${notHeld(h, "q", "r", at)}${fileWaits("q", "r")}`;
      // (noLocal: a job without Lean; a submission with a file it must not check, needsLocal, is left to another claim.
      // needsLocalOnly: a job with Lean whose checking server is down or full (tools/site_batch.sh): only those submissions,
      // so the files no job without Lean may check still drain while the server cannot take the rest. Never both: the
-@@ -1515,7 +1527,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
-     const noLocal = (sub: string) => (opts.noLocal ? ` AND NOT ${marked(sub)}` : opts.needsLocalOnly ? ` AND ${marked(sub)}` : "") + skipped(sub) + newOnly(sub);
+@@ -1516,14 +1530,14 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
      const subReady = (sub: string, h: boolean, at: number) => `NOT EXISTS (SELECT 1 FROM sub_queue qa JOIN sub_receipts ra ON ra.seq = qa.seq WHERE qa.submission = ${sub} AND (
              (qa.state = 'queued' AND qa.retry_at > ?1) OR (qa.state = 'claimed' AND qa.claim_until >= ?1)
--            OR (qa.state IN ('queued', 'claimed') AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
-+            OR (qa.state IN ('queued', 'claimed')${opts.fileWait ? ` AND NOT (substr(ra.path, 1, 7) = 'proofs/' AND ${proofsOnly(sub)})` : ""} AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
-                   WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed')))${accHold})${notHeld(h, "qa", "ra", at)})${noLocal(sub)}`;
+             OR (qa.state IN ('queued', 'claimed') AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
+-                  WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed')))${accHold})${notHeld(h, "qa", "ra", at)})${noLocal(sub)}`;
++                  WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed'))${opts.fileWait ? ` AND NOT (substr(ra.path, 1, 7) = 'proofs/' AND ${proofsOnly(sub)})` : ""})${accHold})${notHeld(h, "qa", "ra", at)})${noLocal(sub)}`;
      // a statement carrying the hold that fails (fail open): the hold is dropped for the rest of this claim and the
      // statement runs again without it (a failed statement wrote nothing; files already taken stay taken)
-@@ -1523,7 +1535,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+     const holding = async <T>(f: (h: { since: string; gen: number } | null) => Promise<T>): Promise<T> => {
        if (hold) { try { return await f(hold); } catch { hold = null; } }
        return f(null);
      };
@@ -129,7 +130,7 @@ index f6d6eb6..1f8321f 100644
      await this.expireLone(now);
      await this.expireKept(now);
      let got = 0, bytes = 0, solo = false;
-@@ -1710,7 +1722,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+@@ -1710,7 +1724,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     * path from anyone are receivable again). One transaction, so two claims never count one lapse twice. Only the
     * lapsed receipts change: nothing else is released or quarantined.
     */
@@ -138,7 +139,7 @@ index f6d6eb6..1f8321f 100644
      const nowIso = now.toISOString(), gap = new Date(now.getTime() - KEEP_GAP_HOURS * 3600_000).toISOString();
      await this.db.batch([
        this.db.prepare(
-@@ -1725,11 +1737,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+@@ -1725,11 +1739,13 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
          `INSERT INTO sub_lapses (seq, n, last_at) SELECT seq, 1, ?1 FROM sub_queue WHERE state = 'claimed' AND claim_until < ?1
           ON CONFLICT (seq) DO UPDATE SET n = n + 1, last_at = excluded.last_at`,
        ).bind(nowIso),
@@ -154,7 +155,7 @@ index f6d6eb6..1f8321f 100644
               THEN ?3 ELSE reason END,
             claim = NULL, claim_until = NULL, attempts = MAX(attempts - 1, 0), updated_at = ?1
           WHERE state = 'claimed' AND claim_until < ?1`,
-@@ -1813,7 +1827,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+@@ -1813,7 +1829,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     * or report wins). Returns how many were held.
     */
    /** Returns held (rows moved on), due (rows read), open (behind an open #N), freed (dropped for a due sibling). */
@@ -163,17 +164,17 @@ index f6d6eb6..1f8321f 100644
      await this.init();
      const nowIso = now.toISOString(), until = new Date(now.getTime() + ORDER_HOLD_SECONDS * 1000).toISOString();
      // (a claim id is cYYYYMMDDHHMMSS...: the receipts first claimed before `week` are left to the job's week rule, and so
-@@ -1844,16 +1858,24 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+@@ -1844,16 +1860,24 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
        // (driven by the candidates: each submission's rows by sub_queue_submission, never a read of the queue)
        const r = await this.db.prepare(
          `SELECT q.seq AS seq, q.submission AS submission, q.state AS state, q.reason AS reason,
 -           (SELECT r.path FROM sub_receipts r WHERE r.seq = q.seq) AS path
 +           (SELECT r.path FROM sub_receipts r WHERE r.seq = q.seq) AS path${fileWait ? `,
 +           (SELECT 1 FROM sub_receipts r WHERE r.seq = q.seq AND substr(r.path, 1, 7) = 'proofs/'
-+              AND NOT EXISTS (SELECT 1 FROM sub_queue qx JOIN sub_receipts rx ON rx.seq = qx.seq
-+                WHERE qx.submission = q.submission AND qx.state IN ('queued', 'claimed') AND substr(rx.path, 1, 7) != 'proofs/')
 +              AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
-+                WHERE r2.path = r.path AND r2.seq < r.seq AND q2.submission != q.submission AND q2.state IN ('queued', 'claimed'))) AS waits` : ""}
++                WHERE r2.path = r.path AND r2.seq < r.seq AND q2.submission != q.submission AND q2.state IN ('queued', 'claimed'))
++              AND q.submission NOT IN (SELECT qx.submission FROM sub_queue qx JOIN sub_receipts rx ON rx.seq = qx.seq
++                WHERE qx.state IN ('queued', 'claimed') AND substr(rx.path, 1, 7) != 'proofs/')) AS waits` : ""}
           FROM json_each(?1) s CROSS JOIN sub_queue q INDEXED BY sub_queue_submission ON q.submission = s.value
           WHERE (q.state = 'queued' AND (q.retry_at IS NULL OR q.retry_at <= ?2)) OR (q.state = 'claimed' AND q.claim_until < ?2)`,
 -      ).bind(JSON.stringify(subs.slice(i, i + 500)), nowIso).all<{ seq: number; submission: string; state: string; reason: string | null; path: string | null }>();
