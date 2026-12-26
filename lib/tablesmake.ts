@@ -3,7 +3,7 @@ import { env as cfEnv } from "cloudflare:workers";
 import { BADGES_KEY, badgesKeep, deskOnline, LABS_KEEP, LABS_KEY, LABS_TTL, CRON, freeForTables, laterProofsDb, mergesDue, profileCopiesOn, SOLVED_KEY, type Solved } from "@/lib/db";
 import { globalCopyAt, kvJsonKey, renewGlobal } from "@/lib/edgecache";
 import { COMPARE_ENABLED, RANKINGS_ENABLED } from "@/lib/flags";
-import { COMPENSATION_PREFIX, compensationHeld, heldFromTable, prKey, type Credit, type EscrowRow, type World } from "@/lib/ledgercore";
+import { capKey, capPaid, COMPENSATION_PREFIX, compensationHeld, heldFromTable, prKey, type Credit, type EscrowRow, type World } from "@/lib/ledgercore";
 import type { Accepted } from "@/lib/profileslice";
 import { ESCROW, LIGHT_ESCROW } from "@/lib/profileslicekv";
 import { STEP_RE } from "@/lib/steps";
@@ -119,12 +119,14 @@ async function makeTables(want: { ranks: boolean; labs: boolean; badges: boolean
 async function heldIn(steps: string[]): Promise<((s: Parameters<World["held"]>[0]) => boolean) | null> {
   if (!steps.length) return () => false;
   const tables: World["held"][] = [];
+  // (each wanted reduction once; one indexOf per reduction, not per step: 26 Dec, Guillaume's profile)
+  const wanted = [...new Set(steps.map((id) => id.replace(/\.H\d+$/, "")))];
   for (const key of [ESCROW, LIGHT_ESCROW]) {
     const t = await kv()?.get(key, { type: "text", cacheTtl: 60 });
     if (typeof t !== "string" || !t.endsWith("]}")) continue;
     const rows: EscrowRow[] = [];
-    for (const id of steps) {
-      const i = t.indexOf(`[${JSON.stringify(id.replace(/\.H\d+$/, ""))},`);
+    for (const id of wanted) {
+      const i = t.indexOf(`[${JSON.stringify(id)},`);
       if (i >= 0) rows.push(JSON.parse(t.slice(i, t.indexOf("]", i) + 1)));
     }
     tables.push(heldFromTable(rows));
@@ -140,9 +142,12 @@ export async function ranksOf(list: SolvedBytes, later: Solved[] | null, prev: W
   // One look at every row: its person's bucket, and the proof on record of each problem that has several.
   const several = new Set(later?.map((s) => s.problem_id)), record = new Map<string, Solved>(), results = physics().filter((c) => c.first);
   const prs = new Set(results.map((c) => prKey(c.pr_url))), taken = new Set<string>(), bucket = new Uint8Array(list.length);
+  // (the list's points for each cap-forgotten record's step and account: capPaid)
+  const capKeys = new Set(compensationList().filter((r) => r.cap).map((r) => capKey(r.problem, r.credit.handle))), normal = new Map<string, number>();
   let i = 0;
   for (const s of list.rows()) {
     bucket[i++] = bucketOf(s.handle.toLowerCase());
+    if (capKeys.size) { const ck = capKey(s.problem_id, s.handle); if (capKeys.has(ck)) normal.set(ck, (normal.get(ck) ?? 0) + s.points); }
     if (several.has(s.problem_id)) record.set(s.problem_id, s);
     const pr = prKey(s.pr_url);
     if (prs.has(pr)) taken.add(pr);
@@ -156,6 +161,7 @@ export async function ranksOf(list: SolvedBytes, later: Solved[] | null, prev: W
     if (!r || prKey(r.pr_url) === prKey(s.pr_url)) continue; // (not in the list yet: next time)
     if (!known.has(s.problem_id) && r.handle.toLowerCase() === s.handle.toLowerCase()) continue;
     others[bucketOf(s.handle.toLowerCase())].push(s);
+    if (capKeys.size) { const ck = capKey(s.problem_id, s.handle); if (capKeys.has(ck)) normal.set(ck, (normal.get(ck) ?? 0) + s.points); }
   }
   const tally = weekTally(infoReader(), list.at, COMPARE_ENABLED), first = new Map<string, string>(), names = new Map<string, string>();
   const share = (x: string | null) => (x === null ? x : names.get(x) ?? (names.set(x, x), x));
@@ -191,9 +197,11 @@ export async function ranksOf(list: SolvedBytes, later: Solved[] | null, prev: W
   // What the solved list never has, as lib/ledgercore.ts gives it: each result once, a compensation held while its proof is.
   const ids = new Set<string>(), comp = compensationList();
   const extra = results.filter((c) => !ids.has(c.problem_id) && ids.add(c.problem_id)).filter((c) => !taken.has(prKey(c.pr_url)));
-  const held = await heldIn(comp.filter((r) => !r.firstAuthor).map((r) => r.problem).filter((id) => STEP_RE.test(id)));
+  // (a first author's or a cap-forgotten record is never held: their steps are not read; capPaid against the list's own credit of the step)
+  const held = await heldIn(comp.filter((r) => !r.firstAuthor && !r.cap).map((r) => r.problem).filter((id) => STEP_RE.test(id)));
   if (!held) return null;
-  const all: Credit[] = [...extra, ...comp.map((r) => (compensationHeld(held, r) ? { ...r.credit, points: 0 } : r.credit))];
+  const all: Credit[] = [...extra, ...comp.map((r) => (compensationHeld(held, r) ? { ...r.credit, points: 0 }
+    : { ...r.credit, points: capPaid(r, normal.get(capKey(r.problem, r.credit.handle))) }))];
   for (const c of pointCredits(all)) tally.add(c);
   for (const c of all) {
     const k = c.handle.toLowerCase();

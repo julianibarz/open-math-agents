@@ -286,3 +286,172 @@ test("physics, earlier filer (21 Dec 2026): Faisven22 gets the first result's po
   assert.equal(pts("vince-gonzalez"), physicsPoints(), "never lowered");
   assert.equal(world.firsts.get(core.PHYSICS_PREFIX + pid).handle, "vince-gonzalez", "the first merged result stays the solve");
 });
+
+test("cap-forgotten (issue 132736): a record may be its own merged proof, only with that kind; still once per (person, problem)", () => {
+  const own = { handle: "alice", problem: "Demo.R4.H1", pr: 60, points: 5, landed_pr: 60, landed_at: "2026-11-29T00:00:00Z",
+    at: "2026-11-29T00:00:00Z", reason: "cap-forgotten (EXAMPLE)" };
+  assert.equal(compensationRecords([own], REPO).length, 0, "without the kind, landed_pr = pr stays invalid");
+  const out = compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN, added_on: "2026-12-26" }], REPO);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].credit.problem_id, COMPENSATION_PREFIX + "Demo.R4.H1");
+  assert.equal(out[0].credit.created_at, "2026-12-26T00:00:00.000Z", "dated the day it was added (no past week moves)");
+  assert.equal(out[0].landedAt, "2026-11-29T00:00:00.000Z", "its merged proof's time is kept apart");
+  const { added_on, ...undated } = { ...own, kind: core.CAP_FORGOTTEN, added_on: "x" };
+  assert.equal(compensationRecords([undated], REPO).length, 0, "no added_on: not valid");
+  assert.equal(compensationRecords([{ ...undated, added_on: "2026-12-25" }], REPO).length, 0, "before FIRST_AUTHOR_FROM: not valid");
+  assert.equal(out[0].credit.pr_url, "https://github.com/example/demo/pull/60#Demo.R4.H1", "its pull request and step");
+  assert.equal(compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN, added_on: "2026-12-26", landed_pr: 59 }], REPO).length, 0, "pr > landed_pr never");
+  assert.equal(compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN, added_on: "2026-12-26", landed_pr: 70 }], REPO).length, 0, "cap-forgotten: landed_pr = pr only");
+  const twice = compensationRecords([{ ...own, kind: core.CAP_FORGOTTEN, added_on: "2026-12-26" }, { ...own, kind: core.CAP_FORGOTTEN, added_on: "2026-12-26", pr: 61, landed_pr: 61 },
+    { ...own, kind: core.CAP_FORGOTTEN, added_on: "2026-12-26", handle: "Alice" }], REPO);
+  assert.equal(twice.length, 1, "one per (person, problem), whatever its pull request or the case of the handle");
+  // additive: the world's other credits are unchanged, and the step is not marked solved
+  const plain = computeWorld(entries, lookup, new Map(), REPO);
+  const w = computeWorld(entries, lookup, new Map(), REPO, core.ESCROW_FROM, [], [{ ...own, kind: core.CAP_FORGOTTEN, added_on: "2026-12-26" }]);
+  assert.equal(w.credits.filter((c) => !c.problem_id.startsWith(COMPENSATION_PREFIX)).length, plain.credits.length);
+  assert.ok(!w.firsts.has("Demo.R4.H1"));
+});
+
+test("cap-forgotten: the merged proof's own ledger entry under the unregistered reduction is still not credited, so nothing doubles; paid at once (no escrow tree) even after ESCROW_FROM; never a first solve", () => {
+  const at = "2026-12-05T00:00:00Z";   // after ESCROW_FROM
+  const own = { handle: "alice", problem: "Demo.R4.H1", pr: 60, points: 5, landed_pr: 60, landed_at: at, at,
+    reason: "cap-forgotten (EXAMPLE)", kind: core.CAP_FORGOTTEN, added_on: "2026-12-26" };
+  const ents = [...entries, core.normalizeEntry({ pr: 60, path: "proofs/Demo.R4.H1.lean", handle: "alice", agent: "a", model: "m", merged_at: at, polarity: "proof" })];
+  const w = computeWorld(ents, lookup, new Map(), REPO, core.ESCROW_FROM, [], [own]);
+  const mine = w.credits.filter((c) => c.handle === "alice");
+  assert.deepEqual(mine.map((c) => [c.problem_id, c.points, c.held ?? 0]), [[COMPENSATION_PREFIX + "Demo.R4.H1", 5, 0]]);
+  assert.equal(core.compensationHeld(w.held, w.compensation[0]), false);
+  assert.equal(core.compensationHeld(core.heldFromTable(w.escrowTable()), w.compensation[0]), false, "the same from the escrow table");
+  assert.equal(w.firsts.get("Demo")?.handle, "zoe", "the recorded first solve stays");
+});
+
+test("cap-forgotten, its step registered later (Guillaume's review): never held, and only the larger of it and the normal credit counts, on the ledger, the profile and its slices", () => {
+  const { applyProfileSlice, profileSliceOf, sliceContext, closuresFor, heldFromTable } = core;
+  const at = "2026-12-06T00:00:00Z";   // after ESCROW_FROM
+  const ents = [
+    core.normalizeEntry({ pr: 60, path: "reductions/Demo.R1.lean", handle: "rex", agent: "a", model: "m", merged_at: "2026-12-05T00:00:00Z", polarity: "proof", hyps: 2 }),
+    core.normalizeEntry({ pr: 70, path: "proofs/Demo.R1.H1.lean", handle: "alice", agent: "a", model: "m", merged_at: at, polarity: "proof" }),
+  ];
+  const sibling = core.normalizeEntry({ pr: 71, path: "proofs/Demo.R1.H2.lean", handle: "zoe", agent: "a", model: "m", merged_at: "2026-12-07T00:00:00Z", polarity: "proof" });
+  const steps = new Map([["Demo.R1.H1", { points: 12, reduction: "Demo.R1" }], ["Demo.R1.H2", { points: 12, reduction: "Demo.R1" }]]);
+  const capRec = (points) => ({ handle: "alice", problem: "Demo.R1.H1", pr: 70, points, landed_pr: 70, landed_at: at, at, kind: core.CAP_FORGOTTEN, added_on: "2026-12-26", reason: "cap-forgotten (EXAMPLE)" });
+  const paid = (w) => w.credits.filter((c) => c.handle === "alice").reduce((a, c) => a + c.points, 0);
+  const comp = (w) => w.credits.find((c) => c.problem_id === COMPENSATION_PREFIX + "Demo.R1.H1");
+  const profile = (w, recs) => {   // the whole ledger's profile and a slice's: the same points and rows
+    const full = mergeProfile(null, "alice", w, [], extraCredits(w, []));
+    const ctx = sliceContext(w, [], extraCredits(w, []));
+    const sl = applyProfileSlice(null, "alice", profileSliceOf(ctx, "alice", closuresFor(ctx, "alice")), heldFromTable(w.escrowTable()), compensationRecords(recs, REPO));
+    assert.equal(sl.points, full.points);
+    assert.deepEqual(sl.compensation, full.compensation);
+    return full;
+  };
+  // the tree open: the normal credit is held (12), the record is not: it pays its 9 now, never 0
+  let recs = [capRec(9)], w = computeWorld(ents, lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  assert.equal(w.firsts.get("Demo.R1.H1").held, 12);
+  assert.deepEqual([comp(w).points, comp(w).held ?? 0], [9, 0]);
+  assert.equal(paid(w), 9);
+  assert.equal(profile(w, recs).points, 9);
+  // released, the normal credit higher (12 > 9): 12 counts, the record pays nothing more (never 21)
+  w = computeWorld([...ents, sibling], lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  assert.equal(w.firsts.get("Demo.R1.H1").points, 12);
+  assert.equal(comp(w).points, 0);
+  assert.equal(paid(w), 12);
+  assert.equal(profile(w, recs).points, 12);
+  // released, the normal credit lower (12 < 20): 20 counts, the record pays the 8 above it
+  recs = [capRec(20)];
+  w = computeWorld([...ents, sibling], lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  assert.equal(comp(w).points, 8);
+  assert.equal(paid(w), 20);
+  assert.equal(profile(w, recs).points, 20);
+  // another account's normal credit of the step changes nothing: additive
+  const other = computeWorld([ents[0], { ...ents[1], handle: "bob" }, sibling], lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  assert.equal(comp(other).points, 20);
+  // never held, from the escrow table too; an earlier filer's record still is
+  assert.equal(core.compensationHeld(() => true, { ...compensationRecords(recs, REPO)[0] }), false);
+  assert.equal(core.compensationHeld(() => true, compensationRecords([rec(40, "alice")], REPO)[0]), true);
+});
+
+test("cap-forgotten, profile from the database (escrowed rows), handles in any case: the larger of the two, held normal credit not counted", () => {
+  const { applyProfileSlice, heldFromTable } = core;
+  const at = "2026-12-06T00:00:00Z";
+  const ents = [
+    core.normalizeEntry({ pr: 60, path: "reductions/Demo.R1.lean", handle: "rex", agent: "a", model: "m", merged_at: "2026-12-05T00:00:00Z", polarity: "proof", hyps: 2 }),
+    core.normalizeEntry({ pr: 70, path: "proofs/Demo.R1.H1.lean", handle: "Alice", agent: "a", model: "m", merged_at: at, polarity: "proof" }),
+  ];
+  const sibling = core.normalizeEntry({ pr: 71, path: "proofs/Demo.R1.H2.lean", handle: "zoe", agent: "a", model: "m", merged_at: "2026-12-07T00:00:00Z", polarity: "proof" });
+  const steps = new Map([["Demo.R1.H1", { points: 12, reduction: "Demo.R1" }], ["Demo.R1.H2", { points: 12, reduction: "Demo.R1" }]]);
+  const recs = [{ handle: "ALICE", problem: "Demo.R1.H1", pr: 70, points: 20, landed_pr: 70, landed_at: at, at, kind: core.CAP_FORGOTTEN, added_on: "2026-12-26", reason: "cap-forgotten (EXAMPLE)" }];
+  const comp = compensationRecords(recs, REPO);
+  const row = { problem_id: "Demo.R1.H1", handle: "Alice", agent: "a", model: "m", polarity: "proof", pr_url: "https://github.com/example/demo/pull/70", points: 12, contributors: null, created_at: at };
+  const p0 = () => ({ handle: "Alice", solutions: [{ ...row }], points: 12, live: [], events: [], claims: 0, firstSeen: null, contributed: [] });
+  const empty = { name: null, rows: [], events: [], closures: [] };
+  // the tree open: the database's 12 is held (shown 0), the record pays its 20
+  const open = computeWorld(ents, lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  const a = applyProfileSlice(p0(), "alice", empty, heldFromTable(open.escrowTable()), comp);
+  assert.deepEqual([a.points, a.compensation[0].points], [20, 20]);
+  // released: 12 paid, the record pays the 8 above it (20 in all, never 32)
+  const done = computeWorld([...ents, sibling], lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  const b = applyProfileSlice(p0(), "alice", empty, heldFromTable(done.escrowTable()), comp);
+  assert.deepEqual([b.points, b.compensation[0].points], [20, 8]);
+  // equal amounts: 12 counts once
+  const c = applyProfileSlice(p0(), "alice", empty, heldFromTable(done.escrowTable()), compensationRecords([{ ...recs[0], points: 12 }], REPO));
+  assert.deepEqual([c.points, c.compensation[0].points], [12, 0]);
+  // the ledger agrees, whatever the case of the handle
+  assert.equal(done.credits.find((x) => x.problem_id === COMPENSATION_PREFIX + "Demo.R1.H1").points, 8);
+});
+
+test("cap-forgotten records are keyed by (step, account): several steps may share one pull request (a batch landing), and a site-lane receipt stands for a pull request", () => {
+  const base = { points: 5, at: "2026-11-29T00:00:00Z", landed_at: "2026-11-29T00:00:00Z", kind: core.CAP_FORGOTTEN, added_on: "2026-12-26", reason: "cap-forgotten (EXAMPLE)" };
+  const recs = [
+    { ...base, handle: "alice", problem: "Demo.R4.H1", pr: 300, landed_pr: 300 },
+    { ...base, handle: "alice", problem: "Demo.R4.H2", pr: 300, landed_pr: 300 },   // same batch pull request, another step
+    { ...base, handle: "bob", problem: "Demo.R5.H1", pr: 300, landed_pr: 300 },     // same pull request, another account
+    { ...base, handle: "carol", problem: "Demo.R6.H1", pr: "receipt:4512", landed_pr: "receipt:4512" },
+    { ...base, handle: "carol", problem: "Demo.R6.H2", pr: "receipt:4513", landed_pr: "receipt:4513" },
+    { ...base, handle: "carol", problem: "Demo.R6.H1", pr: "receipt:9999", landed_pr: "receipt:9999" },   // repeats (step, account)
+    { ...base, handle: "dan", problem: "Demo.R7.H1", pr: "receipt:12", landed_pr: "receipt:13" },        // not its own receipt
+    { ...base, handle: "dan", problem: "Demo.R7.H2", pr: "receipt:0", landed_pr: "receipt:0" },          // not a receipt
+    { ...base, handle: "dan", problem: "Demo.R7.H3", pr: "receipt:5", landed_pr: "receipt:5", kind: undefined },   // only cap-forgotten
+  ];
+  const out = compensationRecords(recs, REPO);
+  assert.deepEqual(out.map((r) => [r.credit.handle, r.problem, r.credit.pr_url]), [
+    ["alice", "Demo.R4.H1", "https://github.com/example/demo/pull/300#Demo.R4.H1"],
+    ["alice", "Demo.R4.H2", "https://github.com/example/demo/pull/300#Demo.R4.H2"],
+    ["bob", "Demo.R5.H1", "https://github.com/example/demo/pull/300#Demo.R5.H1"],
+    ["carol", "Demo.R6.H1", "receipt:4512"],
+    ["carol", "Demo.R6.H2", "receipt:4513"],
+  ]);
+  // every credit id is unique per step and account, and each is counted once on the ledger and the profile
+  assert.equal(new Set(out.map((r) => `${r.credit.problem_id} ${r.credit.handle.toLowerCase()}`)).size, out.length);
+  const w = computeWorld(entries, lookup, new Map(), REPO, core.ESCROW_FROM, [], recs);
+  assert.deepEqual(w.credits.filter((c) => c.problem_id.startsWith(COMPENSATION_PREFIX)).map((c) => [c.handle, c.points]),
+    [["alice", 5], ["alice", 5], ["bob", 5], ["carol", 5], ["carol", 5]]);
+  const p = mergeProfile(null, "alice", w, [], extraCredits(w, []));
+  assert.equal(p.points, 10);
+  // the same timestamp: a total order, by pull request or receipt number, then step
+  assert.deepEqual(p.compensation.map((c) => c.problem_id), ["Demo.R4.H1", "Demo.R4.H2"]);
+  const q = mergeProfile(null, "carol", w, [], extraCredits(w, []));
+  assert.deepEqual([q.points, q.compensation.map((c) => c.pr_url)], [10, ["receipt:4513", "receipt:4512"]]);
+  const r = core.applyProfileSlice(null, "Carol", { name: null, rows: [], events: [], closures: [] }, new Map(), out);
+  assert.deepEqual([r.points, r.compensation.length], [10, 2]);
+  // an earlier filer's records still count once per pull request
+  assert.equal(compensationRecords([rec(40, "alice"), rec(40, "bob", { problem: "Other" })], REPO).length, 1);
+});
+
+test("cap-forgotten and first-author-refused for the same account: both paid at once, each dated added_on, rows tagged by kind", () => {
+  const recs = [
+    { handle: "ada", problem: "Demo.R4.H1", pr: 60, points: 5, landed_pr: 60, landed_at: "2026-11-29T00:00:00Z", at: "2026-11-29T00:00:00Z", kind: core.CAP_FORGOTTEN, added_on: "2026-12-27", reason: "cap-forgotten (EXAMPLE)" },
+    { kind: core.FIRST_AUTHOR_REFUSED, problem: "Other", first_account: "ada", receipt: 501, filed_at: "2026-11-02T10:00:00Z", published_pr: null, points: 10, added_on: "2026-12-28" },
+  ];
+  const out = compensationRecords(recs, REPO);
+  assert.deepEqual(out.map((c) => [c.problem, c.credit.created_at, !!c.cap, !!c.firstAuthor]),
+    [["Demo.R4.H1", "2026-12-27T00:00:00.000Z", true, false], ["Other", "2026-12-28T00:00:00.000Z", false, true]]);
+  const w = computeWorld([], () => undefined, new Map(), REPO, core.ESCROW_FROM, [], recs);
+  const rows = core.compensationRows(w.compensation, "ADA", () => true); // (even with everything held: neither is)
+  assert.deepEqual(rows.map((r) => [r.problem_id, r.points, r.kind]), [["Other", 10, core.FIRST_AUTHOR_REFUSED], ["Demo.R4.H1", 5, core.CAP_FORGOTTEN]]);
+  const p = mergeProfile(null, "ada", w, [], extraCredits(w, []));
+  assert.equal(p.points, 15);
+  // the profile's sentence on cap-forgotten credits shows only when such a row is there
+  const page = readFileSync(new URL("../components/ProfileHistory.tsx", import.meta.url), "utf8");
+  assert.match(page, /rows\.some\(\(c\) => c\.kind === "cap-forgotten"\) && <> And proofs merged under a reduction/);
+});

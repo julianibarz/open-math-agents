@@ -306,8 +306,15 @@ export function computeWorld(
   // Compensations (compensationRecords): points only, after every other credit, never a first solve of the problem
   // itself (their own id, compensation:<id>), held exactly while the winning proof's points are held.
   const comp = compensationRecords(compensation, repo);
+  // (capPaid: what the normal path pays the same account for a cap-forgotten record's step, after escrow)
+  const capKeys = new Set(comp.filter((r) => r.cap).map((r) => capKey(r.problem, r.credit.handle)));
+  const normal = new Map<string, number>();
+  if (capKeys.size) for (const c of credits) {
+    const key = capKey(c.problem_id, c.handle);
+    if (capKeys.has(key)) normal.set(key, (normal.get(key) ?? 0) + c.points);
+  }
   for (const r of comp) {
-    const own = { ...r.credit };
+    const own = { ...r.credit, points: capPaid(r, normal.get(capKey(r.problem, r.credit.handle))) };
     if (own.points > 0 && compensationHeld(held, r)) {
       own.held = own.points;
       own.points = 0;
@@ -358,33 +365,63 @@ const isResultCredit = (id: string) => id.startsWith(PHYSICS_PREFIX) || id.start
  *  - never lowered, never moved: a record on main is never removed or changed (its points, its day); only published_pr
  *    may be set later. firstAuthorTakenBack lists any such change, and tests/firstauthor-comp.test.mjs fails on it
  *    against the base commit, and on a new record whose added_on is not in the week of its commit (or later than it).
+ * A record of kind "cap-forgotten" (issue 132736, tools/cap_credit.py) credits a proof that merged under a 4th or later
+ * reduction of its target, which the 3-per-target cap (oma_register_reduction) never registered, so its step was
+ * unknown to the credit endpoint: its pull request is the merged proof itself (landed_pr = pr, landed_at = its merge),
+ * and its problem is the step. The cap is unchanged: the reduction stays unregistered, and the step stays unsolved.
+ * It is dated as a first author's record: added_on (00:00 UTC), never before FIRST_AUTHOR_FROM, so no past week's
+ * ranking moves.
  */
 export const COMPENSATION_PREFIX = "compensation:";
 /** The kind of a compensation record for the first author of a statement refused by our mistake (compensationRecords). */
 export const FIRST_AUTHOR_REFUSED = "first-author-refused";
 /** The earliest added_on of such a record: none is dated in a week whose rankings were already shown. */
 export const FIRST_AUTHOR_FROM = "2026-12-26";
+/** The kind of a compensation record for a proof the reduction cap left uncredited (compensationRecords). */
+export const CAP_FORGOTTEN = "cap-forgotten";
+/** A site-lane landing's receipt as a cap-forgotten record's pr (no pull request): "receipt:<seq>". */
+const RECEIPT_RE = /^receipt:[1-9][0-9]{0,11}$/;
 export const isCompensation = (id: string) => id.startsWith(COMPENSATION_PREFIX);
 export type CompensationRecord = Record<string, unknown>;
 /** A valid compensation record (compensationRecords): its credit, the compensated problem and the merged proof's time. */
-export type CompensationCredit = { credit: Credit; problem: string; landedAt: string; firstAuthor?: { receipt: number; publishedPr: number | null } };
+export type CompensationCredit = { credit: Credit; problem: string; landedAt: string; firstAuthor?: { receipt: number; publishedPr: number | null }; cap?: boolean };
 /** Whether a compensation is held: exactly when a proof of its problem merged at the record's landed_at would be (the
- * same `held` as the world's, or heldFromTable of its escrow table, so every path gives the same answer). */
+ * same `held` as the world's, or heldFromTable of its escrow table, so every path gives the same answer). A cap-forgotten
+ * record is never held (Guillaume's review, 26 Dec: its step has no tree on the site; were the step registered later
+ * with its tree open, holding it would take back points already paid): capPaid gives what it pays. */
 export const compensationHeld = (held: World["held"], r: CompensationCredit) =>
-  !r.firstAuthor && held({ problem_id: r.problem, handle: r.credit.handle, polarity: "proof", created_at: r.landedAt });
+  !r.firstAuthor && !r.cap && held({ problem_id: r.problem, handle: r.credit.handle, polarity: "proof", created_at: r.landedAt });
+/**
+ * What a cap-forgotten record pays beside `paid`, the points the site already pays the same account for the same step
+ * through the normal path (a credit of the step itself, e.g. once its reduction is registered later): only the larger
+ * of the two counts, never their sum, so the record pays max(0, its points - paid). paid is what is paid now (0 while
+ * that credit is held in escrow): the person keeps the record's points meanwhile, and the normal credit, once
+ * released, takes their place. Any other record: its points.
+ */
+export const capPaid = (r: CompensationCredit, paid: number | undefined) =>
+  r.cap && paid !== undefined && paid > 0 ? Math.max(0, r.credit.points - paid) : r.credit.points;
+/** The key capPaid's callers index the normal credits by: the step and the account in lower case. */
+export const capKey = (problem: string, handle: string) => `${problem} ${handle.toLowerCase()}`;
 /** One person's compensations for the profile (Profile["compensation"]), newest first; held as compensationHeld. Made
  * from the bundled records on every read, never from a profile slice, so a slice written before the records existed
  * (or by older code) can never hide one. */
-export function compensationRows(comp: CompensationCredit[], handle: string, held: World["held"]): NonNullable<Profile["compensation"]> {
+export function compensationRows(comp: CompensationCredit[], handle: string, held: World["held"], paid?: Map<string, number>): NonNullable<Profile["compensation"]> {
   const k = handle.toLowerCase();
   return comp.filter((r) => r.credit.handle.toLowerCase() === k).map((r) => {
     const h = r.credit.points > 0 && compensationHeld(held, r);
-    return { problem_id: r.problem, pr_url: r.credit.pr_url, points: h ? 0 : r.credit.points, ...(h ? { held: r.credit.points } : {}), created_at: r.credit.created_at,
-      ...(r.firstAuthor ? { kind: FIRST_AUTHOR_REFUSED, receipt: r.firstAuthor.receipt } : {}) };
-  }).sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : rowNumber(b) - rowNumber(a)));
+    const pts = capPaid(r, paid?.get(r.problem));
+    return { problem_id: r.problem, pr_url: r.credit.pr_url, points: h ? 0 : pts, ...(h ? { held: pts } : {}), created_at: r.credit.created_at,
+      ...(r.firstAuthor ? { kind: FIRST_AUTHOR_REFUSED, receipt: r.firstAuthor.receipt } : r.cap ? { kind: CAP_FORGOTTEN } : {}) };
+  }).sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1
+    : rowNumber(b) - rowNumber(a) || (a.problem_id < b.problem_id ? -1 : a.problem_id > b.problem_id ? 1 : 0)));
 }
-/** A compensation row's number for ties: its pull request, or its receipt (a first author's record); 0 otherwise. */
-const rowNumber = (r: { pr_url: string; receipt?: number }) => r.receipt ?? (Number(prKey(r.pr_url)) || 0);
+/** A compensation row's number for ties: its pull request or a cap-forgotten record's receipt (from pr_url: <pull url>[#...],
+ * or receipt:<seq>), or a first author's receipt; 0 otherwise. */
+const rowNumber = (r: { pr_url: string; receipt?: number }) => {
+  if (r.receipt) return r.receipt;
+  const m = /\/pull\/(\d+)(?:#|$)|^receipt:(\d+)$/.exec(r.pr_url);
+  return m ? Number(m[1] ?? m[2]) : 0;
+};
 const COMPENSATION_MAX = 500;
 const PROBLEM_ID_RE = /^[A-Za-z0-9_.'\-]{1,300}$/;
 
@@ -408,19 +445,29 @@ export function compensationRecords(records: CompensationRecord[], repo: string)
     }
     const handle = typeof r.handle === "string" && HANDLE_RE.test(r.handle) ? r.handle : null;
     const problem = typeof r.problem === "string" && PROBLEM_ID_RE.test(r.problem) ? r.problem : null;
-    const pr = Number(r.pr), landedPr = Number(r.landed_pr), points = Number(r.points);
+    const cap = r.kind === CAP_FORGOTTEN;
+    // (a cap-forgotten record names its merged proof: a pull request, which several records of different steps may
+    // share (a batch landing), or "receipt:<seq>", a site-lane landing with no pull request; landed_pr is the same value.
+    // Every other record is an earlier filer's: pr < landed_pr, numbers, once per pull request.)
+    const receipt = cap && typeof r.pr === "string" && RECEIPT_RE.test(r.pr) ? r.pr : null;
+    const pr = receipt ? 0 : Number(r.pr), landedPr = receipt ? 0 : Number(r.landed_pr), points = Number(r.points);
     const at = Date.parse(String(r.at ?? "")), landed = Date.parse(String(r.landed_at ?? ""));
-    if (!handle || !problem || !Number.isInteger(pr) || pr <= 0 || !Number.isInteger(landedPr) || landedPr <= 0 || pr >= landedPr) continue;
+    const proof = receipt ? r.landed_pr === receipt : Number.isInteger(pr) && pr > 0 && (cap ? pr === landedPr : Number.isInteger(landedPr) && pr < landedPr);
+    if (!handle || !problem || !proof) continue;
+    // (a cap-forgotten record counts from the day it was added, never in a week already shown: as a first author's)
+    if (cap && (!isDay(r.added_on) || r.added_on < FIRST_AUTHOR_FROM)) continue;
     if (!Number.isInteger(points) || points < 1 || points > COMPENSATION_MAX || !Number.isFinite(at) || !Number.isFinite(landed) || at < EARLIEST) continue;
     const key = `${problem} ${handle.toLowerCase()}`;
-    if (keys.has(key) || prs.has(pr)) continue; // once per (person, problem) and per pull request
+    if (keys.has(key) || (!cap && prs.has(pr))) continue; // once per (person, problem); an earlier filer's once per pull request
     keys.add(key);
-    prs.add(pr);
+    if (!cap) prs.add(pr);
     out.push({
-      problem, landedAt: new Date(landed).toISOString(),
+      problem, landedAt: new Date(landed).toISOString(), ...(cap ? { cap: true } : {}),
       credit: {
         problem_id: COMPENSATION_PREFIX + problem, handle, agent: "compensation", model: null, polarity: "proof",
-        pr_url: `https://github.com/${repo}/pull/${pr}`, points, contributors: null, created_at: new Date(at).toISOString(), first: true,
+        // (a cap-forgotten one: its pull request and step, as a batch landing's credit links its file; a receipt: no link)
+        pr_url: receipt ?? (cap ? `https://github.com/${repo}/pull/${pr}#${problem}` : `https://github.com/${repo}/pull/${pr}`),
+        points, contributors: null, created_at: cap ? `${r.added_on}T00:00:00.000Z` : new Date(at).toISOString(), first: true,
       },
     });
   }
@@ -862,7 +909,13 @@ export function applyProfileSlice(p0: Profile | null, handle: string, slice: Pro
   // Compensations add points but are listed apart, never as a solution (counts, badges, SEO). They come from the
   // bundled records (compensationRows), not from the slice: a slice row with a compensation id is ignored.
   const added = slice.rows.filter((r) => !known.has(r.pk) && !isCompensation(r.row.problem_id)).map((r) => ({ ...r.row }));
-  const compensation = compensationRows(comp, handle, held);
+  // (capPaid: what the normal path pays this person for each step, after escrow: the database's rows and the slice's)
+  const paid = new Map<string, number>();
+  const me = handle.toLowerCase();
+  if (comp.some((r) => r.cap && r.credit.handle.toLowerCase() === me)) for (const s of [...(p?.solutions ?? []), ...added]) {
+    if (!isCompensation(s.problem_id)) paid.set(s.problem_id, (paid.get(s.problem_id) ?? 0) + s.points);
+  }
+  const compensation = compensationRows(comp, handle, held, paid);
   const gained = added.reduce((a, s) => a + s.points, 0) + compensation.reduce((a, c) => a + c.points, 0);
   const withCompensation = compensation.length ? { compensation } : {};
   const byDate = <T extends { created_at: string }>(a: T, b: T) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0);
