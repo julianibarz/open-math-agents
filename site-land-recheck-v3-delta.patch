@@ -1,0 +1,88 @@
+diff --git a/tests/test_site_land_recheck.sh b/tests/test_site_land_recheck.sh
+index e84e8d6..015c5d4 100644
+--- a/tests/test_site_land_recheck.sh
++++ b/tests/test_site_land_recheck.sh
+@@ -6,7 +6,7 @@
+ set -uo pipefail
+ here=$(cd "$(dirname "$0")/.." && pwd); fail=0; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+ check() { if eval "[[ $1 ]]"; then echo "ok: $2"; else echo "FAIL: $2"; fail=1; fi; }
+-eval "$(sed -n '/^LAND_RECHECK_ON=/p; /^land_recheck_on() {/,/^}/p; /^land_recheck() {/,/^}/p; /^lu_cap() {/,/^}/p' "$here/tools/site_batch.sh")"
++eval "$(sed -n '/^LAND_RECHECK_ON=/p; /^land_recheck_on() {/,/^}/p; /^land_recheck() {/,/^}/p; /^lr_failed() {/,/^}/p; /^lu_cap() {/,/^}/p' "$here/tools/site_batch.sh")"
+ deadline=0; land_until=0; LAND_WAIT_T0=0; land_wait_max=0
+ declare -F land_recheck >/dev/null || { echo "FAIL: land_recheck not found"; exit 1; }
+ WS=$T/ws; ROOT=$here; BC=$T/bc; mkdir -p "$WS" "$BC"; G=(git -C "$WS")
+@@ -42,9 +42,12 @@ mkdir -p "$T/fake/tools"; printf '#!/usr/bin/env python3\nprint("[]")\n' > "$T/f
+ reset "$STEP"; LIVE=$ON; ROOT=$T/fake; rc=0; land_recheck || rc=$?; ROOT=$here
+ check "$rc == 1 && ${VERDICT[0]} == accepted && $LR_FAILS == 1" "an answer that does not name every file asked about: a failure, never a pass"
+ fake() { printf '#!/usr/bin/env python3\nprint(%s)\n' "$1" > "$T/fake/tools/landing_recheck.py"; reset "$STEP"; LIVE=$ON; ROOT=$T/fake; rc=0; land_recheck || rc=$?; ROOT=$here; }
+-fake "'[{\"index\": 0, \"held_by\": None}]'"; check "$rc == 1 && ${VERDICT[0]} == accepted && $LR_FAILS == 1" "an answer without its reason key: a failure, never a pass (r1 P1)"
+-fake "'[{\"index\": 0.0, \"reason\": \"already_proved:x\", \"held_by\": None}]'"; check "$rc == 1 && ${VERDICT[0]} == accepted && $LR_FAILS == 1" "a float index: a failure, never a pass (r1 P1)"
+-fake "'[{\"index\": 0, \"reason\": None, \"held_by\": None, \"verdict\": \"rejected\"}]'"; check "$rc == 1 && $LR_FAILS == 1" "an answer with a key the gate never writes: a failure (r1 P1)"
++fake "'[{\"index\": 0, \"held_by\": null}]'"; check "$rc == 1 && ${VERDICT[0]} == accepted && $LR_FAILS == 1" "an answer without its reason key: a failure, never a pass (r1 P1)"
++fake "'[{\"index\": 0.0, \"reason\": \"already_proved:x\", \"held_by\": null}]'"; check "$rc == 1 && ${VERDICT[0]} == accepted && $LR_FAILS == 1" "a float index (0.0): a failure, never a pass (r1 P1)"
++fake "'[{\"index\": -0.0, \"reason\": null, \"held_by\": null}]'"; check "$rc == 1 && $LR_FAILS == 1" "a -0 index: a failure (r2 P1)"
++reset "$STEP"; LIVE=$ON; ROOT=$T/fake; rcs=""; for k in 1 2 3; do rc=0; land_recheck || rc=$?; rcs+=$rc; done; ROOT=$here
++check "\"$rcs\" == 112" "a bad answer three times in a row: the lane stops (r2 P1: every failure counted)"
++fake "'[{\"index\": 0, \"reason\": null, \"held_by\": null, \"verdict\": \"rejected\"}]'"; check "$rc == 1 && $LR_FAILS == 1" "an answer with a key the gate never writes: a failure (r1 P1)"
+ # held_by: a step and the proof of its own problem in the same push: the step keeps its place (900 s, as every keep)
+ R2=Other2.thing; reset "proofs/$R2.lean" "proofs/$R2.R1.H1.lean"; LIVE=$ON; rc=0; land_recheck || rc=$?
+ check "$rc == 1 && ${VERDICT[0]} == accepted && ${VERDICT[1]} == defer && ${KEEP_S[1]} == 900" "two files of one push that settle each other: the later keeps its place for 900 s (r1 P2)"
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index 6b3e0c9..5ee3526 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -3605,33 +3605,40 @@ land_recheck() {
+       ($input[0] | map(.index)) as $asked |
+       length == 1 and (.[0] | type == "array" and map(.index) == $asked and
+       all(.[]; type == "object" and (keys == ["held_by", "index", "reason"]) and
+-        (.index | type == "number" and . == floor) and
++        (.index | type == "number" and (tojson | test("^[0-9]+$"))) and
+         (.reason == null or (.reason | type == "string" and startswith("already_proved:") and length <= 240)) and
+-        (.held_by == null or (.held_by as $w | ($w | type == "number" and . == floor) and .reason == null and .index != $w and ($asked | index([$w])) != null))))' \
++        (.held_by == null or (.held_by as $w | ($w | type == "number" and (tojson | test("^[0-9]+$"))) and .reason == null and .index != $w and ($asked | index([$w])) != null))))' \
+       "$BC/land-recheck.json" > /dev/null 2>> "$BC/land-recheck.err" || rc=1
+-  if (( rc )); then
+-    LR_FAILS=$(( LR_FAILS + 1 ))
+-    LR_WHY=$(tr -s '[:space:][:cntrl:]' ' ' < "$BC/land-recheck.err" 2>/dev/null | cut -c1-160); [[ -n ${LR_WHY// /} ]] || LR_WHY="no answer understood (exit $rc)"
+-    # (nothing deferred here: the same files are planned again after the caller's pause; after max failures in a row the
+-    # lane stops and land_finish keeps their place, review r1 P1)
+-    log "already-proved recheck at the push: could not run on ${LIVE:0:12} ($LR_WHY), failure $LR_FAILS of $max in a row: the ${#LANDED[@]} files held, nothing pushed"
+-    (( LR_FAILS < max )) || return 2
+-    return 1
+-  fi
+-  LR_FAILS=0
++  if (( rc )); then lr_failed "$rc"; return $?; fi
+   while IFS=$'\t' read -r i winner; do
+-    [[ $i =~ ^[0-9]+$ && $winner =~ ^[0-9]+$ ]] || { log "already-proved recheck at the push: an answer line not read: nothing pushed"; return 1; }
++    [[ $i =~ ^[0-9]+$ && $winner =~ ^[0-9]+$ ]] || { echo "an answer line not read: $i $winner" >> "$BC/land-recheck.err"; lr_failed 1; return $?; }
+     keep_place "$i" "settled by receipt ${SEQ[$winner]} (${PATHS[$winner]}) of the same push if that lands: tried again"; n=$(( n + 1 ))
+     log "${PATHS[$i]} (receipt ${SEQ[$i]}): held at the push for receipt ${SEQ[$winner]} (${PATHS[$winner]}), which settles it"
+   done < <(jq -r '.[] | select(.held_by != null) | [.index, .held_by] | @tsv' "$BC/land-recheck.json")
+   while IFS=$'\t' read -r i reason; do
+-    [[ $i =~ ^[0-9]+$ ]] || { log "already-proved recheck at the push: an answer line not read: nothing pushed"; return 1; }
++    [[ $i =~ ^[0-9]+$ ]] || { echo "an answer line not read: $i" >> "$BC/land-recheck.err"; lr_failed 1; return $?; }
+     VERDICT[$i]=rejected; REASON[$i]="already proved at the push: ${reason#already_proved:}"; n=$(( n + 1 )); LR_REJ=$(( LR_REJ + 1 ))
+     log "${PATHS[$i]} (receipt ${SEQ[$i]}): ${REASON[$i]}"
+   done < <(jq -r '.[] | select(.reason != null) | [.index, (.reason | gsub("[\t\n\r]"; " "))] | @tsv' "$BC/land-recheck.json")
++  LR_FAILS=0   # (a recheck that ran and was read: the count of failures in a row starts again)
+   (( n == 0 )) || return 1
+   return 0
+ }
++# lr_failed <exit>: one more failure of the recheck in a row (logged): 1 plan again, 2 the lane stops (r2 P1: every
++# failure is counted, an answer line not read too)
++lr_failed() {
++  local max=${SITE_LAND_RECHECK_FAILS:-3}
++  [[ $max =~ ^[1-9][0-9]?$ ]] || max=3
++  {
++    LR_FAILS=$(( LR_FAILS + 1 ))
++    LR_WHY=$(tr -s '[:space:][:cntrl:]' ' ' < "$BC/land-recheck.err" 2>/dev/null | cut -c1-160); [[ -n ${LR_WHY// /} ]] || LR_WHY="no answer understood (exit $1)"
++    # (nothing deferred here: the same files are planned again after the caller's pause; after max failures in a row the
++    # lane stops and land_finish keeps their place, review r1 P1)
++    log "already-proved recheck at the push: could not run on ${LIVE:0:12} ($LR_WHY), failure $LR_FAILS of $max in a row: the ${#LANDED[@]} files held, nothing pushed"
++    (( LR_FAILS < max )) || return 2
++    return 1
++  }
++}
+ lu_flags() {  # under land_until: the review flags at $1 read (and cached: flags_of) within it, so plan() reads them here
+   # (from the cache only: FLAGS_CACHE_ONLY). 0 once they are cached (or no land_until: plan() reads them as before);
+   # 1 when they are not (the read cut at land_until or at 60 s, or failed): the wave then does not reach plan()
