@@ -264,6 +264,8 @@ ENV=({q(self.env_commit)}); ACC=(1797984000); ACCEPTANCE=({q(json.dumps(self.ide
 ADD=(); ALREADY=(); CONFLICT=(); HELD=(); PREREQS=('')
 declare -A MB=() ROW_HOLD=() RECOVERED=() RECOVERY_UNKNOWN=() REQUEUED=()
 REPORT_FAILED=0; KILL_STOP=0; CURSOR=99; MORE=0; C=''
+# (these fixtures are final-credit rows: a site that says creditFinal; a site that says nothing is 0)
+CREDIT_FINAL=1
 HISTORY_FILE=$BC/history.json
 mirror_history() {{ return 0; }}
 basis_recover() {{ GIT_NO_LAZY_FETCH=1 git -C {q(str(self.repo))} cat-file -e "$1^{{tree}}"; }}

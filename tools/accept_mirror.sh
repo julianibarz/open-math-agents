@@ -468,7 +468,9 @@ read_rows() {
     # (the byte cap reached at the first row of a page after the first: nothing of the page taken; the cursor stays
     # past the last row read, never back to 0)
     if (( n == 0 )) && jq -e '.stop' <<< "$page" > /dev/null; then log "the round's byte cap ($(( BYTES / 1048576 )) MB) reached at $got rows"; break; fi
-    jq -c --argjson cf "$cf_flag" '.out[] | if (.credited | type) == "boolean" then . else . + {credited: ($cf != 1)} end' <<< "$page" >> "$BC/mirror.rows"
+    # (a row that is not an object is kept as it is, for the per-row skip below)
+    jq -c --argjson cf "$cf_flag" '.out[] | if type == "object" and (.credited | type) != "boolean" then . + {credited: ($cf != 1)} else . end' <<< "$page" >> "$BC/mirror.rows" \
+      || { log "the site's rows could not be written: nothing mirrored"; return 1; }
     got=$(( got + n )); bytes=$(( bytes + b ))
     k=$(jq '[.out[] | try .seq catch null | numbers | floor] | max // 0' <<< "$page")
     # (a site whose seqs do not move forward: the end, never a loop)
