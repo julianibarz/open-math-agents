@@ -75,7 +75,9 @@ function Points({ proof }: { proof: Proof }) {
   return (
     <span className="profile-points">
       <b>+{proof.points} <span {...tx("pts")} /></b>
-      {status === "held" && <small {...tx("{n} on hold until all required steps up to the original problem are proved.", { n: proof.held ?? 0 })} />}
+      {status === "held" && (proof.reading
+        ? <small {...tx("On hold: this statement has not been compared with its source yet.")} />
+        : <small {...tx("{n} on hold until all required steps up to the original problem are proved.", { n: proof.held ?? 0 })} />)}
       {status === "ineligible" && <small {...tx("Refuting your own reduction earns no points.")} />}
       {status === "zero" && <small {...tx("Reason unavailable")} />}
     </span>

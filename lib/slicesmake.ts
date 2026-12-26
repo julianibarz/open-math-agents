@@ -2,7 +2,7 @@ import "server-only";
 import { getProblem } from "@/lib/catalog";
 import { CRON, deskOnline, dropBase, freeForTables, getStepRows, mergesDue, SOLVED_KEY, STEPS_COMPACT, type Solved } from "@/lib/db";
 import { kvJsonKey } from "@/lib/edgecache";
-import { escrowStoreFromEnv, ledgerInParts, physics } from "@/lib/ledger";
+import { escrowStoreFromEnv, ledgerInParts, physics, statementHoldsFromEnv } from "@/lib/ledger";
 import { ESCROW_FROM, prKey, type EscrowRow, type LedgerEntry, type ProfileSlice } from "@/lib/ledgercore";
 import { bucketOf, decodeSlice, encodeSlice, joinEscrow, joinSlices, mergedOrder, type MergedEntry, type SliceJSON } from "@/lib/profileslice";
 import { longPr } from "@/lib/solvedrows";
@@ -178,11 +178,13 @@ export async function makeSlices(buckets: number[], escrow: boolean, until = Inf
   let written = 0;
   // (OMA_ESCROW_STORE_FROM on: the escrow table needs every step's first solve and the store's reductions, which these
   // points do not give; only the ledger base (lib/profileslicekv.ts, world.escrowTable) writes it then)
-  if (escrow && !Number.isFinite(escrowStoreFromEnv())) {
+  // (OMA_STATEMENT_HOLD_FROM on: the same, its rows come from the world)
+  if (escrow && !Number.isFinite(escrowStoreFromEnv()) && !(await statementHoldsFromEnv()).size) {
     const [old, near] = (await lastCopies<{ r: EscrowRow[] }>([ESCROW, LIGHT_ESCROW])).filter((t) => Array.isArray(t.r));
     if (!old?.usable || old.at < at) {
       // (a table of the switch on, now off, is not carried over: its rows of seven do not say this release)
-      const four = (t?: { r: EscrowRow[] }) => (t && t.r.every((r) => r.length === 4) ? t.r : []);
+      // (and a statement row, of OMA_STATEMENT_HOLD_FROM on: dropped, the switch is off)
+      const four = (t?: { r: EscrowRow[] }) => (t && t.r.every((r) => r.length === 4 || r.length === 2) ? t.r.filter((r) => r.length === 4) : []);
       const last = new Map(joinEscrow(four(old), four(near)).map((r) => [r[0], r])), out: EscrowRow[] = [];
       for (const [rid, r] of valid) {
         // (the last table's own row, changed: two tables of tens of thousands of rows are not held at once)

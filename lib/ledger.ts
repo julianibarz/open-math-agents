@@ -9,6 +9,7 @@ import physicsResults from "@/content/physics/results.json";
 import physicsBaselines from "@/content/physics/baselines.json";
 import csResults from "@/content/cs/results.json";
 import { COMPENSATION_FILES } from "@/lib/compensation";
+import { statementHoldFrom, statementHoldMap, type StatementHolds } from "@/lib/statementholdcore";
 
 export * from "@/lib/ledgercore";
 
@@ -221,6 +222,20 @@ export function readLedger(): Promise<Ledger> {
   return run;
 }
 
+/** OMA_STATEMENT_HOLD_FROM (lib/statementholdcore.ts): statement -> hold start; empty (off) unless the Worker sets an ISO date. */
+// (the build's list, data/gen/statement_holds.json, is loaded only while the switch is on: off, nothing is read)
+let STATEMENT_HOLDS: { from: number; map: Map<string, number> } | null = null;
+export const statementHoldsFromEnv = async (): Promise<Map<string, number>> => {
+  let from = NaN;
+  try { from = statementHoldFrom((cfEnv as unknown as { OMA_STATEMENT_HOLD_FROM?: unknown } | undefined)?.OMA_STATEMENT_HOLD_FROM); } catch { /* off */ }
+  if (STATEMENT_HOLDS && Object.is(STATEMENT_HOLDS.from, from)) return STATEMENT_HOLDS.map;
+  let data: StatementHolds | null = null;
+  if (Number.isFinite(from)) {
+    try { data = ((await import("@/data/gen/statement_holds.json")) as { default: StatementHolds }).default; } catch (e) { console.error("statement holds", e); }
+  }
+  STATEMENT_HOLDS = { from, map: statementHoldMap(data, from) };
+  return STATEMENT_HOLDS.map;
+};
 /** OMA_ESCROW_STORE_FROM (lib/ledgercore.ts escrowStoreFrom): NaN, off, unless the Worker sets an ISO date. */
 export const escrowStoreFromEnv = () => {
   try { return escrowStoreFrom((cfEnv as unknown as { OMA_ESCROW_STORE_FROM?: unknown } | undefined)?.OMA_ESCROW_STORE_FROM); } catch { return NaN; }
@@ -273,7 +288,7 @@ export async function getWorld(dbSteps: () => Promise<Parameters<typeof ledgerSt
     rows = got;
   }
   const steps = ledgerStepIndex(rows);
-  const world = computeWorld(led.list, getProblem, steps, REPO, ESCROW_FROM, physics(), COMPENSATION, undefined, storeFrom);
+  const world = computeWorld(led.list, getProblem, steps, REPO, ESCROW_FROM, physics(), COMPENSATION, undefined, storeFrom, await statementHoldsFromEnv());
   WORLD = { key: led.version, at: Date.now(), world };
   return world;
 }
