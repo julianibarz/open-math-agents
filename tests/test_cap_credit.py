@@ -188,6 +188,14 @@ class CapCredit(unittest.TestCase):
         self.assertEqual(pay, [])
         self.assertEqual([r["line"] for r, _ in held], [2])
 
+    def test_a_group_whose_credited_line_is_skipped_for_another_reason_is_still_paid_once(self):
+        rows = [dict(line=2, step="Demo.R5.H1", account="ann", pr=10, at=cap.parse_time("2026-11-29T01:00:00Z"), published=None, mode="pay", dup="D0001", points=5),
+                dict(line=3, step="Demo.R6.H1", account="bob", pr=11, at=cap.parse_time("2026-11-29T02:00:00Z"), published=None, mode="pay", dup="D0001", points=5)]
+        ledger = {"proofs/Demo.R6.H1.lean": [(cap.parse_time("2026-11-29T00:30:00Z"), 9, "carol", "proof")]}
+        pay, held, skips = cap.plan(rows, ({}, {}), ({("Demo.R6.H1", "carol"): 5}, {}), ledger=ledger)
+        self.assertEqual(pay, [])
+        self.assertEqual([r["line"] for r, _ in held], [2])
+
     def test_fails_closed_on_a_wrong_root_or_a_file_that_is_not_utf8(self):
         with self.assertRaises(SystemExit) as got:
             cap.main([str(self.input), "--sha256", self.sha, "--root", str(self.root / "nowhere")])

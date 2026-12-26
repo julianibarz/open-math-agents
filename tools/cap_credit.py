@@ -277,6 +277,11 @@ def plan(rows, compensated, credited, members=None, ledger=None):
     kept, skips, paid_groups = [], [], set()
     for row in rows:
         key = (row["step"], row["account"].lower())
+        # (a group with a line already credited on the site or compensated on main is paid once: marked whatever the
+        # reason this line is skipped for)
+        if row["dup"] and ((not row.get("published") and row["step"] in cred_steps) or key in comp_keys or key in cred_keys
+                           or (row.get("published") and (row["pr"] in comp_prs or row["pr"] in cred_prs))):
+            paid_groups.add(row["dup"])
         why = shorter(row, ledger)
         if why:
             skips.append((row, why))

@@ -504,6 +504,10 @@ test("cap-forgotten files: new ones dated in the week of their commit; one on th
   if (!files.length) return;
   // (every record of every file read as the site reads it, once per (step, account) across files)
   const others = readdirSync(dir).filter((x) => x.endsWith(".json") && !files.includes(x)).flatMap((x) => JSON.parse(readFileSync(new URL(x, dir), "utf8")).records ?? []);
+  // (all cap files together, in the order lib/compensation.ts reads them: no record repeats another file's, so none is
+  // dropped or takes another's place)
+  const allCap = [...files].sort().flatMap((f) => JSON.parse(readFileSync(new URL(f, dir), "utf8")).records ?? []);
+  assert.equal(compensationRecords([...others, ...allCap], REPO).length, compensationRecords(others, REPO).length + allCap.length, "no cap-forgotten record repeats another file's");
   let day;
   try { day = Date.parse(git(["log", "-1", "--format=%cI", "HEAD"]).trim()); } catch { day = Date.now(); }
   const monday = new Date(weekStart(day)).toISOString().slice(0, 10), today = new Date(day).toISOString().slice(0, 10);
@@ -515,7 +519,7 @@ test("cap-forgotten files: new ones dated in the week of their commit; one on th
     assert.ok(Array.isArray(parsed.records) && parsed.records.length, `${f} has a records list`);
     const out = compensationRecords(parsed.records, REPO);
     assert.equal(out.length, parsed.records.length, `${f}: every record is read by the site (none dropped)`);
-    assert.equal(compensationRecords([...others, ...parsed.records], REPO).length, compensationRecords(others, REPO).length + out.length, `${f}: no record repeats another file's`);
+
     for (const c of out) {
       assert.equal(c.cap, true, `${f} ${c.problem}: a cap-forgotten file holds cap-forgotten records only`);
       const d = c.credit.created_at.slice(0, 10);
