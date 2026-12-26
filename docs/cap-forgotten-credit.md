@@ -77,8 +77,12 @@ prints the two lines `lib/compensation.ts` needs.
 
 ## Decisions for the owner
 
-1. Points: the list gives them; the tool does not compute them.
+1. Points: the list gives them; the tool does not compute them. Rate: a record pays 100% of
+   the step's rule points (the problem's points at the reduction's merge divided by its number
+   of hypotheses, at least 1), minus any normal credit already paid for the same step and
+   account. The file states it in its header (`"rate": 1` and `"points"`), as
+   `content/compensation/earlier-filer-2026-12-23.json` states its 75%.
 2. A cap-forgotten record is dated `added_on`, the day the tool writes it (00:00 UTC), never
    before `FIRST_AUTHOR_FROM`, the same rule as a first author's record: it counts in this
    week's rankings and no past week's moves. Its merge time stays in `landed_at`. (An earlier
-   filer's record written by the tool keeps the date of `filed_at`.)
+   filer's line is refused by `--apply`: it goes in its own earlier-filer file.)
