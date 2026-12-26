@@ -35,7 +35,7 @@ export const proofPr = (url: string) => Number(/\/pull\/(\d+)(?:#.*)?$/.exec(url
 
 export function creditOf(s: Proof) {
   if (s.points > 0) return "awarded";
-  if (s.held && s.held > 0) return s.polarity === "disproof" ? "ineligible" : "held";
+  if (s.held && s.held > 0) return s.polarity === "disproof" && !s.reading ? "ineligible" : "held";
   return "zero";
 }
 

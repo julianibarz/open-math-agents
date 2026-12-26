@@ -160,7 +160,7 @@ test("the site passes the compensation records to the ledger and lists them apar
   assert.match(files, /content\/compensation\/filed-early-2026-12-12\.json/);
   // the profile slice path lists compensations from the bundled records, with the escrow table, never from the slice
   const db = readFileSync(new URL("../lib/db.ts", import.meta.url), "utf8");
-  assert.match(db, /needsEscrow\(p\?\.solutions\) \|\| hasCompensation\(handle\) \? await K\.readEscrowHeld\(\) : noneHeld/);
+  assert.match(db, /needsEscrow\(p\?\.solutions\) \|\| hasCompensation\(handle\)( \|\| \(await statementHoldsFromEnv\(\)\)\.size)? \? await K\.readEscrowHeld\(\) : noneHeld/);
   assert.match(db, /applyProfileSlice\(p, handle, s\.slice, held, compensationList\(\)\)/);
   const view = readFileSync(new URL("../components/ProfileView.tsx", import.meta.url), "utf8");
   assert.match(view, /<Compensations rows=\{p\.compensation\} \/>/);
