@@ -146,6 +146,8 @@ class FakeGitHub:
             return dict(sha=p['head'], base=p['base_oid'])
         if query == getattr(ledger, 'REST_FILES', None):
             p = self.prs[variables['number']]
+            if variables['page'] >= p.get('diff_too_long_from', 10**9):   # 26 Dec: GitHub's 422 on a later page
+                raise ledger.DiffTooLong('GitHub REST read failed: the diff is taking too long to generate (HTTP 422)')
             renamed = p.get('renamed', {})
             files = [dict(filename=f, status='renamed' if c == 'RENAMED' else c.lower(),
                           **(dict(previous_filename=renamed[f]) if c == 'RENAMED' else {})) for f, c in p['files']]
@@ -4762,6 +4764,74 @@ class PagerRemembersTheSizeThatFailed(unittest.TestCase):
                 pager.list(read, 'o/r', None, None, 'q', {})
         self.assertEqual((pager.n, pager.cap), (ledger.PAGE_MIN, ledger.PAGE_MIN))
 
+
+class DiffTooLongPR(unittest.TestCase):
+    """26 Dec: #184590 (changed_files 0, files: null over GraphQL; REST page 30 answers 422 "this diff is taking too
+    long to generate") failed every sweep page from its cursor."""
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / 'base/.github').mkdir(parents=True)
+        self.gh, self.store = FakeGitHub(), FakeStore()
+        self.gh.add(1, T0 - timedelta(hours=3), [('proofs/a.lean', 'ADDED')])
+        self.gh.add(2, T0 - timedelta(hours=2), [], changed=0, no_list=True, diff_too_long_from=2)
+        self.gh.add(3, T0 - timedelta(hours=1), [('proofs/b.lean', 'ADDED')])
+
+    def page(self):
+        with redirect_stdout(io.StringIO()) as out:
+            got = ledger.sweep_page(self.root, 'o/r', ledger.LedgerBudget(), self.gh, self.store,
+                                    ledger.Pager(sleep=no_sleep), 'f' * 40, clock=lambda: T0)
+        return got, out.getvalue()
+
+    def test_the_sweep_records_it_and_moves_on(self):
+        (answer, prs), out = self.page()
+        self.assertEqual(answer, 'complete')
+        rows = {p['pr']: p for p in self.store.pages[0]['prs']}
+        self.assertEqual(sorted(rows), [1, 2, 3])   # nothing lost: 1 and 3 with their files
+        self.assertEqual((rows[2]['reason'], rows[2]['files']), ('diff-too-long', []))
+        self.assertEqual([rows[n].get('reason') for n in (1, 3)], [None, None])
+        self.assertIn('#2: recorded diff-too-long', out)
+
+    def test_the_by_number_reads_too(self):
+        row = ledger.by_number('o/r', 2, self.gh.asked(ledger.node_query(1), self.gh.node(2)), self.root,
+                               ledger.LedgerBudget(), self.gh, T0, no_sleep)
+        self.assertEqual(row['reason'], 'diff-too-long')
+        self.gh.prs[2].update(open=False, updated=T0)   # closed: recorded closed, holding nothing
+        row = ledger.by_number('o/r', 2, self.gh.node(2), self.root, ledger.LedgerBudget(), self.gh, T0, no_sleep)
+        self.assertEqual((row['reason'], row['gone']['state']), ('diff-too-long', 'CLOSED'))
+
+    def test_a_pr_with_changed_files_is_still_a_read_error(self):
+        # the 422 for a PR GitHub counts files for (at the cap) stays a read error: the page is tried again
+        self.gh.prs[2]['changed'] = 3000
+        with self.assertRaises(ledger.DiffTooLong):
+            self.page()
+        self.assertEqual(self.store.pages, [])
+
+    def test_rest_maps_githubs_422_and_nothing_else(self):
+        def gh_answer(stderr):
+            return patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', stderr))
+        with gh_answer('gh: Sorry, this diff is taking too long to generate. (HTTP 422)'), \
+                self.assertRaises(ledger.DiffTooLong):
+            ledger.rest(self.root, ledger.LedgerBudget(), 'repos/o/r/pulls/2/files?per_page=100&page=30')
+        for stderr in ('gh: Validation Failed (HTTP 422)', 'gh: HTTP 502', ''):
+            with gh_answer(stderr), self.assertRaises(RuntimeError) as got:
+                ledger.rest(self.root, ledger.LedgerBudget(), 'repos/o/r/pulls/2/files?per_page=100&page=30')
+            self.assertNotIsInstance(got.exception, ledger.DiffTooLong, stderr)
+
+    def test_a_failed_step_names_the_pr_and_the_error_masked(self):
+        # 26 Dec: "step failed (RuntimeError)" alone could not tell which PR stopped the sweep
+        self.gh.prs[2]['changed'] = 3000   # a 422 at the cap stays a read error: the step fails
+        out = io.StringIO()
+        with redirect_stdout(out):
+            answers = ledger.run(self.root, 'o/r', 50, 'f' * 40, read=self.gh, db=self.store, sleep=no_sleep)
+        self.assertEqual(answers[-1], 'read-errors')
+        self.assertIn('step failed (DiffTooLong) at #2: DiffTooLong: GitHub REST read failed: the diff is taking too '
+                      'long to generate (HTTP 422)', out.getvalue())
+        text = ledger.error_text(RuntimeError('ghp_' + 'a' * 36 + ' TOKEN=abc https://u:pw@h/x ' + 'x' * 500))
+        for secret in ('ghp_a', 'abc', 'pw@'):
+            self.assertNotIn(secret, text)
+        self.assertLessEqual(len(text), 300)
 
 if __name__ == '__main__':
     unittest.main()

@@ -222,6 +222,9 @@ LIGHT_MIN, LIGHT_START, LIGHT_MAX = 25, 100, 100   # the catch-up's light listin
 READ_TRIES = 3          # attempts of one listing request (shrinking) before the page fails
 RETRY_SLEEP = (15, 30)  # seconds between attempts, and after a failed cycle
 LIST_FILES = 3000       # GitHub's own cap of a PR's file list: more is a PR-level reason (put blocked, ALERT)
+# 26 Dec: a step failure names the PR and the error (error_text), masked and cut to 300 characters
+SECRET_TEXT = re.compile(r'(gh[opsu]_|github_pat_)[A-Za-z0-9_]+|bearer\s+\S+|(token|secret|password|passwd)=\S+|'
+                         r'://[^/\s:@]+:[^/\s@]+@', re.I)
 PIN_TRIES = 3           # reads of one PR's file list when its head or base commit moves between pages
 REQUESTS = 1500         # GraphQL requests per run
 POINTS_RESERVE = 300    # stop listing when the token's remaining GraphQL points fall below this
@@ -390,6 +393,11 @@ LEDGER_STATE = ("SELECT row_to_json(x) FROM (SELECT s.*, l.from_sweep, l.caught_
                 "l.sweep_of, l.sweep_listed_at, l.pace_page_at "
                 "FROM merger_handoff.pr_ingest_state s "
                 "LEFT JOIN merger_handoff.pr_ingest_ledger l ON l.singleton) x;")
+
+
+class DiffTooLong(RuntimeError):
+    """GitHub's REST file list answered 422 "this diff is taking too long to generate" (26 Dec: #184590, #193035,
+    #193148, changed_files 0 and files: null over GraphQL; page 1 answers, page 30 never does)."""
 
 
 class SiteRefused(Exception):
@@ -654,6 +662,8 @@ def rest(root, budget, path, jq=None):
         raise
     ingest.note_github(root, run.stderr)
     if run.returncode:
+        if re.search(r'\bHTTP 422\b', run.stderr or '') and re.search(r'diff is taking too long', run.stderr or '', re.I):
+            raise DiffTooLong('GitHub REST read failed: the diff is taking too long to generate (HTTP 422)')
         raise RuntimeError('GitHub REST read failed')
     return json.loads(run.stdout)
 
@@ -752,16 +762,26 @@ def at_file_cap(repo, node, root, budget, read):
     22 Dec: #166766 (every file of the repository) and #191592 (17,488 files: GraphQL said 3,000 and answered files: null
     for some of the pages) failed each sweep page that listed them. The count also refuses a list that reads to its end
     at 3,000 of more files (all_files compares it with GraphQL's capped totalCount only). A PR at or below the cap, or
-    a REST read that fails, stays a read error, and so does a node without the count: every query must ask for it."""
+    a REST read that fails, stays a read error, and so does a node without the count: every query must ask for it.
+    Returns the PR-level reason ('too-many-files', 'diff-too-long') or None.
+    26 Dec: a PR GitHub counts 0 changed files for, with no GraphQL file list (files: null), whose REST list answers
+    422 "this diff is taking too long to generate" (DiffTooLong) cannot be listed at all, now or later: recorded
+    'diff-too-long', as too-many-files is (hidden while it is open; closed, it holds nothing), never a read error that
+    stops every sweep page from its cursor (#184590 stopped the sweep on 26 Dec)."""
     changed = node.get('changedFiles')
     if type(changed) is not int or changed < 0:
         raise RuntimeError('PR without its changedFiles count')
     if changed > LIST_FILES:
-        return True
+        return 'too-many-files'
     if 'files' not in node or node['files'] is not None:
-        return False
-    last = read(repo, REST_FILES, dict(number=node['number'], page=LIST_FILES // 100), root, budget)
-    return isinstance(last, list) and len(last) == 100
+        return None
+    try:
+        last = read(repo, REST_FILES, dict(number=node['number'], page=LIST_FILES // 100), root, budget)
+    except DiffTooLong:
+        if changed == 0:
+            return 'diff-too-long'
+        raise
+    return 'too-many-files' if isinstance(last, list) and len(last) == 100 else None
 
 
 def pr_row(repo, node, root, budget, read, listed_at, sleep=time.sleep):
@@ -781,8 +801,11 @@ def pr_row(repo, node, root, budget, read, listed_at, sleep=time.sleep):
                 or type(node.get('isDraft')) is not bool):
             return dict(row, reason='invalid-pr')
         row.update(head=node['headRefOid'], draft=node['isDraft'])
-        if at_file_cap(repo, node, root, budget, read):
-            return dict(row, reason='too-many-files')   # hidden while it is open; closed, it holds nothing (r13)
+        capped = at_file_cap(repo, node, root, budget, read)
+        if capped:
+            if capped != 'too-many-files':
+                print(f"PR ledger: #{node['number']}: recorded {capped} (GitHub cannot list its files)", flush=True)
+            return dict(row, reason=capped)   # hidden while it is open; closed, it holds nothing (r13)
         try:
             listed = ingest.all_files(repo, node, root, budget, read, max_files=LIST_FILES, pin_base=True)
             break
@@ -805,6 +828,12 @@ def pr_row(repo, node, root, budget, read, listed_at, sleep=time.sleep):
     paths = list(dict.fromkeys([f['path'] for f in listed] + old))
     row['files'] = [dict(path=path, reason='listing-only') for path in paths if PATH.fullmatch(path)]
     return row
+
+
+def error_text(error):
+    """The exception as one line for the log: its type and text, anything token-like masked, at most 300 characters."""
+    text = SECRET_TEXT.sub('[masked]', f'{type(error).__name__}: {error}')
+    return ' '.join(text.split())[:300]
 
 
 def blob_query(count):
@@ -892,6 +921,10 @@ def sweep_page(root, repo, budget, read, db, pager, main, clock=utc_now, owner=N
         except ingest.OverBudget:
             truncated = True
             break
+        except READ_ERRORS as error:
+            if getattr(error, 'pr', None) is None:
+                error.pr = node['number']   # (logged with the step's failure: which PR the page could not read)
+            raise
         rows.append(dict(row, cursor=edge['cursor']))
     if not rows and truncated:
         raise ingest.OverBudget('no PR fits this run')
@@ -2370,7 +2403,9 @@ def run_cycles(root, repo, main, read, db, sender, clock, monotonic, sleep, budg
                         listing, doubt = False, 'throttled'
                     except READ_ERRORS as error:
                         failures += 1
-                        print(f'PR ledger: step failed ({type(error).__name__})', flush=True)
+                        pr = getattr(error, 'pr', None)
+                        print(f'PR ledger: step failed ({type(error).__name__}){f" at #{pr}" if pr else ""}: '
+                              f'{error_text(error)}', flush=True)
                         answers.append('failed')
                         doubt = 'step-failed'
                         if failures >= 5:
