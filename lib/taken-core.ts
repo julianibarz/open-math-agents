@@ -221,7 +221,8 @@ export function takenView(ids: string[], me: string, taken: ReadonlyMap<string, 
         if (e.accepted) {   // checked and holding its place until the mirror lands or requeues it
           out[id] = {
             taken: true, why: "site", seq: e.seq, by: e.handle, since: e.receivedAt, passed: true, accepted: true, ...(q !== id ? { twin: q } : {}),
-            hint: creditFinal || e.creditPending
+            // (by the row's own record, whatever the switch: credited at acceptance, or still waiting for its credit)
+            hint: e.creditPending
               ? `${q !== id ? `proofs/${q}.lean${also}` : "This"} is checked, waiting to land (receipt ${e.seq}, ${e.receivedAt}); its place is held until the mirror lands or requeues it: take another problem.`
               : `${q !== id ? `proofs/${q}.lean${also}` : "This"} was accepted and credited (receipt ${e.seq}, ${e.receivedAt}); it reaches main shortly: a copy earns 0 points, take another problem.`,
           };
