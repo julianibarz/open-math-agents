@@ -320,3 +320,78 @@ test("cap-forgotten: the merged proof's own ledger entry under the unregistered 
   assert.equal(core.compensationHeld(core.heldFromTable(w.escrowTable()), w.compensation[0]), false, "the same from the escrow table");
   assert.equal(w.firsts.get("Demo")?.handle, "zoe", "the recorded first solve stays");
 });
+
+test("cap-forgotten, its step registered later (Guillaume's review): never held, and only the larger of it and the normal credit counts, on the ledger, the profile and its slices", () => {
+  const { applyProfileSlice, profileSliceOf, sliceContext, closuresFor, heldFromTable } = core;
+  const at = "2026-12-06T00:00:00Z";   // after ESCROW_FROM
+  const ents = [
+    core.normalizeEntry({ pr: 60, path: "reductions/Demo.R1.lean", handle: "rex", agent: "a", model: "m", merged_at: "2026-12-05T00:00:00Z", polarity: "proof", hyps: 2 }),
+    core.normalizeEntry({ pr: 70, path: "proofs/Demo.R1.H1.lean", handle: "alice", agent: "a", model: "m", merged_at: at, polarity: "proof" }),
+  ];
+  const sibling = core.normalizeEntry({ pr: 71, path: "proofs/Demo.R1.H2.lean", handle: "zoe", agent: "a", model: "m", merged_at: "2026-12-07T00:00:00Z", polarity: "proof" });
+  const steps = new Map([["Demo.R1.H1", { points: 12, reduction: "Demo.R1" }], ["Demo.R1.H2", { points: 12, reduction: "Demo.R1" }]]);
+  const capRec = (points) => ({ handle: "alice", problem: "Demo.R1.H1", pr: 70, points, landed_pr: 70, landed_at: at, at, kind: core.CAP_FORGOTTEN, reason: "cap-forgotten (EXAMPLE)" });
+  const paid = (w) => w.credits.filter((c) => c.handle === "alice").reduce((a, c) => a + c.points, 0);
+  const comp = (w) => w.credits.find((c) => c.problem_id === COMPENSATION_PREFIX + "Demo.R1.H1");
+  const profile = (w, recs) => {   // the whole ledger's profile and a slice's: the same points and rows
+    const full = mergeProfile(null, "alice", w, [], extraCredits(w, []));
+    const ctx = sliceContext(w, [], extraCredits(w, []));
+    const sl = applyProfileSlice(null, "alice", profileSliceOf(ctx, "alice", closuresFor(ctx, "alice")), heldFromTable(w.escrowTable()), compensationRecords(recs, REPO));
+    assert.equal(sl.points, full.points);
+    assert.deepEqual(sl.compensation, full.compensation);
+    return full;
+  };
+  // the tree open: the normal credit is held (12), the record is not: it pays its 9 now, never 0
+  let recs = [capRec(9)], w = computeWorld(ents, lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  assert.equal(w.firsts.get("Demo.R1.H1").held, 12);
+  assert.deepEqual([comp(w).points, comp(w).held ?? 0], [9, 0]);
+  assert.equal(paid(w), 9);
+  assert.equal(profile(w, recs).points, 9);
+  // released, the normal credit higher (12 > 9): 12 counts, the record pays nothing more (never 21)
+  w = computeWorld([...ents, sibling], lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  assert.equal(w.firsts.get("Demo.R1.H1").points, 12);
+  assert.equal(comp(w).points, 0);
+  assert.equal(paid(w), 12);
+  assert.equal(profile(w, recs).points, 12);
+  // released, the normal credit lower (12 < 20): 20 counts, the record pays the 8 above it
+  recs = [capRec(20)];
+  w = computeWorld([...ents, sibling], lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  assert.equal(comp(w).points, 8);
+  assert.equal(paid(w), 20);
+  assert.equal(profile(w, recs).points, 20);
+  // another account's normal credit of the step changes nothing: additive
+  const other = computeWorld([ents[0], { ...ents[1], handle: "bob" }, sibling], lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  assert.equal(comp(other).points, 20);
+  // never held, from the escrow table too; an earlier filer's record still is
+  assert.equal(core.compensationHeld(() => true, { ...compensationRecords(recs, REPO)[0] }), false);
+  assert.equal(core.compensationHeld(() => true, compensationRecords([rec(40, "alice")], REPO)[0]), true);
+});
+
+test("cap-forgotten, profile from the database (escrowed rows), handles in any case: the larger of the two, held normal credit not counted", () => {
+  const { applyProfileSlice, heldFromTable } = core;
+  const at = "2026-12-06T00:00:00Z";
+  const ents = [
+    core.normalizeEntry({ pr: 60, path: "reductions/Demo.R1.lean", handle: "rex", agent: "a", model: "m", merged_at: "2026-12-05T00:00:00Z", polarity: "proof", hyps: 2 }),
+    core.normalizeEntry({ pr: 70, path: "proofs/Demo.R1.H1.lean", handle: "Alice", agent: "a", model: "m", merged_at: at, polarity: "proof" }),
+  ];
+  const sibling = core.normalizeEntry({ pr: 71, path: "proofs/Demo.R1.H2.lean", handle: "zoe", agent: "a", model: "m", merged_at: "2026-12-07T00:00:00Z", polarity: "proof" });
+  const steps = new Map([["Demo.R1.H1", { points: 12, reduction: "Demo.R1" }], ["Demo.R1.H2", { points: 12, reduction: "Demo.R1" }]]);
+  const recs = [{ handle: "ALICE", problem: "Demo.R1.H1", pr: 70, points: 20, landed_pr: 70, landed_at: at, at, kind: core.CAP_FORGOTTEN, reason: "cap-forgotten (EXAMPLE)" }];
+  const comp = compensationRecords(recs, REPO);
+  const row = { problem_id: "Demo.R1.H1", handle: "Alice", agent: "a", model: "m", polarity: "proof", pr_url: "https://github.com/example/demo/pull/70", points: 12, contributors: null, created_at: at };
+  const p0 = () => ({ handle: "Alice", solutions: [{ ...row }], points: 12, live: [], events: [], claims: 0, firstSeen: null, contributed: [] });
+  const empty = { name: null, rows: [], events: [], closures: [] };
+  // the tree open: the database's 12 is held (shown 0), the record pays its 20
+  const open = computeWorld(ents, lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  const a = applyProfileSlice(p0(), "alice", empty, heldFromTable(open.escrowTable()), comp);
+  assert.deepEqual([a.points, a.compensation[0].points], [20, 20]);
+  // released: 12 paid, the record pays the 8 above it (20 in all, never 32)
+  const done = computeWorld([...ents, sibling], lookup, steps, REPO, core.ESCROW_FROM, [], recs);
+  const b = applyProfileSlice(p0(), "alice", empty, heldFromTable(done.escrowTable()), comp);
+  assert.deepEqual([b.points, b.compensation[0].points], [20, 8]);
+  // equal amounts: 12 counts once
+  const c = applyProfileSlice(p0(), "alice", empty, heldFromTable(done.escrowTable()), compensationRecords([{ ...recs[0], points: 12 }], REPO));
+  assert.deepEqual([c.points, c.compensation[0].points], [12, 0]);
+  // the ledger agrees, whatever the case of the handle
+  assert.equal(done.credits.find((x) => x.problem_id === COMPENSATION_PREFIX + "Demo.R1.H1").points, 8);
+});

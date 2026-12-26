@@ -18,7 +18,7 @@ spec.loader.exec_module(cap)
 HEADER = "step\taccount\tpr\tmerged_at\tpoints\tmode\tdup"
 LINES = [
     "Demo.R4.H1\talice\t101\t2026-11-29T01:00:00Z\t12\tpay\t",            # credited
-    "Demo.R4.H2\tbob\t102\t2026-11-29T02:00:00Z\t8\thold\t",              # held: mode hold
+    "Demo.R4.H2\tbob\t102\t2026-11-29T02:00:00Z\t8\thold\t",              # skip: hold refused (cap-forgotten)
     "Demo.R5.H1\tcarol\t103\t2026-11-29T03:00:00Z\t5\tpay\tg1",           # held: group of 2
     "Demo.R5.H1\tdave\t104\t2026-11-29T03:30:00Z\t5\tpay\tg1",            # held: group of 2
     "Demo.R6.H1\talice\t105\t2026-11-29T04:00:00Z\t7\tpay\tg2",           # credited: group resolves to one line
@@ -67,8 +67,8 @@ class CapCredit(unittest.TestCase):
         code, out = self.run_tool()
         self.assertEqual(code, 0)
         self.assertIn("alice\t2\t19\t0\t0", out)
-        self.assertIn("total: 2 credited, 19 points; 3 held, 18 points; 10 skipped", out)
-        for reason in ("mode hold", "dup group g1 has 2 lines in the list", "repeats a (step, account)", "repeats the pull request",
+        self.assertIn("total: 2 credited, 19 points; 2 held, 10 points; 11 skipped", out)
+        for reason in ("mode hold refused for a cap-forgotten line", "dup group g1 has 2 lines in the list", "repeats a (step, account)", "repeats the pull request",
                        "already compensated on main", "already credited to the account (6 points)",
                        "pull request already credited (2 points)", "bad merged_at", "bad step id", "bad points",
                        "bad mode", "6 fields"):
@@ -117,7 +117,7 @@ class CapCredit(unittest.TestCase):
             self.assertEqual((r["landed_pr"], r["kind"]), (r["pr"], "cap-forgotten"))
             self.assertEqual(r["at"], r["landed_at"])
         self.assertEqual(body["records"][0]["at"], "2026-11-29T01:00:00Z")
-        self.assertEqual(sorted(r["pr"] for r in body["held"]), [102, 103, 104])
+        self.assertEqual(sorted(r["pr"] for r in body["held"]), [103, 104])
         self.assertIn('import capForgotten20261226 from "@/content/compensation/cap-forgotten-2026-12-26.json";', out)
         before = target.read_bytes()
         with self.assertRaises(SystemExit) as got:
@@ -133,7 +133,7 @@ class CapCredit(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             cap.main([str(self.input), "--sha256", self.sha, "--root", str(self.root)])
-        self.assertIn("total: 4 credited, 31 points", out.getvalue())
+        self.assertIn("total: 4 credited, 31 points; 2 held", out.getvalue())
 
 
     def test_wrongly_rejected_lines_with_filed_at_and_published_pr(self):

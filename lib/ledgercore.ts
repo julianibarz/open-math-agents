@@ -306,8 +306,15 @@ export function computeWorld(
   // Compensations (compensationRecords): points only, after every other credit, never a first solve of the problem
   // itself (their own id, compensation:<id>), held exactly while the winning proof's points are held.
   const comp = compensationRecords(compensation, repo);
+  // (capPaid: what the normal path pays the same account for a cap-forgotten record's step, after escrow)
+  const capKeys = new Set(comp.filter((r) => r.cap).map((r) => capKey(r.problem, r.credit.handle)));
+  const normal = new Map<string, number>();
+  if (capKeys.size) for (const c of credits) {
+    const key = capKey(c.problem_id, c.handle);
+    if (capKeys.has(key)) normal.set(key, (normal.get(key) ?? 0) + c.points);
+  }
   for (const r of comp) {
-    const own = { ...r.credit };
+    const own = { ...r.credit, points: capPaid(r, normal.get(capKey(r.problem, r.credit.handle))) };
     if (own.points > 0 && compensationHeld(held, r)) {
       own.held = own.points;
       own.points = 0;
@@ -357,19 +364,33 @@ export const CAP_FORGOTTEN = "cap-forgotten";
 export const isCompensation = (id: string) => id.startsWith(COMPENSATION_PREFIX);
 export type CompensationRecord = Record<string, unknown>;
 /** A valid compensation record (compensationRecords): its credit, the compensated problem and the merged proof's time. */
-export type CompensationCredit = { credit: Credit; problem: string; landedAt: string };
+export type CompensationCredit = { credit: Credit; problem: string; landedAt: string; cap?: boolean };
 /** Whether a compensation is held: exactly when a proof of its problem merged at the record's landed_at would be (the
- * same `held` as the world's, or heldFromTable of its escrow table, so every path gives the same answer). */
+ * same `held` as the world's, or heldFromTable of its escrow table, so every path gives the same answer). A cap-forgotten
+ * record is never held (Guillaume's review, 26 Dec: its step has no tree on the site; were the step registered later
+ * with its tree open, holding it would take back points already paid): capPaid gives what it pays. */
 export const compensationHeld = (held: World["held"], r: CompensationCredit) =>
-  held({ problem_id: r.problem, handle: r.credit.handle, polarity: "proof", created_at: r.landedAt });
+  !r.cap && held({ problem_id: r.problem, handle: r.credit.handle, polarity: "proof", created_at: r.landedAt });
+/**
+ * What a cap-forgotten record pays beside `paid`, the points the site already pays the same account for the same step
+ * through the normal path (a credit of the step itself, e.g. once its reduction is registered later): only the larger
+ * of the two counts, never their sum, so the record pays max(0, its points - paid). paid is what is paid now (0 while
+ * that credit is held in escrow): the person keeps the record's points meanwhile, and the normal credit, once
+ * released, takes their place. Any other record: its points.
+ */
+export const capPaid = (r: CompensationCredit, paid: number | undefined) =>
+  r.cap && paid !== undefined && paid > 0 ? Math.max(0, r.credit.points - paid) : r.credit.points;
+/** The key capPaid's callers index the normal credits by: the step and the account in lower case. */
+export const capKey = (problem: string, handle: string) => `${problem} ${handle.toLowerCase()}`;
 /** One person's compensations for the profile (Profile["compensation"]), newest first; held as compensationHeld. Made
  * from the bundled records on every read, never from a profile slice, so a slice written before the records existed
  * (or by older code) can never hide one. */
-export function compensationRows(comp: CompensationCredit[], handle: string, held: World["held"]): NonNullable<Profile["compensation"]> {
+export function compensationRows(comp: CompensationCredit[], handle: string, held: World["held"], paid?: Map<string, number>): NonNullable<Profile["compensation"]> {
   const k = handle.toLowerCase();
   return comp.filter((r) => r.credit.handle.toLowerCase() === k).map((r) => {
     const h = r.credit.points > 0 && compensationHeld(held, r);
-    return { problem_id: r.problem, pr_url: r.credit.pr_url, points: h ? 0 : r.credit.points, ...(h ? { held: r.credit.points } : {}), created_at: r.credit.created_at };
+    const pts = capPaid(r, paid?.get(r.problem));
+    return { problem_id: r.problem, pr_url: r.credit.pr_url, points: h ? 0 : pts, ...(h ? { held: pts } : {}), created_at: r.credit.created_at };
   }).sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : Number(prKey(b.pr_url)) - Number(prKey(a.pr_url))));
 }
 const COMPENSATION_MAX = 500;
@@ -395,7 +416,7 @@ export function compensationRecords(records: CompensationRecord[], repo: string)
     keys.add(key);
     prs.add(pr);
     out.push({
-      problem, landedAt: new Date(landed).toISOString(),
+      problem, landedAt: new Date(landed).toISOString(), ...(r.kind === CAP_FORGOTTEN ? { cap: true } : {}),
       credit: {
         problem_id: COMPENSATION_PREFIX + problem, handle, agent: "compensation", model: null, polarity: "proof",
         pr_url: `https://github.com/${repo}/pull/${pr}`, points, contributors: null, created_at: new Date(at).toISOString(), first: true,
@@ -794,7 +815,13 @@ export function applyProfileSlice(p0: Profile | null, handle: string, slice: Pro
   // Compensations add points but are listed apart, never as a solution (counts, badges, SEO). They come from the
   // bundled records (compensationRows), not from the slice: a slice row with a compensation id is ignored.
   const added = slice.rows.filter((r) => !known.has(r.pk) && !isCompensation(r.row.problem_id)).map((r) => ({ ...r.row }));
-  const compensation = compensationRows(comp, handle, held);
+  // (capPaid: what the normal path pays this person for each step, after escrow: the database's rows and the slice's)
+  const paid = new Map<string, number>();
+  const me = handle.toLowerCase();
+  if (comp.some((r) => r.cap && r.credit.handle.toLowerCase() === me)) for (const s of [...(p?.solutions ?? []), ...added]) {
+    if (!isCompensation(s.problem_id)) paid.set(s.problem_id, (paid.get(s.problem_id) ?? 0) + s.points);
+  }
+  const compensation = compensationRows(comp, handle, held, paid);
   const gained = added.reduce((a, s) => a + s.points, 0) + compensation.reduce((a, c) => a + c.points, 0);
   const withCompensation = compensation.length ? { compensation } : {};
   const byDate = <T extends { created_at: string }>(a: T, b: T) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0);

@@ -57,15 +57,22 @@ prints totals per account and every held or skipped line with its reason. `--app
 writes `content/compensation/cap-forgotten-NAME.json` (never over an existing file) and
 prints the two lines `lib/compensation.ts` needs.
 
+## Escrow and a step registered later (Guillaume's review, 26 Dec)
+
+- A cap-forgotten record is never held: its step has no tree on the site, and holding it
+  once the step was registered with its tree open would take back points already paid.
+  `mode hold` is refused for these lines (left out, listed as a skip).
+- If the step is registered later and the site credits it to the same account through the
+  normal path, the site counts only the larger of the two (`lib/ledgercore.ts capPaid`): the
+  record pays `max(0, its points - what the normal credit pays now)`. While the normal
+  credit is held the record pays in full; once released, the normal credit takes its place.
+  This holds on the ledger, the profile (and its slices) and the weekly rankings (which use
+  the solved list's points, as they do for every credit).
+- The weekly rankings read the escrow table only for the records that can be held, so
+  cap-forgotten records add no reads there (`lib/tablesmake.ts heldIn`).
+
 ## Decisions for the owner
 
-1. Escrow: an unregistered step has no escrow tree, so the site pays a compensation of it
-   at once. Lines that must wait go in as `mode hold` (kept in the file's `held` list,
-   not credited) until the owner pays them in a later file.
-2. Points: the list gives them; the tool does not compute them.
-3. The record's date is the merge time (or `filed_at`). It counts in any ranking by credit date (weekly
-   boards, event windows) from that date.
-4. Double credit is prevented by the tool's checks (a fresh solved list, records on main),
-   not at run time: the site adds every compensation record as written. If a step the cap
-   refused is later registered (the cap changed, or a lost registration replayed), its
-   record must be removed in the same change.
+1. Points: the list gives them; the tool does not compute them.
+2. The record's date is the merge time (or `filed_at`). It counts in any ranking by credit
+   date (weekly boards, event windows) from that date.

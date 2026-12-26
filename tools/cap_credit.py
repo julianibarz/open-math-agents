@@ -38,8 +38,9 @@ Rules (each skip is printed with its reason; nothing is ever fixed):
     first solve stay as they are); the dry run lists those lines apart, with their extra points;
   - additive only: never a first solve (compensation:<step> ids), never lowers or replaces any credit; points are the
     owner's, and a credit already there is never topped up;
-  - escrow: a step the site never registered has no escrow tree, so the site pays a compensation of it at once;
-    mode hold is how a line is kept back (the owner decides which lines are paid).
+  - escrow: a cap-forgotten record is never held (paid at once; its step has no tree on the site), so mode hold is
+    refused for it (left out, listed as a skip); were its step registered later, the site counts only the larger of
+    the record and the normal credit (lib/ledgercore.ts capPaid). mode hold keeps back an earlier filer's line.
 Dry run (the default): totals per account and each skip. --apply also needs OMA_CAP_CREDIT=1, writes
 content/compensation/cap-forgotten-<id>.json (never over an existing file) and prints the line lib/compensation.ts
 needs; a maintainer reviews and commits both (the site reads only files bundled on main).
@@ -222,6 +223,9 @@ def plan(rows, compensated, credited, members=None):
     for row in kept:
         if row["dup"] and members.get(row["dup"], 0) > 1:
             held.append((row, f"dup group {row['dup']} has {members[row['dup']]} lines in the list"))
+        elif row["mode"] == "hold" and not row.get("published"):
+            # (a cap-forgotten record is never held on the site: paid at once, lib/ledgercore.ts compensationHeld)
+            skips.append((row, "mode hold refused for a cap-forgotten line (never held: paid at once, or left out)"))
         elif row["mode"] == "hold":
             held.append((row, "mode hold"))
         else:
