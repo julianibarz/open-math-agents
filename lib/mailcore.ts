@@ -417,8 +417,13 @@ const creditedSql = (final: string, onMain = "1") => `SELECT q.seq AS seq, r.pat
 export const CREDITED_SQL = creditedSql("0");
 /** Base acceptance-credit mode (OMA_ACCEPT_CREDIT=1, OMA_ACCEPT_CREDIT_FINAL=0): accepted rows with credit = 'ok' notify immediately. */
 export const CREDITED_ACCEPT_SQL = creditedSql("1", "q.state = 'landed'");
-export const CREDITED_MIRROR_SQL = creditedSql(`EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq
-  AND a.mirror_state = 'done' AND a.mirror_sha IS NOT NULL)`);
+/** Final-credit mode: accepted rows by the ledger's rule (lib/work.ts mirrorFinal): mirrored, or credited at acceptance by an
+ *  earlier CREDIT-only period (not on main until mirrored). */
+const MIRROR_DONE = `EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.mirror_state = 'done' AND a.mirror_sha IS NOT NULL)`;
+export const CREDITED_MIRROR_SQL = creditedSql(`(${MIRROR_DONE} OR (q.landed_at IS NOT NULL
+  AND EXISTS (SELECT 1 FROM sub_accept a WHERE a.seq = q.seq AND a.credited_at IS NOT NULL)))`, `(q.state = 'landed' OR ${MIRROR_DONE})`);
+/** An accept table from before credited_at: the mirror latch alone (on main once mirrored). */
+export const CREDITED_LATCH_SQL = creditedSql(MIRROR_DONE);
 
 type Page = { items: Credited[]; more: boolean };
 /**

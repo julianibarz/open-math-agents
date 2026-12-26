@@ -301,9 +301,13 @@ test("the queue's query: this handle's credited proofs only, by the submission i
   add("someone", "proofs/J.lean", "landed", "ok", day(21), day(21));
   const args = ["octocat", "2026-10-21T00:00:00.000Z", day(20), day(20), 0];
   assert.deepEqual(db.prepare(CREDITED_SQL).all(...args).map((r) => [r.seq, r.on_main]), [[1, 1]], "off schema reads ordinary landings only");
-  db.exec("CREATE TABLE sub_accept (seq INTEGER PRIMARY KEY, mirror_state TEXT, mirror_sha TEXT)");
-  db.prepare("INSERT INTO sub_accept VALUES (2, 'pending', NULL)").run();
+  db.exec("CREATE TABLE sub_accept (seq INTEGER PRIMARY KEY, mirror_state TEXT, mirror_sha TEXT, credited_at TEXT)");
+  db.prepare("INSERT INTO sub_accept (seq, mirror_state, mirror_sha) VALUES (2, 'pending', NULL)").run();
   assert.deepEqual(db.prepare(CREDITED_MIRROR_SQL).all(...args).map((r) => r.seq), [1], "legacy credit/timestamp cannot notify a pending acceptance");
+  // (credited at acceptance by an earlier CREDIT-only period, credited_at set: told by the ledger's rule, not yet on main)
+  db.prepare("UPDATE sub_accept SET credited_at = ?").run(day(21));
+  assert.deepEqual(db.prepare(CREDITED_MIRROR_SQL).all(...args).map((r) => [r.seq, r.on_main]), [[1, 1], [2, 0]]);
+  db.exec("UPDATE sub_accept SET credited_at = NULL");
   db.exec("UPDATE sub_accept SET mirror_state = 'done'");
   assert.deepEqual(db.prepare(CREDITED_MIRROR_SQL).all(...args).map((r) => r.seq), [1], "incomplete latch is not final");
   db.prepare("UPDATE sub_accept SET mirror_sha = ?").run("a".repeat(40));
