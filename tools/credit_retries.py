@@ -19,6 +19,16 @@ import tempfile
 # which keep failing (mostly step_not_registered_yet), took every pass of every job, and the rest of the list was
 # never retried at all (12,600 records on 1 Dec, nothing above #55,000 ever reached).
 TRIES = "credit_tries.txt"
+# OMA_CREDIT_PARENT_FIRST=1 (off by default; off, every pass is exactly as before). 26 Dec: 13,059 reductions on main had
+# no registration and the proofs under them waited. The bulk endpoint checks every item of a chunk against the store as
+# it was BEFORE the chunk's writes (lib/creditbatch.ts), so a step credit sent next to the reduction that defines it
+# answers step_not_registered_yet, and a chain of depth N needed N passes even when every level was in one. With the
+# switch: the pass sends the records it took in ascending PR number (a reduction merges before the steps it defines),
+# each chunk in ascending depth (".R" count of the file's id), and a credit whose parent reduction is in the same chunk
+# is kept for the next pass, not sent (counted waits_for_parent; nothing is journaled, so it stays owed). Which
+# records a pass takes is unchanged (fewest failed tries first, then PR number: a chain that keeps failing never takes
+# every pass).
+PARENT_FIRST = "OMA_CREDIT_PARENT_FIRST"
 STARTED = time.monotonic()  # tools/merger_loop.sh ends a pass 300 s after it starts
 ERROR_RE = re.compile(rb'"error":"([a-z_]{1,40})"')
 
@@ -198,7 +208,42 @@ def retry_plan(root, waiting):
             if len(exact) == 5:
                 break
     numbers = [*exact, *(record for record in waiting if record.isdigit())][:max(30, limit)]
+    if parent_first():   # the same records, the one-number ones in ascending PR number (the receipts stay first)
+        numbers = [*exact, *sorted((n for n in numbers if n not in exact), key=int)]
     return limit, exact, numbers
+
+
+def parent_first():
+    return os.environ.get(PARENT_FIRST) == "1"
+
+
+def item_path(item):
+    """The file a prepared credit is about (the verdict payload's single file), or "" when it names none."""
+    files = item.get("files") if isinstance(item, dict) else None
+    first = files[0] if isinstance(files, list) and files else None
+    path = first.get("filename") if isinstance(first, dict) else None
+    return path if isinstance(path, str) else ""
+
+
+def depth(path):
+    """How many reductions deep a file's id is (".R" count): a reduction before the steps it defines."""
+    return path.count(".R")
+
+
+def parent_reductions(path):
+    """The reduction files this file's credit needs registered first (none for a top-level file or an odd path)."""
+    if "/" not in path or not path.endswith(".lean"):
+        return set()
+    return drain_needs(path) - {path}
+
+
+def hold_children(entries):
+    """(sent, kept): the chunk's entries in ascending depth, less those whose parent reduction is in the chunk."""
+    paths = {item_path(entry["item"]) for entry in entries}
+    sent, kept = [], []
+    for entry in sorted(entries, key=lambda entry: depth(item_path(entry["item"]))):
+        (kept if parent_reductions(item_path(entry["item"])) & paths else sent).append(entry)
+    return sent, kept
 
 
 def retry(root, waiting):
@@ -325,6 +370,14 @@ def retry_bulk(root, work, limit, exact, numbers, outcomes, keep=frozenset(), un
             nonlocal last_flush, confirmations
             if not entries:
                 return True
+            if parent_first():
+                sent, kept = hold_children(entries)
+                for entry in kept:   # not sent, not journaled: still owed, tried in a later pass
+                    records_by_id.pop(entry["id"], None)
+                    outcomes["waits_for_parent"] = outcomes.get("waits_for_parent", 0) + 1
+                entries[:] = sent
+                if not entries:
+                    return False
             source, output = directory / "items.jsonl", directory / "results.jsonl"
             source.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
             output.write_text("")

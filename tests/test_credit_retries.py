@@ -756,6 +756,100 @@ class BulkPolicy(unittest.TestCase):
         self.assertNotIn(f"502 {'a' * 40} {'b' * 40}".encode(), pending)
 
 
+
+class ParentFirst(unittest.TestCase):
+    """OMA_CREDIT_PARENT_FIRST (off by default): ascending PR number in the pass, ascending depth in a chunk, and a step
+    credit whose parent reduction is in the same chunk kept for a later pass (the bulk endpoint checks every item
+    against the store as it was before the chunk's writes)."""
+    PATHS = {3: "proofs/X.R1.H1.lean", 1: "reductions/X.R1.lean", 2: "reductions/X.R1.H2.R1.lean",
+             4: "proofs/Y.lean", 5: "proofs/X.R1.H2.R1.H3.lean"}
+
+    def run_pass(self, switch, impl=None):
+        impl = impl or module
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "base/.github").mkdir(parents=True)
+            (root / "base/.github/merger-credit-retries").write_text("batch 30 4102444800\n")
+            numbers = [str(n).encode() for n in (3, 1, 2, 4, 5)]
+            waiting = dict.fromkeys(numbers, 0)
+            inbox = root / "credit_retry.txt"
+            inbox.write_bytes(b"\n".join(numbers) + b"\n")
+            (root / "credit_tries.txt").write_bytes(b"2 1\n")   # #1 failed twice: (tries, PR) puts it last
+            prepared, batches, journal = [], [], []
+
+            def inputs(chunk):
+                return {n: ({"number": int(n), "merge_commit_sha": "b" * 40},
+                            [{"filename": self.PATHS[int(n)], "status": "added"}]) for n in chunk}
+
+            def run(args, **kw):
+                if args[2] == "--batch":
+                    rows = [json.loads(line) for line in Path(args[3]).read_text().splitlines()]
+                    batches.append(rows)
+                    Path(args[4]).write_text("".join(json.dumps({"id": r["id"], "state": "ok"}) + "\n" for r in rows))
+                else:
+                    n = int(args[2])
+                    prepared.append(n)
+                    Path(kw["env"]["CREDIT_PREPARE"]).write_text(json.dumps(
+                        {"pr": n, "files": [{"filename": self.PATHS[n], "status": "added"}]}))
+                return subprocess.CompletedProcess(args, 0, stdout=b'{"prepared":true}')
+            env = {"OMA_CREDIT_BATCH": "1", "CREDIT_RETRY_FILE": str(inbox)}
+            if switch is not None:
+                env["OMA_CREDIT_PARENT_FIRST"] = switch
+            with mock.patch.dict(os.environ, env), mock.patch.object(impl, "batch_inputs", side_effect=inputs), \
+                    mock.patch.object(impl.subprocess, "run", side_effect=run), mock.patch.object(impl.time, "sleep"):
+                if switch is None:
+                    os.environ.pop("OMA_CREDIT_PARENT_FIRST", None)
+                impl.retry(root, impl.pending(root))
+                left = list(impl.pending(root))
+                log = (root / "merger_out.txt").read_text()
+                journal = (root / "credit_attempts.log").read_bytes()
+            return prepared, batches, left, log, journal
+
+    def test_off_is_exactly_as_before(self):
+        runs = [self.run_pass(None), self.run_pass("0"), self.run_pass(""), self.run_pass("yes")]
+        for prepared, batches, left, log, journal in runs:
+            self.assertEqual(prepared, [2, 3, 4, 5, 1])                 # (tries, PR number), as before
+            self.assertEqual([r["item"]["pr"] for r in batches[0]], [2, 3, 4, 5, 1])   # every credit sent together
+            self.assertEqual(left, [])
+            self.assertNotIn("waits_for_parent", log)
+        # byte for byte what the code before this change sends and journals (main's tools/credit_retries.py, when the
+        # test runs from a checkout that has it as OMA_CREDIT_RETRIES_BEFORE)
+        before = os.environ.get("OMA_CREDIT_RETRIES_BEFORE")
+        if before:
+            spec_ = importlib.util.spec_from_file_location("credit_retries_before", before)
+            old = importlib.util.module_from_spec(spec_)
+            spec_.loader.exec_module(old)
+            was = self.run_pass(None, impl=old)
+            for got in runs:
+                self.assertEqual(got[0], was[0])
+                self.assertEqual(got[1], was[1])
+                self.assertEqual(got[4], was[4])
+
+    def test_on_children_of_a_reduction_in_the_same_chunk_wait_for_the_next_pass(self):
+        prepared, batches, left, log, _ = self.run_pass("1")
+        self.assertEqual(prepared, [1, 2, 3, 4, 5])                     # the same records, ascending PR number
+        sent = [r["item"]["pr"] for r in batches[0]]
+        # depth order; X.R1.H1 (proof) and X.R1.H2.R1 (reduction) need X.R1 from this chunk; X.R1.H2.R1.H3 needs
+        # X.R1.H2.R1, also in it: all three wait
+        self.assertEqual(sent, [4, 1])                                  # ascending depth: Y (0), X.R1 (1)
+        self.assertEqual(sorted(left), [b"2", b"3", b"5"])              # still owed, not dropped
+        self.assertIn("waits_for_parent=3", log)
+
+    def test_on_a_parent_alone_in_a_chunk_is_not_held(self):
+        self.PATHS = {**self.PATHS, 1: "reductions/Z.R1.lean"}          # X.R1 is in no chunk of this pass
+        prepared, batches, left, log, _ = self.run_pass("1")
+        self.assertEqual(sorted(r["item"]["pr"] for r in batches[0]), [1, 2, 3, 4])
+        self.assertEqual(left, [b"5"])                                  # X.R1.H2.R1.H3 waits for #2 (X.R1.H2.R1)
+
+    def test_helpers(self):
+        self.assertEqual(module.depth("proofs/X.R1.H2.R3.H1.lean"), 2)
+        self.assertEqual(module.parent_reductions("proofs/X.R1.H2.lean"), {"reductions/X.R1.lean"})
+        self.assertEqual(module.parent_reductions("reductions/X.R1.H2.R1.lean"), {"reductions/X.R1.lean"})
+        self.assertEqual(module.parent_reductions("reductions/X.R2.lean"), set())
+        self.assertEqual(module.parent_reductions("proofs/X.lean"), set())
+        self.assertEqual(module.parent_reductions(""), set())
+        self.assertEqual(module.item_path({"files": "x"}), "")
+
 class CarriedTries(unittest.TestCase):
     """1 Dec: 12,600 records waited, every runner started with an empty attempt journal and retried only the
     lowest-numbered (always failing) ones, so nothing above ~#55,000 was ever retried."""
