@@ -15,3 +15,5 @@ prereq-wait-hold.patch v3 (git apply on main 9eed3953e343; v2 + tests/prereqwait
 site-main-stale.patch (git apply on main 4f004ea5b175): a [site] claim whose fetch of main failed three times (GitHub 429) goes on with the checkout main at most SITE_MAIN_STALE_SECONDS old (own claim ref, else origin/main from the main-clone artifact); landing still fetches main. Var unset/0 = off. sha256 cc261a0c2dbfca62c913ff33a0294e6d85abfac76bf8a5a1cd59f619bb3ee0e2
 
 check-source-chain.patch (git apply on main 7ed0647f0678): check-source starts its next run itself 15 min after its start (workflow_dispatch), var CHECK_SOURCE_CHAIN=1, off by default; artifact retention 1 day. sha256 b529c58e089664480b4a192d9d5bee6886b13fcfb8d19071312b36f09234f195
+
+claim-file-wait.patch (git apply on main 81537400884c): a proof behind an earlier receipt of its path from another submission waits on its own; its submission's other files are claimed (claim flag fileWait, var SITE_CLAIM_FILE_WAIT=1, off by default). sha256 4b6b5de41b972824ab6cd268d16ad1b75e54dd28a933e885f3de8968c4295d2d

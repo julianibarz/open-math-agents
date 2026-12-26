@@ -1,0 +1,231 @@
+diff --git a/.github/workflows/batch-pr.yml b/.github/workflows/batch-pr.yml
+index 87c5e56..135f236 100644
+--- a/.github/workflows/batch-pr.yml
++++ b/.github/workflows/batch-pr.yml
+@@ -1185,6 +1185,8 @@ jobs:
+           # seconds, 60 to 3600; 0: off, each step on its own budget as before): past it the heads not read are unread,
+           # holding only the files they may hold (19 Dec: 45+ minutes before a claim's first file reached the checking server)
+           SITE_HEADS_READ_SECONDS: ${{ vars.SITE_HEADS_READ_SECONDS || '300' }}
++          # a proof behind an earlier receipt of its path waits on its own; its submission's other files are claimed (tools/site_batch.sh)
++          SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}
+           # the already_on_main purge (tools/site_batch.sh --main-sync, shard 0's sweep): rounds per run and its time bound
+           # (variables; defaults 60 and 1200 to clear the identical-blob backlog; 5 and 180 were the old defaults)
+           SITE_PURGE_ROUNDS: ${{ vars.SITE_PURGE_ROUNDS || '60' }}
+@@ -1969,6 +1971,7 @@ jobs:
+           LEANFAST_KEY_ID: ${{ secrets.LEANFAST_KEY_ID }}
+           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
+           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
++          SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}   # (as the batch job's)
+           # the decision store, for the credit this job sends itself (a claim with no work for the checking server, or
+           # one whose receipts all landed earlier, is credited here): a landing that carries the sole publisher's
+           # Published-by line is the publisher's only by the store's word (tools/batch_lib.sh publisher_landing), and
+diff --git a/.github/workflows/site-gate.yml b/.github/workflows/site-gate.yml
+index 18d01b2..1d56c39 100644
+--- a/.github/workflows/site-gate.yml
++++ b/.github/workflows/site-gate.yml
+@@ -329,6 +329,7 @@ jobs:
+           OMA_WRITER_PG_CA_PEM: ${{ vars.OMA_WRITER_PG_CA_PEM }}
+           # stock Lean here, the official verdict: no checking server (leanfast) at all
+           SITE_REMOTE_WAVES: "0"
++          SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}   # (as batch-pr.yml's site lanes)
+           SITE_REMOTE_ACCEPT: check
+           SITE_GATE_DIRECT: ${{ vars.SITE_GATE_DIRECT || '0' }}
+           # The caller's env does not reach this workflow: match ordinary [site] lanes only in direct mode.
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index c8fc664..b1c1ed9 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -477,7 +477,7 @@ jobs:
+           cache: npm
+       - run: npm ci
+       - name: Submissions through the site (signed manifests, door checks, receipt chain, D1 store, the queue)
+-        run: node --experimental-strip-types --no-warnings --test tests/submit.test.mjs tests/withdraw.test.mjs tests/prereqhold.test.mjs tests/hzreceipt.test.mjs tests/acceptshadow.test.mjs tests/mirror-points.test.mjs tests/acceptroute.test.mjs tests/acceptaudit.test.mjs tests/acceptledger9.test.mjs tests/acceptledger10.test.mjs tests/acceptledger12.test.mjs tests/acceptadmit.test.mjs tests/acceptenv.test.mjs tests/acceptlane.test.mjs tests/pathreserve.test.mjs tests/leaseref.test.mjs tests/hfblob.test.mjs tests/hfbackfill.test.mjs tests/r2mirror.test.mjs
++        run: node --experimental-strip-types --no-warnings --test tests/submit.test.mjs tests/withdraw.test.mjs tests/prereqhold.test.mjs tests/filewait.test.mjs tests/hzreceipt.test.mjs tests/acceptshadow.test.mjs tests/mirror-points.test.mjs tests/acceptroute.test.mjs tests/acceptaudit.test.mjs tests/acceptledger9.test.mjs tests/acceptledger10.test.mjs tests/acceptledger12.test.mjs tests/acceptadmit.test.mjs tests/acceptenv.test.mjs tests/acceptlane.test.mjs tests/pathreserve.test.mjs tests/leaseref.test.mjs tests/hfblob.test.mjs tests/hfbackfill.test.mjs tests/r2mirror.test.mjs
+       - name: The site's index of main (lib/mainindex.ts, tools/main_sync.py, the main_sync queue action, --main-observe)
+         run: node --experimental-strip-types --no-warnings --test tests/mainindex.test.mjs tests/acceptadmit.test.mjs && bash tests/test_main_sync.sh && bash tests/test_main_sync_facts.sh && bash tests/test_main_observe.sh
+       - name: Status and queue pages (rules, collector, alerts)
+diff --git a/app/api/queue/route.ts b/app/api/queue/route.ts
+index eb0540b..41f42a1 100644
+--- a/app/api/queue/route.ts
++++ b/app/api/queue/route.ts
+@@ -233,6 +233,9 @@ async function post(req: Request) {
+       // path on main in the site's index (lib/submitstore.ts claim), so files that cannot be credited at acceptance are
+       // never claimed only to be given back; echoed, so the caller knows the site applied it. Absent: as before
+       const newPaths = b.newPaths === true || b.newPaths === 1;
++      // fileWait (true or 1; the job's SITE_CLAIM_FILE_WAIT): a proof behind an earlier outstanding receipt of its path waits
++      // on its own, its submission's other files are claimed (lib/submitstore.ts claim). Absent: as before
++      const fileWait = b.fileWait === true || b.fileWait === 1;
+       // openPrs: every open pull request, [batch] ones included, not rejected, from the merger's list (fresh: getPrList;
+       // its `open`, published by /api/pending; none on a list from before it: nothing held), so files deferred behind
+       // one still open are not claimed only to be deferred again (lib/submitstore.ts ORDER_HOLD_SECONDS). Less the
+@@ -245,7 +248,7 @@ async function post(req: Request) {
+       // (unserved: files of submissions whose bodies the files' bucket could not serve, given back to the queue: lib/submitstore.ts serveClaim)
+       const acceptedHolds = await acceptHolds();
+       const files = await store.claim(n, MAX_BYTES, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(),
+-        { main, noLocal, needsLocalOnly, openPrs, ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; } }).catch((e: unknown) => {
++        { main, noLocal, needsLocalOnly, openPrs, ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(fileWait ? { fileWait: true } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; } }).catch((e: unknown) => {
+         // Keep payloads, tokens, file names and raw D1 errors out of this diagnostic.
+         const message = String(e);
+         const reason = /time.?out|timed out/i.test(message) ? "timeout" : /overload|busy/i.test(message) ? "busy"
+diff --git a/lib/submitstore.ts b/lib/submitstore.ts
+index f6d6eb6..6b9ae37 100644
+--- a/lib/submitstore.ts
++++ b/lib/submitstore.ts
+@@ -1429,7 +1429,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+   }
+ 
+   // --- the queue (phase 2) -------------------------------------------------------------------------------------------
+-  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; acceptedHolds?: boolean; laneSkip?: "live" | "shadow"; strictN?: boolean; newPaths?: boolean; openPrs?: ReadonlySet<number>; onReplay?: () => void; onUnserved?: (files: number) => void; large?: { file: number; bytes: number } } = {}): Promise<QueueFile[]> {
++  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; acceptedHolds?: boolean; laneSkip?: "live" | "shadow"; strictN?: boolean; newPaths?: boolean; openPrs?: ReadonlySet<number>; fileWait?: boolean; onReplay?: () => void; onUnserved?: (files: number) => void; large?: { file: number; bytes: number } } = {}): Promise<QueueFile[]> {
+     await this.init();
+     const nowIso = now.toISOString(), until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
+     // (with every claim that has held each file, this one included: tools/site_batch.sh "landed earlier")
+@@ -1481,8 +1481,16 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+     // submission's are run once a submission (HAVING, per group; in the acquisition, once for the statement), not once
+     // a file.
+     const notHeld = (h: boolean, q: string, r: string, at: number) => h ? ` AND NOT ${prereqHeld(q, r, this.prereqDeps!.mainGenGuard, at, at + 1)}` : "";
++    // (fileWait, the job's claim flag (tools/site_batch.sh SITE_CLAIM_FILE_WAIT); absent: as before: a PROOF behind an
++    // earlier outstanding receipt of its path from another submission waits on its own, as a file of no claim, while its
++    // submission's other files go (26 Dec: 8,994 of 14,121 queued files sat in submissions that one such file kept
++    // whole). Only a proof: nothing in a submission needs it, while its statement or reduction may be what the
++    // submission's other files need, so one of those behind an earlier receipt still keeps the submission waiting)
++    const behind = (q: string, r: string) => `EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
++                  WHERE r2.path = ${r}.path AND r2.seq < ${r}.seq AND q2.submission != ${q}.submission AND q2.state IN ('queued', 'claimed'))`;
++    const fileWaits = (q: string, r: string) => opts.fileWait ? ` AND NOT (substr(${r}.path, 1, 7) = 'proofs/' AND ${behind(q, r)})` : "";
+     const rowClaimable = (h: boolean, at: number) => `((q.state = 'queued' AND (q.retry_at IS NULL OR q.retry_at <= ?1)) OR (q.state = 'claimed' AND q.claim_until < ?1))
+-      AND r.received_at <= ?2${notHeld(h, "q", "r", at)}`;
++      AND r.received_at <= ?2${notHeld(h, "q", "r", at)}${fileWaits("q", "r")}`;
+     // (noLocal: a job without Lean; a submission with a file it must not check, needsLocal, is left to another claim.
+     // needsLocalOnly: a job with Lean whose checking server is down or full (tools/site_batch.sh): only those submissions,
+     // so the files no job without Lean may check still drain while the server cannot take the rest. Never both: the
+@@ -1515,7 +1523,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
+     const noLocal = (sub: string) => (opts.noLocal ? ` AND NOT ${marked(sub)}` : opts.needsLocalOnly ? ` AND ${marked(sub)}` : "") + skipped(sub) + newOnly(sub);
+     const subReady = (sub: string, h: boolean, at: number) => `NOT EXISTS (SELECT 1 FROM sub_queue qa JOIN sub_receipts ra ON ra.seq = qa.seq WHERE qa.submission = ${sub} AND (
+             (qa.state = 'queued' AND qa.retry_at > ?1) OR (qa.state = 'claimed' AND qa.claim_until >= ?1)
+-            OR (qa.state IN ('queued', 'claimed') AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
++            OR (qa.state IN ('queued', 'claimed')${opts.fileWait ? " AND substr(ra.path, 1, 7) != 'proofs/'" : ""} AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
+                   WHERE r2.path = ra.path AND r2.seq < ra.seq AND q2.submission != qa.submission AND q2.state IN ('queued', 'claimed')))${accHold})${notHeld(h, "qa", "ra", at)})${noLocal(sub)}`;
+     // a statement carrying the hold that fails (fail open): the hold is dropped for the rest of this claim and the
+     // statement runs again without it (a failed statement wrote nothing; files already taken stay taken)
+diff --git a/tests/filewait.test.mjs b/tests/filewait.test.mjs
+new file mode 100644
+index 0000000..99d169d
+--- /dev/null
++++ b/tests/filewait.test.mjs
+@@ -0,0 +1,97 @@
++// Per-file wait (lib/submitstore.ts claim opts.fileWait; app/api/queue/route.ts fileWait; the job's SITE_CLAIM_FILE_WAIT):
++// a proof behind an earlier outstanding receipt of its path from another submission waits on its own while its
++// submission's other files are claimed; a statement or reduction behind one still keeps its submission waiting; absent:
++// whole submissions only, as before.
++// Run: node --experimental-strip-types --no-warnings --test tests/filewait.test.mjs
++import test from "node:test";
++import assert from "node:assert/strict";
++import { D1SubmitStore } from "../lib/submitstore.ts";
++
++let sqlite = null;
++try { sqlite = await import("node:sqlite"); } catch { /* older Node: skipped */ }
++const skip = !sqlite && "node:sqlite unavailable";
++function d1(db) {
++  const meta = (r) => ({ ...r, meta: { changes: Number(r.changes ?? 0), size_after: 1 } });
++  const mk = (sql, args) => ({
++    sql, bind: (...a) => mk(sql, a),
++    first: async () => db.prepare(sql).get(...args) ?? null,
++    all: async () => ({ results: db.prepare(sql).all(...args) }),
++    run: async () => meta(db.prepare(sql).run(...args)),
++    _run: () => (/^\s*(SELECT|WITH\b(?![\s\S]*\bUPDATE\b))/i.test(sql) ? { results: db.prepare(sql).all(...args), meta: { size_after: 1 } } : meta(db.prepare(sql).run(...args))),
++  });
++  return {
++    prepare: (sql) => mk(sql, []),
++    async batch(stmts) {
++      db.exec("BEGIN");
++      try { const out = stmts.map((s) => s._run()); db.exec("COMMIT"); return out; } catch (e) { db.exec("ROLLBACK"); throw e; }
++    },
++  };
++}
++const T = new Date("2026-12-25T20:00:00.000Z"), iso = (ms = 0) => new Date(T.getTime() + ms).toISOString();
++const WAIT = (p) => `its prerequisite ${p} is not on main yet: tried again once it is`;
++async function fresh() {
++  const db = new sqlite.DatabaseSync(":memory:"), s = new D1SubmitStore(d1(db));
++  await s.init();
++  return { db, s };
++}
++let seq = 0;
++function file(db, sub, path, { state = "queued", reason = null, retry = null } = {}) {
++  const n = ++seq;
++  db.prepare(`INSERT OR IGNORE INTO sub_submissions (id, handle, received_at, agent, model, manifest, signature, key_type, files, accepted, state, rejected)
++    VALUES (?, 'h', ?, 'a', 'm', '', '', 'ed25519', 1, 1, 'live', '')`).run(sub, iso(-86400000));
++  db.prepare(`INSERT INTO sub_receipts (seq, received_at, handle, path, git_blob, sha256, submission, sig_digest, prev_hash, entry_hash)
++    VALUES (?, ?, 'h', ?, ?, ?, ?, '', '', '')`).run(n, iso(-86400000), path, "b".repeat(40), String(n).padStart(64, "0"), sub);
++  db.prepare(`INSERT INTO sub_queue (seq, submission, state, reason, retry_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`)
++    .run(n, sub, state, reason, retry, iso(-3600000));
++  return n;
++}
++function index(db, files, syncedMsAgo = 60000) {
++  db.prepare(`INSERT INTO main_sync (k, commit_sha, synced_at, observed_at, gen) VALUES (1, ?1, ?2, ?2, 1)
++    ON CONFLICT (k) DO UPDATE SET commit_sha = ?1, synced_at = ?2, observed_at = ?2, pending = NULL, gen = gen + 1`).run("c".repeat(40), iso(-syncedMsAgo));
++  for (const p of files) db.prepare(`INSERT OR REPLACE INTO main_files (path, blob, norm_len, added_at, load_gen)
++    VALUES (?, ?, NULL, ?, (SELECT load_gen FROM main_sync WHERE k = 1))`).run(p, "b".repeat(40), iso(-7200000));
++}
++const blob = (db, n) => db.prepare("INSERT OR IGNORE INTO sub_blobs (sha256, git_blob, size, content) VALUES (?, ?, 1, 'x')").run(String(n).padStart(64, "0"), "b".repeat(40));
++const claimed = (got) => got.map((f) => Number(f.seq)).sort((a, b) => a - b);
++const state = (db, n) => db.prepare("SELECT state FROM sub_queue WHERE seq = ?").get(n).state;
++
++test("a proof behind an earlier receipt waits alone; its submission's other files go only with fileWait", { skip }, async () => {
++  for (const on of [false, true]) {
++    const { db, s } = await fresh();
++    seq = 0;
++    const e = file(db, "s1", "proofs/p.lean");
++    db.prepare("UPDATE sub_queue SET state = 'claimed', claim = 'cother', claim_until = ? WHERE seq = ?").run(iso(3600000), e);   // the earlier receipt, held by a live claim
++    const p = file(db, "s2", "proofs/p.lean"), q = file(db, "s2", "proofs/q.lean");
++    for (const n of [e, p, q]) blob(db, n);
++    index(db, []);
++    const got = claimed(await s.claim(10, 1 << 20, "c20261226090000a" + on, 600, T, iso(), on ? { fileWait: true } : {}));
++    assert.deepEqual(got, on ? [q] : [], `fileWait ${on}`);
++    assert.equal(state(db, p), "queued", "the proof behind stays queued");
++  }
++});
++
++test("a statement or reduction behind an earlier receipt still keeps its submission waiting", { skip }, async () => {
++  for (const path of ["statements/x.lean", "reductions/x.R1.lean"]) {
++    const { db, s } = await fresh();
++    seq = 0;
++    const e = file(db, "s1", path);
++    db.prepare("UPDATE sub_queue SET state = 'claimed', claim = 'cother', claim_until = ? WHERE seq = ?").run(iso(3600000), e);
++    const a = file(db, "s2", path), b = file(db, "s2", "proofs/x.H1.lean");
++    for (const n of [e, a, b]) blob(db, n);
++    index(db, []);
++    const got = claimed(await s.claim(10, 1 << 20, "c20261226090000b", 600, T, iso(), { fileWait: true }));
++    assert.deepEqual(got, [], path);
++  }
++});
++
++test("with fileWait, nothing changes for submissions with no file behind: the earlier receipt is claimed first, the later waits", { skip }, async () => {
++  const { db, s } = await fresh();
++  seq = 0;
++  const e = file(db, "s1", "proofs/p.lean"), p = file(db, "s2", "proofs/p.lean"), q = file(db, "s2", "proofs/q.lean");
++  const o = file(db, "s3", "proofs/o.lean");
++  for (const n of [e, p, q, o]) blob(db, n);
++  index(db, []);
++  const got = claimed(await s.claim(10, 1 << 20, "c20261226090000c", 600, T, iso(), { fileWait: true }));
++  assert.deepEqual(got, [e, q, o], "the earlier p, s2's q and s3; s2's p waits behind the earlier one");
++  assert.equal(state(db, p), "queued");
++});
+diff --git a/tools/site_batch.sh b/tools/site_batch.sh
+index 6e03310..5832f88 100644
+--- a/tools/site_batch.sh
++++ b/tools/site_batch.sh
+@@ -2087,9 +2087,12 @@ rm -f "$BC/claim.retried"
+ # no receipt behind them at this claim, lib/submitstore.ts holdBlocked; this run's map, below, still decides each one)
+ DEAD=$(dead_batches); jq -e 'type == "array"' <<< "$DEAD" > /dev/null 2>&1 || DEAD='[]'
+ [[ $DEAD == '[]' ]] || log "the claim names $(jq 'length' <<< "$DEAD") open batches that cannot land (no head, or unrelated to main): they hold no receipt at the site"
+-ans=$(QA_MARK="$BC/claim.retried" queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" --argjson nl "$NOLOCAL" --argjson lo "$LOCAL_ONLY" --argjson dead "$DEAD" \
++# (fileWait, SITE_CLAIM_FILE_WAIT=1: a proof behind an earlier receipt of its path from another submission waits at the site
++# on its own, its submission's other files come in this claim; unset: whole submissions only, as before)
++FW=0; [[ ${SITE_CLAIM_FILE_WAIT:-0} == 1 ]] && FW=1
++ans=$(QA_MARK="$BC/claim.retried" queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" --argjson nl "$NOLOCAL" --argjson lo "$LOCAL_ONLY" --argjson dead "$DEAD" --argjson fw "$FW" \
+   '{action: "claim", claim: $c, n: $n} + (if ($m | test("^[0-9a-f]{40}$")) then {main: $m} else {} end) + (if $nl == 1 then {noLocal: true} else {} end)
+-   + (if $lo == 1 then {needsLocalOnly: true} else {} end) + (if ($dead | length) > 0 then {dead: $dead} else {} end)')") || die "cannot claim from the site's queue"
++   + (if $lo == 1 then {needsLocalOnly: true} else {} end) + (if ($dead | length) > 0 then {dead: $dead} else {} end) + (if $fw == 1 then {fileWait: true} else {} end)')") || die "cannot claim from the site's queue"
+ SPLIT_AT=$(date +%s)
+ LEASE_S=${SITE_LEASE_SECONDS:-}; [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] || LEASE_S=$(jq -r '.leaseSeconds // empty | numbers | floor' <<< "$ans" 2> /dev/null)
+ [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] && (( 10#$LEASE_S >= 60 )) && LEASE_S=$(( 10#$LEASE_S )) || LEASE_S=3600
