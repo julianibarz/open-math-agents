@@ -4,7 +4,7 @@ import { env as cfEnv } from "cloudflare:workers";
 import { getProblem } from "@/lib/catalog";
 import { REPO } from "@/lib/site";
 import { edgeCache, inBackground, joinFlight, jsonCacheRequest, type Flight } from "@/lib/edgecache";
-import { computeWorld, csCredits, ESCROW_FROM, LEDGER_SHARD, physicsCredits, sameEntry, upsertEntry, type Credit, type CsRecord, type LedgerEntry, type PhysicsBaseline, type PhysicsRecord, type World } from "@/lib/ledgercore";
+import { computeWorld, csCredits, ESCROW_FROM, escrowStoreFrom, LEDGER_SHARD, physicsCredits, sameEntry, upsertEntry, type Credit, type CsRecord, type LedgerEntry, type PhysicsBaseline, type PhysicsRecord, type World } from "@/lib/ledgercore";
 import physicsResults from "@/content/physics/results.json";
 import physicsBaselines from "@/content/physics/baselines.json";
 import csResults from "@/content/cs/results.json";
@@ -221,6 +221,11 @@ export function readLedger(): Promise<Ledger> {
   return run;
 }
 
+/** OMA_ESCROW_STORE_FROM (lib/ledgercore.ts escrowStoreFrom): NaN, off, unless the Worker sets an ISO date. */
+export const escrowStoreFromEnv = () => {
+  try { return escrowStoreFrom((cfEnv as unknown as { OMA_ESCROW_STORE_FROM?: unknown } | undefined)?.OMA_ESCROW_STORE_FROM); } catch { return NaN; }
+};
+
 let WORLD: { key: string; at: number; world: World } | null = null;
 // Physics credits: from content/physics/results.json and baselines.json, bundled at build time (written on main only;
 // the hourly deploy publishes a new record), the same for every request of a build. With them, the credits of the
@@ -242,7 +247,7 @@ export async function getWorld(dbSteps: () => Promise<Parameters<typeof ledgerSt
   const led = await readLedger();
   if (WORLD && WORLD.key === led.version && Date.now() - WORLD.at < 10 * TTL) return WORLD.world;
   const steps = ledgerStepIndex(await dbSteps().catch(() => []));
-  const world = computeWorld(led.list, getProblem, steps, REPO, ESCROW_FROM, physics(), COMPENSATION);
+  const world = computeWorld(led.list, getProblem, steps, REPO, ESCROW_FROM, physics(), COMPENSATION, undefined, escrowStoreFromEnv());
   WORLD = { key: led.version, at: Date.now(), world };
   return world;
 }

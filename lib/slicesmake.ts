@@ -2,7 +2,7 @@ import "server-only";
 import { getProblem } from "@/lib/catalog";
 import { CRON, deskOnline, dropBase, freeForTables, getStepRows, mergesDue, SOLVED_KEY, STEPS_COMPACT, type Solved } from "@/lib/db";
 import { kvJsonKey } from "@/lib/edgecache";
-import { ledgerInParts, physics } from "@/lib/ledger";
+import { escrowStoreFromEnv, ledgerInParts, physics } from "@/lib/ledger";
 import { ESCROW_FROM, prKey, type EscrowRow, type LedgerEntry, type ProfileSlice } from "@/lib/ledgercore";
 import { bucketOf, decodeSlice, encodeSlice, joinEscrow, joinSlices, mergedOrder, type MergedEntry, type SliceJSON } from "@/lib/profileslice";
 import { longPr } from "@/lib/solvedrows";
@@ -176,18 +176,21 @@ export async function makeSlices(buckets: number[], escrow: boolean, until = Inf
   }
   list = null;
   let written = 0;
-  if (escrow) {
+  // (OMA_ESCROW_STORE_FROM on: the escrow table needs every step's first solve and the store's reductions, which these
+  // points do not give; only the ledger base (lib/profileslicekv.ts, world.escrowTable) writes it then)
+  if (escrow && !Number.isFinite(escrowStoreFromEnv())) {
     const [old, near] = (await lastCopies<{ r: EscrowRow[] }>([ESCROW, LIGHT_ESCROW])).filter((t) => Array.isArray(t.r));
     if (!old?.usable || old.at < at) {
       const last = new Map((old ? joinEscrow(old.r, near?.r ?? []) : []).map((r) => [r[0], r])), out: EscrowRow[] = [];
       for (const [rid, r] of valid) {
         // (the last table's own row, changed: two tables of tens of thousands of rows are not held at once)
         const row = last.get(rid) ?? [rid, 0, 0, ""];
+        if (row.length === 7) (row as unknown[]).length = 4; // (a row of the switch on, now off: read as a ledger row of four)
         [row[1], row[2], row[3]] = [r.n, paid.has(rid) || row[2] ? 1 : 0, one(r.handle.toLowerCase())];
         out.push(row);
         last.delete(rid);
       }
-      await putEscrow([...out, ...last.values()], at);
+      await putEscrow([...out, ...[...last.values()].filter((r) => r.length === 4 || !r[5] || r[3]).map((r): EscrowRow => (r.length === 7 ? [r[0], r[1], r[2], r[3]] : r))], at);
       written++;
     }
   }
