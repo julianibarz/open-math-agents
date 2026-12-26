@@ -198,6 +198,24 @@ class CapCredit(unittest.TestCase):
         self.assertEqual(pay, [])
         self.assertEqual([r["line"] for r, _ in held], [2])
 
+    def test_a_held_line_added_later_once_released_is_written_once(self):
+        # first run: bob's line is on hold (its tree open), left out; alice's is paid
+        self.write(["Demo.R4.H1\talice\t101\t2026-11-29T01:00:00Z\t12\tpay\t",
+                    "Demo.R4.H2\tbob\t102\t2026-11-29T02:00:00Z\t8\thold\t"])
+        self.run_tool("--apply", "--id", "first", env={cap.SWITCH: "1"})
+        first = json.loads((self.root / "content/compensation/cap-forgotten-first.json").read_text())["records"]
+        self.assertEqual([(r["problem"], r["handle"]) for r in first], [("Demo.R4.H1", "alice")])
+        # later: the tree is released, the same list again with bob's line as pay: only bob's line is written
+        self.write(["Demo.R4.H1\talice\t101\t2026-11-29T01:00:00Z\t12\tpay\t",
+                    "Demo.R4.H2\tbob\t102\t2026-11-29T02:00:00Z\t8\tpay\t"])
+        code, out = self.run_tool("--apply", "--id", "later", env={cap.SWITCH: "1"})
+        self.assertIn("already compensated on main", out)
+        later = json.loads((self.root / "content/compensation/cap-forgotten-later.json").read_text())["records"]
+        self.assertEqual([(r["problem"], r["handle"]) for r in later], [("Demo.R4.H2", "bob")])
+        # a third run writes nothing new for either
+        code, out = self.run_tool()
+        self.assertIn("total: 0 credited", out)
+
     def test_fails_closed_on_a_wrong_root_or_a_file_that_is_not_utf8(self):
         with self.assertRaises(SystemExit) as got:
             cap.main([str(self.input), "--sha256", self.sha, "--root", str(self.root / "nowhere")])
