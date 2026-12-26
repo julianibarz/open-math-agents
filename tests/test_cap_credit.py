@@ -114,6 +114,8 @@ class CapCredit(unittest.TestCase):
         target = self.root / "content/compensation/cap-forgotten-2026-12-26.json"
         body = json.loads(target.read_text())
         self.assertEqual(body["kind"], "cap-forgotten")
+        self.assertEqual(body["rate"], 1)
+        self.assertIn("100% of the step's rule points", body["points"])
         self.assertEqual(body["source_sha256"], self.sha)
         self.assertEqual(body["decided"], "")
         self.assertEqual([(r["handle"], r["problem"], r["pr"], r["points"]) for r in body["records"]],

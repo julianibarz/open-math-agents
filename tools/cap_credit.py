@@ -47,6 +47,9 @@ Rules (each skip is printed with its reason; nothing is ever fixed):
     first solve stay as they are); the dry run lists those lines apart, with their extra points;
   - additive only: never a first solve (compensation:<step> ids), never lowers or replaces any credit; points are the
     owner's, and a credit already there is never topped up;
+  - rate: a record pays 100% of the step's rule points (the problem's points at the reduction's merge divided by its
+    number of hypotheses, at least 1), minus any normal credit already paid for the same step and account; the file
+    says so in its header (rate 1, points), as content/compensation/earlier-filer-2026-12-23.json states its 75%;
   - escrow: a cap-forgotten record is never held (paid at once; its step has no tree on the site), so mode hold is
     refused for it (left out, listed as a skip); were its step registered later, the site counts only the larger of
     the record and the normal credit (lib/ledgercore.ts capPaid). mode hold keeps back an earlier filer's line.
@@ -343,6 +346,7 @@ def plan(rows, compensated, credited, members=None, ledger=None):
     return pay, held, skips
 
 
+RATE_RULE = ("100% of the step's rule points: the problem's points at the reduction's merge divided by its number of hypotheses, at least 1; the site pays only what exceeds a normal credit already paid for the same step and account (lib/ledgercore.ts capPaid)")
 REASON = ("cap-forgotten: merged under a 4th or later reduction of its target, which the 3-per-target cap left "
           "unregistered (issue 132736)")
 REJECTED = "earlier filer: wrongly rejected, filed before the proof that merged for this step"
@@ -439,6 +443,8 @@ def main(argv=None):
                        "lib/ledgercore.ts compensationRecords (kind cap-forgotten) and tools/cap_credit.py. Maintainers "
                        "only; never edit or remove a record once applied.",
         "decided": "",
+        "rate": 1,
+        "points": RATE_RULE,
         "kind": KIND,
         "source_sha256": digest,
         "records": [record(row) for row in pay],
