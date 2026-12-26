@@ -13,10 +13,10 @@ index c8fc664..19c6390 100644
        - name: Completed proof check discovery
 diff --git a/tests/test_merger_standby.sh b/tests/test_merger_standby.sh
 new file mode 100644
-index 0000000..ff6eb58
+index 0000000..834831f
 --- /dev/null
 +++ b/tests/test_merger_standby.sh
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,97 @@
 +#!/usr/bin/env bash
 +# Standby slot copies (tools/merger_standby.sh): off without the switch; on, sparse copies of base/ in slots 1..count,
 +# packs linked, kept under the disk floor; the merger's own copy (copy_review_checkout) over one gives the same tree
@@ -68,7 +68,9 @@ index 0000000..ff6eb58
 +  [[ $(resyncing_slots) == 0 ]] || fail "unstamped standby copies counted as refreshing"
 +  SYNC_PIDS[1]=$$; [[ $(resyncing_slots) == 1 ]] || fail "a standby copy being copied again not counted"
 +  unset 'SYNC_PIDS[1]'; SYNCED[1]=r0; resyncing_slots > /dev/null
-+  [[ -z ${STANDBY_MADE[1]:-} && $(resyncing_slots) == 1 ]] || fail "a stamped standby copy not treated as any other" )
++  [[ -z ${STANDBY_MADE[1]:-} && $(resyncing_slots) == 1 ]] || fail "a stamped standby copy not treated as any other"
++  [[ $(sort "$ROOT/standby-made" | tr '\n' ' ') == "2 3 " ]] || fail "standby-made not rewritten: '$(cat "$ROOT/standby-made")'"
++  unset 'STANDBY_MADE[2]' 'STANDBY_MADE[3]'; standby_marks_save; [[ ! -e $ROOT/standby-made ]] || fail "empty standby-made kept" )
 +rm -f "$ROOT/standby-made"
 +
 +# the merger's own copy over a standby copy gives the same tree as a first copy, after main moved on
@@ -113,7 +115,7 @@ index 0000000..ff6eb58
 +! pgrep -f "rsync-stub $ROOT/standby_copy_2" >/dev/null || fail "stop left the copy's rsync running"
 +echo "standby copies: switch, sparse copies, refresh equivalence, floor, sparse limit and stop passed."
 diff --git a/tools/merger_loop.sh b/tools/merger_loop.sh
-index 81ab868..5f9d0b2 100644
+index 81ab868..663592c 100644
 --- a/tools/merger_loop.sh
 +++ b/tools/merger_loop.sh
 @@ -186,10 +186,16 @@ if [ -z "${MERGER_RESUME:-}" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
@@ -133,7 +135,7 @@ index 81ab868..5f9d0b2 100644
    # taking over from a merger that just ended: it handled everything but the last minutes
    [ "$TOOK_OVER" = 1 ] && INITIAL_BACK=2400
  fi
-@@ -1799,6 +1805,16 @@ LAST_WRITER_SNAPSHOT=0
+@@ -1799,6 +1805,17 @@ LAST_WRITER_SNAPSHOT=0
  # As many slots as the disk holds (each has a full copy of main), keeping 3 GB free.
  SZ=$(du -sm "$ROOT/base" 2>/dev/null | cut -f1); SZ=$(( ${SZ:-500} + 20 ))
  HAVE=$(ls -d "$ROOT"/base_* 2>/dev/null | wc -l); FREE=$(review_disk_free) || FREE=""
@@ -146,23 +148,24 @@ index 81ab868..5f9d0b2 100644
 +  HAVE=$(( HAVE - ${#STANDBY_MADE[@]} )); (( HAVE >= 0 )) || HAVE=0
 +  echo "merger: ${#STANDBY_MADE[@]} slot copies made on standby"
 +fi
-+rm -f -- "$ROOT/standby-made"
++# (the file stays, so a restart in place reads it again; resyncing_slots drops each slot's mark once the merger has copied
++# it, and a slot reclaimed since is no longer a directory)
  MAXS=$(( (${FREE:-0} + HAVE * SZ - 3072) / SZ )); [ "$MAXS" -lt 1 ] && MAXS=1
  # Sparse slot copies leave proofs/ out: count them at their real size (see review_slot_budget).
  # A new sparse slot copy at its real size (proofs/ left out), with review_slot_budget's 25% growth allowance.
 diff --git a/tools/merger_standby.sh b/tools/merger_standby.sh
 new file mode 100644
-index 0000000..20648cb
+index 0000000..d3eaa78
 --- /dev/null
 +++ b/tools/merger_standby.sh
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,97 @@
 +# Slot copies made on standby (switch .github/merger-standby-copies, "use <count> <expiry>", count 1-56; no file,
 +# anything else or a past expiry: off, and the standby does exactly what it did before).
 +# A new merger job waits on standby, on its own runner, until the running merger ends (up to 75 minutes). After the
 +# takeover it copies main into each review slot, three at a time (merger-cold-checkouts): 26 Dec, about 100 merges
 +# lost at each hand-over while the slots filled. On standby the runner is idle, so this makes the sparse copies there
 +# (proofs/ left out, packs linked: the same steps as copy_review_checkout in merger_workers.sh), slot 1 upwards, and
-+# lists them in standby-made: the merger counts them at their real size (review_slot_budget), not at a full copy.
++# lists them in standby-made (written before the move: a mark without its directory is ignored): the merger counts them at their real size (review_slot_budget), not at a full copy.
 +# Nothing here is trusted afterwards: the merger keeps no stamp for these copies, so each slot is copied again from
 +# the merger's own base/ before its first review, as now. The rsync then finds the files already there and writes
 +# only what changed (26 Dec, in a scratch test: 0.77 s against 2.9 s for a first copy, 83,000 files outside proofs/).
@@ -202,8 +205,8 @@ index 0000000..20648cb
 +    seed_review_packs "$slot" "$ROOT/base" "$tmp"
 +    if timeout -k 10 600 rsync -a --exclude='/proofs/' "$ROOT/base/" "$tmp/" &&
 +        timeout -k 10 180 git -C "$tmp" sparse-checkout set --no-cone '/*' '!/proofs/' &&
-+        [[ ! -e $ROOT/standby-stop ]] && mv -T -- "$tmp" "$ROOT/base_$slot"; then
-+      made=$(( made + 1 )); printf '%s\n' "$slot" >> "$ROOT/standby-made"
++        [[ ! -e $ROOT/standby-stop ]] && printf '%s\n' "$slot" >> "$ROOT/standby-made" && mv -T -- "$tmp" "$ROOT/base_$slot"; then
++      made=$(( made + 1 ))
 +    else
 +      rm -rf -- "$tmp"; why="copy of slot $slot failed or stopped"; break
 +    fi
@@ -242,7 +245,9 @@ index 0000000..20648cb
 +    (( alive )) || break; sleep 0.2
 +  done
 +  (( ! alive )) || kill -KILL "${tree[@]}" 2>/dev/null || :
-+  wait "$pid" 2>/dev/null || :
++  # (reaped only once it has ended: a process stuck in uninterruptible I/O must not hold the takeover)
++  for (( t = 0; t < 25; t++ )); do [[ $(ps -o stat= -p "$pid" 2>/dev/null) == [^Z]* ]] || break; sleep 0.2; done
++  [[ $(ps -o stat= -p "$pid" 2>/dev/null) == [^Z]* ]] || wait "$pid" 2>/dev/null || :
 +  for (( t = 0; t < 25; t++ )); do
 +    alive=0; for p in "${tree[@]}"; do [[ $(ps -o stat= -p "$p" 2>/dev/null) == [^Z]* ]] && { alive=1; break; }; done
 +    (( alive )) || break; sleep 0.2
@@ -252,7 +257,7 @@ index 0000000..20648cb
 +  return 0
 +}
 diff --git a/tools/merger_workers.sh b/tools/merger_workers.sh
-index 2d3e965..29007af 100644
+index 2d3e965..9b8f079 100644
 --- a/tools/merger_workers.sh
 +++ b/tools/merger_workers.sh
 @@ -512,7 +512,7 @@ REVIEW_TOOLS_EXEMPT="merger_priority.txt merger_batch_dispatch.sh requeue.tsv ba
@@ -264,12 +269,26 @@ index 2d3e965..29007af 100644
    mirror_snapshot.sh mirror_artifact.py mirror_workflow.py mirror_publish_dir.sh mirror_manifest.py ws_mirror_fetch.sh"
  review_tools_rev() {  # $1 a checkout of main: a digest of tools/ without the exempt files
    local repo=$1 list
-@@ -531,6 +531,8 @@ resyncing_slots() {
+@@ -524,6 +524,13 @@ review_tools_rev() {  # $1 a checkout of main: a digest of tools/ without the ex
+     git hash-object --stdin
+ }
+ 
++# The standby copies not yet copied again by the merger (tools/merger_standby.sh), kept in standby-made so that a restart in
++# place still counts them at their real size (merger_loop.sh, MAXS); none left: the file goes.
++standby_marks_save() {
++  if (( ${#STANDBY_MADE[@]} == 0 )); then rm -f -- "$ROOT/standby-made"; return 0; fi
++  printf '%s\n' "${!STANDBY_MADE[@]}" > "$ROOT/standby-made.tmp" && mv -f -- "$ROOT/standby-made.tmp" "$ROOT/standby-made"
++}
++
+ # Idle slots whose copy is being refreshed or must be refreshed before their next review (an existing checkout of
+ # another tools revision), written by the dispatcher each pass for budget().
+ resyncing_slots() {
+@@ -531,6 +538,8 @@ resyncing_slots() {
    for (( slot = 1; slot <= ${HIGH_SLOT:-0}; slot++ )); do
      pid=${SPID[$slot]:-}
      if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
 +    # (a copy made on standby that the merger has not copied again yet is a slot not yet started, as on a new runner)
-+    [[ -z ${STANDBY_MADE[$slot]:-} || -n ${SYNC_PIDS[$slot]:-} ]] || { [[ -z ${SYNCED[$slot]:-} ]] && continue; unset 'STANDBY_MADE[$slot]'; }
++    [[ -z ${STANDBY_MADE[$slot]:-} || -n ${SYNC_PIDS[$slot]:-} ]] || { [[ -z ${SYNCED[$slot]:-} ]] && continue; unset 'STANDBY_MADE[$slot]'; standby_marks_save; }
      if [[ -n ${SYNC_PIDS[$slot]:-} ]] || { [[ -f "$ROOT/base_$slot/.git/HEAD" ]] && [[ ${SYNCED[$slot]:-} != "$TOOLS_REV" ]]; }; then
        n=$(( n + 1 ))
      fi
