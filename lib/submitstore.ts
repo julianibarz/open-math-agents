@@ -1493,7 +1493,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     // (prerequisite waits whose reduction the index still does not show: kept waiting, not claimed to be deferred again;
     // the job's opt-in, prereqWait; fail open: a failed hold leaves the claim as it was)
     if (opts.prereqWait) {
-      const pw = await this.holdPrereqWait(now).catch((e: unknown) => {
+      const pw = await this.holdPrereqWait(now, !!opts.fileWait).catch((e: unknown) => {
         try { console.error(`claim ${claim}: prerequisite-wait hold failed (claim goes on without it): ${String(e instanceof Error ? e.message : e).slice(0, 300)}`); } catch { /* */ }
         return null;
       });
@@ -1960,7 +1960,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * of reasons); nothing at all unless the index is published and synced within PREREQ_WAIT_INDEX_MAX_MS. Written only
    * while still queued, due and with the same reason (a concurrent claim or report wins). Returns held and due counts.
    */
-  async holdPrereqWait(now: Date): Promise<{ held: number; due: number; skipped?: string }> {
+  async holdPrereqWait(now: Date, fileWait = false): Promise<{ held: number; due: number; skipped?: string }> {
     await this.init();
     const nowIso = now.toISOString(), until = new Date(now.getTime() + PREREQ_WAIT_SECONDS * 1000).toISOString();
     const ix = await this.db.prepare("SELECT commit_sha, synced_at FROM main_sync WHERE k = 1").first<{ commit_sha: string; synced_at: string }>();
@@ -1987,11 +1987,19 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     const sib = new Map<string, { seq: number; reason: string; young: boolean }[]>();
     for (let i = 0; i < subs.length; i += HOLD_CHUNK) {
       const r = await this.db.prepare(
-        `SELECT qs.seq AS seq, qs.submission AS submission, qs.reason AS reason, CASE WHEN qs.state != 'queued' OR ${old("qs")} THEN 0 ELSE 1 END AS young
+        `SELECT qs.seq AS seq, qs.submission AS submission, qs.reason AS reason, CASE WHEN qs.state != 'queued' OR ${old("qs")} THEN 0 ELSE 1 END AS young${fileWait ? `,
+           (SELECT 1 FROM sub_receipts r WHERE r.seq = qs.seq AND substr(r.path, 1, 7) = 'proofs/'
+              AND EXISTS (SELECT 1 FROM sub_receipts r2 JOIN sub_queue q2 ON q2.seq = r2.seq
+                WHERE r2.path = r.path AND r2.seq < r.seq AND q2.submission != qs.submission AND q2.state IN ('queued', 'claimed'))
+              AND qs.submission NOT IN (SELECT qx.submission FROM sub_queue qx JOIN sub_receipts rx ON rx.seq = qx.seq
+                WHERE qx.state IN ('queued', 'claimed') AND substr(rx.path, 1, 7) != 'proofs/')) AS waits` : ""}
          FROM sub_queue qs INDEXED BY sub_queue_submission WHERE qs.submission IN (SELECT value FROM json_each(?1))
            AND ((qs.state = 'queued' AND (qs.retry_at IS NULL OR qs.retry_at <= ?4)) OR (qs.state = 'claimed' AND qs.claim_until < ?4))`,
-      ).bind(JSON.stringify(subs.slice(i, i + HOLD_CHUNK)), week, latest, nowIso).all<{ seq: number; submission: string; reason: string | null; young: number }>();
+      ).bind(JSON.stringify(subs.slice(i, i + HOLD_CHUNK)), week, latest, nowIso).all<{ seq: number; submission: string; reason: string | null; young: number; waits?: number | null }>();
       for (const x of r.results) {
+        // (fileWait, as holdBlocked: a proof that waits on its own behind an earlier receipt of its path is claimed by
+        // nobody now, so it is no claimable sibling, review r1)
+        if (fileWait && Number(x.waits ?? 0) > 0) continue;
         const k = String(x.submission), l = sib.get(k) ?? [];
         l.push({ seq: Number(x.seq), reason: String(x.reason ?? ""), young: Number(x.young) > 0 });
         sib.set(k, l);

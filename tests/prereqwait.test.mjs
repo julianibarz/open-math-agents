@@ -159,3 +159,17 @@ test("the due waits are read by due time from their own index", { skip }, async 
   assert.match(plan, /SEARCH q USING INDEX sub_queue_prereq_wait \(retry_at<\?\)/);
   assert.doesNotMatch(plan, /TEMP B-TREE/);
 });
+
+test("with fileWait, a proof sibling that waits behind an earlier receipt of its path frees nothing (review r1)", { skip }, async () => {
+  const { db, s } = await fresh();
+  const a = file(db, "s1", "proofs/x.R1.H1.lean", { reason: WAIT(R), retry: iso(-60000) });
+  file(db, "s0", "proofs/y.lean");                 // (an earlier outstanding receipt of the sibling's path, another submission)
+  file(db, "s1", "proofs/y.lean");                 // (the sibling: waits on its own under fileWait)
+  index(db, []);
+  // without fileWait the sibling is claimable, so the wait is not held (its submission's other files never wait for it)
+  assert.deepEqual(await s.holdPrereqWait(T), { held: 0, due: 1 });
+  assert.equal(retry(db, a), iso(-60000));
+  // with fileWait it is claimed by nobody now: the wait is held
+  assert.deepEqual(await s.holdPrereqWait(T, true), { held: 1, due: 1 });
+  assert.equal(retry(db, a), iso(PREREQ_WAIT_SECONDS * 1000));
+});
