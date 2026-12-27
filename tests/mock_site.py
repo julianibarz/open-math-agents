@@ -114,7 +114,7 @@ class H(BaseHTTPRequestHandler):
         b = json.loads(raw or b"{}")
         log("requests.log", {"method": "POST", "path": u.path, "action": b.get("action"), "claim": b.get("claim"), "oidc": b.get("oidc"), "n": b.get("n"),
                                  "results": len(b["results"]) if isinstance(b.get("results"), list) else None, "t": time.time(), "noLocal": b.get("noLocal"), "needsLocalOnly": b.get("needsLocalOnly"),
-                                 **({"newPaths": b["newPaths"]} if "newPaths" in b else {}),
+                                 **({"newPaths": b["newPaths"]} if "newPaths" in b else {}), **({"maxBytes": b["maxBytes"]} if "maxBytes" in b else {}),
                                  **({"main": b["main"]} if "main" in b else {}), **({"dead": b["dead"]} if "dead" in b else {}),
                                  **({"limit": b.get("limit"), "after": b.get("after")} if b.get("action") == "mirror_pending" else {})})
         # (MOCK_SITE_LANE_TOKEN: the accept lane's bearer token, as lib/acceptlane.ts: a body without oidc and with an
@@ -218,6 +218,14 @@ class H(BaseHTTPRequestHandler):
             # (newPaths: echoed, as the site does, unless "nonewpaths" exists: an older site that ignores it; the files
             # served are claim.json's as set by the test, which stands for the site's filter)
             if b.get("newPaths") is True and not os.path.exists(os.path.join(D, "nonewpaths")): nl["newPaths"] = True
+            # (maxBytes: echoed with the claim's stop, as the site (lib/submitstore.ts claimMaxBytes, ClaimStop); "bigfail":
+            # a claim that asks it takes its files and then answers 500, once (the isolate out of memory))
+            mb = b.get("maxBytes")
+            if isinstance(mb, int) and mb > 8000000 and os.path.exists(os.path.join(D, "bigfail")):
+                os.remove(os.path.join(D, "bigfail")); return self.send(500, {"error": "mock_out_of_memory"})
+            if isinstance(mb, int) and 8000000 < mb <= 16000000: nl["maxBytes"] = mb
+            if files: nl["stop"] = {"why": "bytes", "files": len(files), "n": int(b.get("n") or 1), "bytes": sum(len(x.get("content", "")) for x in files),
+                                    "maxBytes": nl.get("maxBytes", 8000000), "rounds": 2}
             return self.send(200, {"live": True, "claim": b.get("claim"), "files": files, **nl})
         if a == "renew":   # "lapsed" in the state directory: the claim holds nothing any more
             slow = read("renewslow", "").strip()   # renewslow: seconds the next renewal takes (once)

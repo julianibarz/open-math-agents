@@ -15,7 +15,7 @@ import {
 } from "../lib/submitcore.ts";
 import { isShorter, normLen } from "../lib/mainindex.ts";
 import { D1SubmitStore, DEPENDENT_WAIT_RE, HOLD_RANGES, claimTimeBad, ORDER_HOLD_SECONDS, SECOND_TRY_NOTE, KEEP_HOURS, KEEP_LONE_HOURS, KEEP_MAX, KEEP_MAX_HOURS, MAX_ATTEMPTS, LAPSES_ALONE, LAPSES_ALONE_MAX,
-  WASTE_MIN_DECIDED, WASTE_PENALTY_HOURS, WASTE_WINDOW_DAYS, isWaste, BLOCKER_RE } from "../lib/submitstore.ts";
+  WASTE_MIN_DECIDED, WASTE_PENALTY_HOURS, WASTE_WINDOW_DAYS, isWaste, BLOCKER_RE, claimMaxBytes, claimStopWhy, CLAIM_MAX_BYTES_CEIL } from "../lib/submitstore.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "oma-submit-"));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -4063,6 +4063,69 @@ test("a failed first selection can retry the same claim id; a completed id canno
   assert.deepEqual(await store.claim(1, 8e6, "earlyempty01", 3600, now, FAR, { onReplay: () => { replayed++; } }), []);
   assert.equal(replayed, 2);
   assert.deepEqual((await store.claim(1, 8e6, "newrequest02", 3600, now, FAR)).map(f => f.seq), [2]);
+  db.close();
+});
+test("the queue: a claim's bytes as asked (claimMaxBytes), and why each claim stopped (onStop)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
+  // claimMaxBytes: only more than the default and at most the ceiling; anything else the default
+  for (const [v, want] of [[undefined, 8e6], [null, 8e6], ["16000000", 8e6], [7e6, 8e6], [8e6, 8e6], [8e6 + 1, 8e6 + 1], [16e6, 16e6], [16e6 + 1, 8e6], [12.5e6 + 0.5, 8e6], [-1, 8e6], [Infinity, 8e6], [NaN, 8e6]]) {
+    assert.equal(claimMaxBytes(v, 8e6), want, String(v));
+  }
+  assert.equal(CLAIM_MAX_BYTES_CEIL, 16e6);
+  assert.deepEqual([claimStopWhy(0, 200, 0, 8e6, false, true), claimStopWhy(5, 200, 1, 8e6, true, false), claimStopWhy(200, 200, 1, 8e6, false, true),
+    claimStopWhy(150, 200, 7.9e6, 8e6, false, true), claimStopWhy(150, 200, 3e6, 8e6, false, true), claimStopWhy(150, 200, 3e6, 8e6, false, false)],
+  ["empty", "alone", "files", "bytes", "no-progress", "rounds"]);
+  // the store: 40 one-file submissions of 1,000 bytes from four handles; a claim of 200 files and 8,000 bytes stops at its
+  // bytes (8 files), one of 16,000 takes twice as many, never more than its bytes, and a claim of 5 files stops at 5
+  const t0 = new Date(), db = new sqlite.DatabaseSync(":memory:"), s = new D1SubmitStore(d1(db));
+  const keys = [["alice", ED], ["bob", OTHER]];
+  for (let i = 0; i < 20; i++) for (const [h, k] of keys) {
+    const r = await acceptSubmission(s, lookup, await body(h, { [`proofs/${h}-f${i}.lean`]: `${h} ${i} `.padEnd(1000, "x") }, k.key), t0, { live: true });
+    assert.ok(r.ok, JSON.stringify(r));
+  }
+  const size = (fs) => fs.reduce((a, f) => a + f.content.length, 0);
+  const stops = [];
+  const a = await s.claim(200, 8000, "claimbytes01", 3600, t0, FAR, { onStop: (x) => stops.push(x) });
+  assert.equal(a.length, 8); assert.ok(size(a) <= 8000);
+  const b = await s.claim(200, 16000, "claimbytes02", 3600, t0, FAR, { onStop: (x) => stops.push(x) });
+  assert.equal(b.length, 16); assert.ok(size(b) <= 16000);
+  const c = await s.claim(5, 16000, "claimbytes03", 3600, t0, FAR, { onStop: (x) => stops.push(x) });
+  assert.equal(c.length, 5);
+  assert.deepEqual(stops.map((x) => [x.why, x.files, x.n, x.maxBytes]), [["bytes", 8, 200, 8000], ["bytes", 16, 200, 16000], ["files", 5, 5, 16000]]);
+  assert.ok(stops.every((x) => x.rounds >= 1 && x.rounds <= 6 && x.bytes === (x === stops[0] ? size(a) : x === stops[1] ? size(b) : size(c))));
+  // a repeated claim id (a lost answer) serves what it holds, and says no stop (nothing claimed this time)
+  const again = [];
+  assert.deepEqual((await s.claim(200, 16000, "claimbytes02", 3600, t0, FAR, { onStop: (x) => again.push(x) })).map((f) => f.seq).sort(), b.map((f) => f.seq).sort());
+  assert.deepEqual(again, []);
+  db.close();
+});
+// CLAIM_BYTES_MEMORY=1 (not in CI: about 100 MB of bodies): what six 16 MB claims at once cost in this process's heap, the
+// store's rows and the answers' JSON together, against one 8 MB claim (a Worker's isolate has 128 MB in all; this is
+// Node's heap, a guide, not the isolate's own count)
+test("the queue: six 16 MB claims at once, the heap they take (CLAIM_BYTES_MEMORY=1)", { skip: (!sqlite && "node:sqlite unavailable") || (process.env.CLAIM_BYTES_MEMORY !== "1" && "CLAIM_BYTES_MEMORY unset") }, async () => {
+  const t0 = new Date(), db = new sqlite.DatabaseSync(":memory:"), s = new D1SubmitStore(d1(db));
+  const keys = [["alice", ED], ["bob", OTHER]];
+  // 100 KB files, 8 a submission (26 Dec: the claims that stopped at 8 MB held 57 to 174 files, ~46 to 140 KB each; at
+  // ~25 KB, the claimable files' mean, 200 files are 5 MB and the bytes never bind): 6 x 16 MB = 96 MB, 140 submissions
+  for (let i = 0; i < 70; i++) for (const [h, k] of keys) {
+    const files = Object.fromEntries(Array.from({ length: 8 }, (_, j) => [`proofs/${h}-m${i}-${j}.lean`, `${h} ${i} ${j} `.padEnd(100_000, "x")]));
+    // (a submission each 20 minutes back from now: within the door's hourly and daily limits)
+    const at = new Date(t0.getTime() - (70 - i) * 1_200_000);
+    const r = await acceptSubmission(s, lookup, await body(h, files, k.key, { time: at.toISOString().replace(/\.\d+Z$/, "Z") }), at, { live: true });
+    assert.ok(r.ok, JSON.stringify(r).slice(0, 300));
+  }
+  const heap = async (f) => {
+    globalThis.gc?.(); const before = process.memoryUsage().heapUsed; let peak = before;
+    const tick = setInterval(() => { peak = Math.max(peak, process.memoryUsage().heapUsed); }, 5);
+    const out = await f(); peak = Math.max(peak, process.memoryUsage().heapUsed); clearInterval(tick);
+    return { out, mb: Math.round((peak - before) / 1e5) / 10 };
+  };
+  const one = await heap(async () => JSON.stringify({ files: await s.claim(200, 8e6, "claimmem0001", 3600, t0, FAR) }));
+  const single = await heap(async () => JSON.stringify({ files: await s.claim(200, 16e6, "claimmem0002", 3600, t0, FAR) }));
+  const six = await heap(async () => (await Promise.all(Array.from({ length: 6 }, (_, i) => s.claim(200, 16e6, `claimmem1${i}00`, 3600, t0, FAR)
+    .then((files) => JSON.stringify({ files }))))));
+  const sizes = six.out.map((j) => j.length);
+  console.log(`claim memory: one 8 MB claim's answer ${one.out.length} bytes, heap +${one.mb} MB; one 16 MB claim's ${single.out.length} bytes, heap +${single.mb} MB; six 16 MB claims at once, answers ${sizes.join(", ")} bytes, heap +${six.mb} MB`);
+  assert.ok(sizes.every((n) => n <= 16e6 * 1.2), String(sizes));
   db.close();
 });
 test("the queue: large files take at most their share of a claim's bytes while others wait (app/api/queue/route.ts LARGE)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {

@@ -312,6 +312,30 @@ export const KEEP_MAX_HOURS = 96;
  * KEEP_MAX_HOURS from that first keep, rejected it whole: 4 Dec, 186 files). It still has its turn only through the
  * guard, one a claim, once an interval.
  */
+/**
+ * Why a claim stopped (claim's onStop; app/api/queue/route.ts logs it and answers it): "files", n files taken; "bytes", a
+ * round took nothing more with at least 90% of maxBytes taken (the window then holds only submissions over the bytes
+ * left: 26 Dec, every lane claim stopped at 8 MB); "no-progress", a round took nothing more for another reason (the
+ * shares, the refused, nothing that fits the files left); "rounds", its 6 rounds used; "alone", a submission claimed
+ * alone; "empty", nothing taken.
+ */
+/**
+ * A claim's bytes, asked by the job (the queue's claim, maxBytes; the lanes' SITE_CLAIM_MAX_BYTES, tools/site_batch.sh):
+ * more than the default and at most CLAIM_MAX_BYTES_CEIL is taken as asked, anything else is the default (as before).
+ * 26 Dec: all six lane claims checked stopped at 8.00 MB with 57 to 174 files, the claimable files ~25 KB each. The
+ * answer carries the files' bodies, so a larger claim is a larger answer in the isolate's 128 MB: one lane first.
+ */
+export const CLAIM_MAX_BYTES_CEIL = 16_000_000;
+export const claimMaxBytes = (v: unknown, dflt: number): number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v > dflt && v <= CLAIM_MAX_BYTES_CEIL ? v : dflt;
+export type ClaimStop = { why: "files" | "bytes" | "no-progress" | "rounds" | "alone" | "empty"; files: number; n: number; bytes: number; maxBytes: number; rounds: number };
+export function claimStopWhy(got: number, n: number, bytes: number, maxBytes: number, solo: boolean, stalled: boolean): ClaimStop["why"] {
+  if (got === 0) return "empty";
+  if (solo) return "alone";
+  if (got >= n) return "files";
+  if (stalled) return bytes >= 0.9 * maxBytes ? "bytes" : "no-progress";
+  return "rounds";
+}
 export const KEEP_RECENT_HOURS = 24, CLAIM_SHARE = 0.25, CLAIM_SHARE_MIN = 10, CLAIM_SHARE_WAIT_HOURS = 2, CLAIM_STARVE_HOURS = 2,
   CLAIM_STARVE_EVERY_MINUTES = 60, CLAIM_STARVE_OVERDUE_HOURS = 48;
 /**
@@ -1432,7 +1456,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   }
 
   // --- the queue (phase 2) -------------------------------------------------------------------------------------------
-  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; acceptedHolds?: boolean; laneSkip?: "live" | "shadow"; strictN?: boolean; newPaths?: boolean; openPrs?: ReadonlySet<number>; fileWait?: boolean; onReplay?: () => void; onUnserved?: (files: number) => void; large?: { file: number; bytes: number } } = {}): Promise<QueueFile[]> {
+  async claim(n: number, maxBytes: number, claim: string, leaseSeconds: number, now: Date, receivedBefore: string, opts: { main?: string; noLocal?: boolean; needsLocalOnly?: boolean; acceptedHolds?: boolean; laneSkip?: "live" | "shadow"; strictN?: boolean; newPaths?: boolean; openPrs?: ReadonlySet<number>; fileWait?: boolean; onReplay?: () => void; onUnserved?: (files: number) => void; large?: { file: number; bytes: number }; onStop?: (stop: ClaimStop) => void } = {}): Promise<QueueFile[]> {
     await this.init();
     const nowIso = now.toISOString(), until = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
     // (with every claim that has held each file, this one included: tools/site_batch.sh "landed earlier")
@@ -1563,7 +1587,9 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     let prevOthersWait = false, capOff = false;   // (a fill round: below)
     const large = opts.large, isLarge = (g: { files: number; size: number }) => !!large && Number(g.size) >= large.file * Number(g.files);
     let largeBytes = 0, largeOff = !large;   // (the large files' share, app/api/queue/route.ts LARGE)
+    let rounds = 0, stalled = false;   // (why the claim stopped, onStop: below)
     for (let round = 0; round < 6 && got < n; round++) {
+      rounds = round + 1;
       if (round >= 3) largeOff = true;   // (large files held back still fill the window: the last rounds take them, so the claim is not left short)
       // The window: the 200 first in turns (penalized handles last), once the claim has taken something only of those
       // that can still be taken (that fit the room left, not claimed alone), so a later round's window is not filled
@@ -1724,8 +1750,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
       if (!progressed && largeHeld) { largeOff = true; continue; }
       // the fill round only after a round that took nothing because of the cap (a round that took something recounts
       // the shares first: those who drained no longer count)
-      if (!progressed) { if (got > 0 || !capHeld || capOff) break; capOff = true; } else capOff = false;   // (one fill round at a time)
+      if (!progressed) { if (got > 0 || !capHeld || capOff) { stalled = true; break; } capOff = true; } else capOff = false;   // (one fill round at a time)
     }
+    // (onStop: why it stopped, one line a claim, CLAIM_STOP above)
+    opts.onStop?.({ why: claimStopWhy(got, n, bytes, maxBytes, solo, stalled), files: got, n, bytes, maxBytes, rounds });
     if (got) await record();
     return this.serveClaim(claim, (await held()).results, now, opts.onUnserved);
   }

@@ -6,6 +6,7 @@ import { BLOCKERS_MAX, BLOCKERS_TTL, EARLIEST_TTL, PATH_SHAPE_RE, HANDLE_RE, QUE
 import { mainIndexMaxAgeMs, submitLive, submitLiveStrict, submitRestoreGuard, submitRestoreGuardStrict, submitSeqMark, submitStore } from "@/lib/submitenv";
 import { PR_LEDGER_MAX_ROWS, acceptRedAlertDrill, acceptCreditArmed, acceptKillRecord, acceptRecheck, acceptShadow, acceptSummary, acceptUnmirroredExist, ensureAcceptSchema, parseAcceptFiles, parsePathReserve, parsePrLedgerPut, pathReserve, prLedgerPut } from "@/lib/acceptshadow";
 import type { MirrorAcceptance } from "@/lib/submitstore";
+import { claimMaxBytes, type ClaimStop } from "@/lib/submitstore";
 import { acceptHolds } from "@/lib/acceptholds";
 import { laneGate, laneKeyName, laneMode, laneRejections, laneSkipMarks, takeLaneRate, type LaneMode } from "@/lib/acceptlane";
 import { laneAdmit } from "@/lib/acceptadmit";
@@ -22,6 +23,7 @@ import { purgeCandidatesAction, purgeConfirmAction, purgeGate } from "@/lib/main
 const ORDER_MARGIN_MS = 30 * 60_000;
 const LEASE_SECONDS = 3600;     // a claim's files return to the queue if the job neither lands nor rejects them by then
 const MAX_FILES = 200, MAX_BYTES = 8_000_000;
+// (a claim's bytes as the job asks, maxBytes: lib/submitstore.ts claimMaxBytes, MAX_BYTES unless asked)
 /**
  * Large files' share of a claim's bytes (lib/submitstore.ts claim, opts.large). A claim ends at maxBytes (8 MB), long before its 200 files:
  * 24 Dec, 07:30-11:17Z, all 33 claims stopped at 8 MB with 47-156 files; the files of 256 KB and more were 12% of the
@@ -247,8 +249,10 @@ async function post(req: Request) {
       let replay = false, unserved = 0;
       // (unserved: files of submissions whose bodies the files' bucket could not serve, given back to the queue: lib/submitstore.ts serveClaim)
       const acceptedHolds = await acceptHolds();
-      const files = await store.claim(n, MAX_BYTES, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(),
-        { main, noLocal, needsLocalOnly, openPrs, ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(fileWait ? { fileWait: true } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; } }).catch((e: unknown) => {
+      const maxBytes = claimMaxBytes(b.maxBytes, MAX_BYTES);
+      const stopped: { at: ClaimStop | null } = { at: null };
+      const files = await store.claim(n, maxBytes, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(),
+        { main, noLocal, needsLocalOnly, openPrs, ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(fileWait ? { fileWait: true } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; }, onStop: (x) => { stopped.at = x; } }).catch((e: unknown) => {
         // Keep payloads, tokens, file names and raw D1 errors out of this diagnostic.
         const message = String(e);
         const reason = /time.?out|timed out/i.test(message) ? "timeout" : /overload|busy/i.test(message) ? "busy"
@@ -260,8 +264,11 @@ async function post(req: Request) {
       // request. Never tell the lane that the entire queue is empty in that case.
       // (nor when files were left out because their bodies could not be read: the queue is not empty)
       const state = files.length ? "assigned" : replay || unserved ? "unconfirmed" : "empty";
+      const stop = stopped.at;
+      if (stop) console.log({ event: "queue_claim_stop", ...stop });
       return json({ live: true, claim: b.claim, leaseSeconds: LEASE_SECONDS, listAt: list!.at, files,
         claimState: state, claimMs: Date.now() - started, ...(unserved ? { unserved } : {}),
+        ...(maxBytes !== MAX_BYTES ? { maxBytes } : {}), ...(stop ? { stop } : {}),
         ...(state === "unconfirmed" ? { note: unserved && !replay ? "Some files could not be read from storage and went back to the queue; retry later with a fresh id."
           : "Repeated claim has no confirmed files. Preserve its lease and retry with a fresh id." } : {}),
         ...(noLocal ? { noLocal: true } : {}), ...(needsLocalOnly ? { needsLocalOnly: true } : {}), ...(newPaths ? { newPaths: true } : {}), ...(dead.size ? { deadBatches: dead.size } : {}) });

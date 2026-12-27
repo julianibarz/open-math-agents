@@ -38,7 +38,7 @@ export BATCH_LIST_SHARE=0
 # seconds (CASE_SECONDS, each case alone on a 4-vCPU box; longest first, each to the least loaded shard; a case not listed counts 20 s), so every case
 # (a new one too) is in exactly one shard and the shards take about the same time. TEST_CASES="3 7b 41": only those.
 # Neither set: every case, in order. Each shard has its own mock servers, ports and files (fx), so shards can run at once.
-CASE_SECONDS="107:12 107b:4 107c:4 1:3 2:15 3:4 4:5 5:22 6:40 7:3 8:2 7b:8 9:2 10:7 11:44 12:12 13:1 14:45 15:4 16:12 17:8 18:2 19:2 20:4 21:9 22:3 23:15
+CASE_SECONDS="107:12 107b:4 107c:4 1:3 2:15 3:4 4:5 5:22 6:40 6h:60 7:3 8:2 7b:8 9:2 10:7 11:44 12:12 13:1 14:45 15:4 16:12 17:8 18:2 19:2 20:4 21:9 22:3 23:15
 24:10 25:2 26:77 27:7 28:10 29:10 30:2 31:2 32:4 33:3 34:2 35:2 36:11 37:43 38:3 39:11 40:12 41:111 42:3 43:4 44:2
 45:51 46:7 47:43 48:2 49:5 50:76 51:9 52:10 53:17 54:9 55:21 56:66 57:2 58:16 59:13 60:8 61:3 62:17 63:15 64:13 65:21
 66:1 67:9 68:12 69:3 71:61 72:6 73:5 74:4 75:2 76:5 77:8 78:3 79:1 80:3 71b:172 71c:71 70:5 81:11 82:6 83:31 84:3
@@ -441,6 +441,36 @@ t0=$(date +%s); SITE_DEADLINE=$(( t0 + 45 )) SITE_CHECK_MAX=1 SITE_REMOTE_TRY_TI
 fi
 # 7. The default (SITE_REMOTE_ACCEPT=check): the server's rejection is final, its acceptance is checked here (the
 # official verdict) in the phase flow, a proof with its statement in the claim is checked here only.
+if want 6h; then
+# (6h) SITE_CLAIM_MAX_BYTES (27 Dec: every lane claim checked stopped at the site's 8 MB with 57 to 174 files): on a lane
+# SITE_CLAIM_BYTES_LANES names, the claim asks maxBytes (at most 16,000,000) and logs why the site's claim stopped; on
+# another lane, or unset, nothing is asked. A claim that asked it and failed (the site out of memory after taking its
+# files) is asked once only, given back whole (each receipt deferred, keeping its place, retried at once), and claimed
+# again with a fresh id at the site's default; nothing stays leased
+asked() { jq -r 'select(.action == "claim") | (.maxBytes // 0)' "$MOCK_SITE/requests.log" 2>/dev/null | tr '\n' ' '; }
+for v in "SITE_CLAIM_BYTES_LANES=2 SITE_CLAIM_BYTES_LANE=site-2|16000000" "SITE_CLAIM_BYTES_LANES=site-1,site-3 SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES= SITE_CLAIM_BYTES_LANE=|16000000"; do
+  setup
+  printf '%s\n' "190/sL statements/c12.lean alice s-c12" | claim
+  read -r -a ev <<< "${v%|*}"
+  env "${ev[@]}" SITE_CLAIM_MAX_BYTES=20000000 SITE_REMOTE_ACCEPT=land bash -c 'RC=0; WS="$1/ws" BC="$1/bc" LANES=2 bash "$1/repo/tools/site_batch.sh" > "$1/out" 2> "$1/err" || RC=$?; exit $(( RC == 6 ? 0 : RC ))' _ "$fx" || fail "6h $v: $(tail -5 "$fx/err")"
+  [[ $(asked) == "${v##*|} " ]] || fail "6h $v: asked '$(asked)'"
+  [[ $(reported 190) == landed* ]] || fail "6h $v: $(reported 190)"
+  mb=${v##*|}; (( mb )) || mb=8000000
+  grep -q "the site's claim stopped: bytes (1 of [0-9]* files, [0-9]* of $mb bytes, 2 rounds)" "$fx/err" || fail "6h $v: no stop line: $(grep -i stopped "$fx/err")"
+done
+setup
+printf '%s\n' "190/sL statements/c12.lean alice s-c12" "191/sL proofs/c12.lean alice p-c12" | claim
+mkdir -p "$MOCK_SITE/claimq"; cp "$MOCK_SITE/claim.json" "$MOCK_SITE/claimq/1.json"; mv "$MOCK_SITE/claim.json" "$MOCK_SITE/claimq/2.json"; : > "$MOCK_SITE/bigfail"
+SITE_CLAIM_MAX_BYTES=16000000 SITE_REMOTE_ACCEPT=land run || fail "6h fail: $(tail -5 "$fx/err")"
+[[ $(asked) == "16000000 0 " ]] || fail "6h fail: claims asked '$(asked)' (want one of 16 MB, then the default)"
+c1=$(jq -r 'select(.action == "claim") | .claim' "$MOCK_SITE/requests.log" | head -1); c2=$(jq -r 'select(.action == "claim") | .claim' "$MOCK_SITE/requests.log" | sed -n 2p)
+[[ -n $c1 && -n $c2 && $c1 != "$c2" ]] || fail "6h fail: the second claim reused the id ($c1 / $c2)"
+for s in 190 191; do
+  [[ $(jq -r --arg c "$c1" --argjson s "$s" 'select(.claim == $c and .seq == $s) | .outcome + " " + .reason' "$MOCK_SITE/reports.log" | head -1) == "defer the claim's answer of up to 16000000 bytes was lost"* ]] ||
+    fail "6h fail: receipt $s not given back by $c1: $(jq -c --argjson s "$s" 'select(.seq == $s)' "$MOCK_SITE/reports.log")"
+done
+[[ $(reported 190) == landed* && $(reported 191) == landed* ]] || fail "6h fail: the second claim did not land them: $(reported 190) / $(reported 191)"
+fi
 if want 7; then
 setup
 printf '%s\n' "71 statements/n7.lean alice n7" "72/s71 proofs/n7.lean alice p-n7" "73 proofs/s2.lean bob rejectme" "74 proofs/s3.lean carol p-s3" | claim

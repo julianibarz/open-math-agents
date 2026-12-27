@@ -123,6 +123,30 @@ token() {  # [$1: seconds at most, 30]
 }
 [[ $SPLIT == work ]] || token > /dev/null || die "no OIDC token: the site would refuse the job"
 # A fresh token for every call: GitHub's tokens last minutes, and a claim's checks can take an hour.
+# lane_listed <list> <lane>: 0 when the list (numbers or names, commas or blanks: "2", "site-2,site-4", "1 2") is empty,
+# or names this run's lane ("site-N", the workflow's inputs.lane); any other lane, or none: 1
+lane_listed() {
+  local l me=$2; local -a ls=(); read -ra ls <<< "${1//,/ }"
+  (( ${#ls[@]} )) || return 0
+  [[ $me =~ ^site-([0-9]{1,2})$ ]] || return 1; me=${BASH_REMATCH[1]}
+  for l in "${ls[@]}"; do l=${l#site-}; [[ $l =~ ^[0-9]{1,2}$ ]] && (( 10#$l == 10#$me )) && return 0; done
+  return 1
+}
+# claim_giveback <claim id> <reason>: a claim whose answer never came: what the site says it holds (its renewal, with
+# detail: each receipt and its stored needsLocal) is reported deferred, keeping its place (no try spent: the site's
+# report), retried at once, its needsLocal kept. Nothing of it was checked or pushed (its files never reached this run).
+# 1: the renewal or the report failed (the claim's files then return when its lease ends)
+claim_giveback() {
+  local c=$1 why=$2 ans out t
+  ans=$(queue_api "$(jq -nc --arg c "$c" '{action: "renew", claim: $c, detail: true}')") || return 1
+  t=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  out=$(jq -c --arg r "$why" --arg t "$t" '(.held // []) as $h | [($h[] | numbers | floor) as $s
+    | {seq: $s, outcome: "defer", reason: $r, retryAt: $t}
+      + (if any((.detail // [])[]?; (.seq == $s) and .needsLocal == true) then {needsLocal: true} else {} end)]' <<< "$ans" 2> /dev/null) || return 1
+  [[ $out != "[]" ]] || { log "claim $c holds nothing (never acquired, or lapsed): nothing to give back"; return 0; }
+  queue_api "$(jq -nc --arg c "$c" --argjson r "$out" '{action: "report", claim: $c, results: $r}')" > /dev/null || return 1
+  log "claim $c: $(jq 'length' <<< "$out") receipts given back"
+}
 queue_api() {  # $1: a JSON object (the action and its fields); prints the answer; fails unless HTTP 200
   # (the body reaches curl on its stdin and the token reaches jq in its environment: never in a command's arguments,
   # where the process list shows them and Linux refuses one longer than 128 KB)
@@ -136,7 +160,10 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
   # a 4xx other than 401, 408 and 429 (a bad request, not this claim's) ends the tries at once. 18 Dec 18:04-18:09Z: a
   # desk outage of 5 min (503 desk_unavailable) failed a renewal's 3 tries in 15 s, its lease good until 18:55Z, and
   # a checked claim was given up as lapsed.
-  local out code=000 t=0 oidc m cut=0 lu=${land_until:-0} ao="$BC/api.$BASHPID.out" qu=0 act ts   # (one file per process: the lease renewal calls it meanwhile)
+  local out code=000 t=0 oidc m cut=0 lu=${land_until:-0} ao="$BC/api.$BASHPID.out" qu=0 act ts tries=3   # (one file per process: the lease renewal calls it meanwhile)
+  # (QA_TRIES=1: one try only, without QA_UNTIL: a claim of more bytes than the site's default, whose failure is answered
+  # by a give-back and a claim of the default, never by asking the same id again: its repeat serves the same bytes)
+  [[ ${QA_TRIES:-} == 1 ]] && tries=1
   (( lu == 0 )) && [[ ${QA_UNTIL:-} =~ ^[0-9]{1,12}$ ]] && qu=$(( 10#$QA_UNTIL ))
   (( qu > $(date +%s) )) || qu=0   # (a bound already passed: the 3 tries as before)
   act=$(jq -r '.action // "?" | tostring | .[0:20]' <<< "$1" 2> /dev/null) || act="?"
@@ -173,6 +200,7 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
         m=$(( 60 + RANDOM % 6 ))
       fi
     else m=5; code="000 (no OIDC token)"; rm -f "$ao"; fi
+    if (( t >= tries && qu == 0 )); then break; fi   # (QA_TRIES)
     # (QA_UNTIL: a 4xx that is the site's answer (not 401, 408 or 429) is final: no more tries)
     if (( qu > 0 )) && [[ $code =~ ^4[0-9][0-9]$ && ! $code =~ ^(401|408|429)$ ]]; then break; fi
     # (QA_UNTIL: no pause that would reach it, the first 3 tries' included)
@@ -2093,9 +2121,40 @@ DEAD=$(dead_batches); jq -e 'type == "array"' <<< "$DEAD" > /dev/null 2>&1 || DE
 # (fileWait, SITE_CLAIM_FILE_WAIT=1: a proof behind an earlier receipt of its path from another submission waits at the site
 # on its own, its submission's other files come in this claim; unset: whole submissions only, as before)
 FW=0; [[ ${SITE_CLAIM_FILE_WAIT:-0} == 1 ]] && FW=1
-ans=$(QA_MARK="$BC/claim.retried" queue_api "$(jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" --argjson nl "$NOLOCAL" --argjson lo "$LOCAL_ONLY" --argjson dead "$DEAD" --argjson fw "$FW" \
+claim_req() {  # $1: the claim's bytes to ask (maxBytes), 0: none (the site's default)
+  jq -nc --arg c "$CLAIM" --argjson n "$claim_n" --arg m "$MAIN_AT" --argjson nl "$NOLOCAL" --argjson lo "$LOCAL_ONLY" --argjson dead "$DEAD" --argjson fw "$FW" --argjson mb "$1" \
   '{action: "claim", claim: $c, n: $n} + (if ($m | test("^[0-9a-f]{40}$")) then {main: $m} else {} end) + (if $nl == 1 then {noLocal: true} else {} end)
-   + (if $lo == 1 then {needsLocalOnly: true} else {} end) + (if ($dead | length) > 0 then {dead: $dead} else {} end) + (if $fw == 1 then {fileWait: true} else {} end)')") || die "cannot claim from the site's queue"
+   + (if $lo == 1 then {needsLocalOnly: true} else {} end) + (if ($dead | length) > 0 then {dead: $dead} else {} end) + (if $fw == 1 then {fileWait: true} else {} end)
+   + (if $mb > 0 then {maxBytes: $mb} else {} end)'
+}
+# SITE_CLAIM_MAX_BYTES (27 Dec; variable; unset, 0 or 8,000,000 and under: not asked, the site's 8 MB as before): the
+# claim's bytes asked of the site, at most 16,000,000 (lib/submitstore.ts claimMaxBytes; 26 Dec: every lane claim
+# checked stopped at 8.00 MB with 57 to 174 files), on the runs SITE_CLAIM_BYTES_LANES names (lane_listed), never in a
+# split claim. Asked once (QA_TRIES=1): a failure (the answer lost, the site out of memory) gives back what that claim
+# took (claim_giveback) and claims again with a fresh id at the site's default, so nothing stays leased for nothing
+CB=${SITE_CLAIM_MAX_BYTES:-0}
+if [[ -z $SPLIT && $CB =~ ^[0-9]{1,9}$ ]] && (( 10#$CB > 8000000 )) && lane_listed "${SITE_CLAIM_BYTES_LANES:-}" "${SITE_CLAIM_BYTES_LANE:-}"; then
+  CB=$(( 10#$CB > 16000000 ? 16000000 : 10#$CB ))
+else CB=0; fi
+if (( CB )) && ans=$(QA_TRIES=1 QA_MARK="$BC/claim.retried" queue_api "$(claim_req "$CB")"); then
+  log "claim $CLAIM: up to $CB bytes asked (SITE_CLAIM_MAX_BYTES)$(jq -r 'if (.maxBytes | type) == "number" then "" else ": the site does not know it (an older site), its default applies" end' <<< "$ans" 2> /dev/null)"
+elif (( CB )); then
+  log "claim $CLAIM of up to $CB bytes failed (SITE_CLAIM_MAX_BYTES): what it took goes back, then a claim of the site's default bytes"
+  claim_giveback "$CLAIM" "the claim's answer of up to $CB bytes was lost (SITE_CLAIM_MAX_BYTES): given back, tried again" ||
+    log "claim $CLAIM: not given back: its files return to the queue when its lease ends"
+  rm -f "$BC/lease.ok" "$BC/lease.gone"   # (the give-back's renewal is that claim's, never the next one's lease)
+  CLAIM="c$(date -u +%Y%m%d%H%M%S)$RANDOM$RANDOM"
+  [[ -z ${SITE_OUTBOX_LIVE_FILE:-} ]] || printf '%s\n' "$CLAIM" > "$SITE_OUTBOX_LIVE_FILE" || die "the lane's live-claim file could not be written ($SITE_OUTBOX_LIVE_FILE)"
+  rm -f "$BC/claim.retried"
+  ans=$(QA_MARK="$BC/claim.retried" queue_api "$(claim_req 0)") || die "cannot claim from the site's queue"
+else
+  ans=$(QA_MARK="$BC/claim.retried" queue_api "$(claim_req 0)") || die "cannot claim from the site's queue"
+fi
+# (why the site's claim stopped: its files, its bytes, its rounds, or no progress (lib/submitstore.ts ClaimStop); an
+# older site says nothing)
+claim_stop=$(jq -r 'select(.stop | type == "object") | .stop | select((.why | type == "string" and test("^[a-z-]{1,20}$")) and ([.files, .n, .bytes, .maxBytes, .rounds] | all(type == "number")))
+  | "the site'"'"'s claim stopped: \(.why) (\(.files | floor) of \(.n | floor) files, \(.bytes | floor) of \(.maxBytes | floor) bytes, \(.rounds | floor) rounds)"' <<< "$ans" 2> /dev/null) || claim_stop=""
+[[ -z $claim_stop ]] || log "$claim_stop"
 SPLIT_AT=$(date +%s)
 LEASE_S=${SITE_LEASE_SECONDS:-}; [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] || LEASE_S=$(jq -r '.leaseSeconds // empty | numbers | floor' <<< "$ans" 2> /dev/null)
 [[ $LEASE_S =~ ^[0-9]{1,6}$ ]] && (( 10#$LEASE_S >= 60 )) && LEASE_S=$(( 10#$LEASE_S )) || LEASE_S=3600

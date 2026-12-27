@@ -1193,6 +1193,11 @@ jobs:
           SITE_HEADS_READ_SECONDS: ${{ vars.SITE_HEADS_READ_SECONDS || '300' }}
           # a proof behind an earlier receipt of its path waits on its own; its submission's other files are claimed (tools/site_batch.sh)
           SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}
+          # a claim's bytes asked of the site, over its 8 MB up to 16 MB (tools/site_batch.sh; unset or 0: its default), on
+          # the lanes SITE_CLAIM_BYTES_LANES names ("2", "site-2,site-4" or "1 2"; empty: every run), and this run's lane
+          SITE_CLAIM_MAX_BYTES: ${{ vars.SITE_CLAIM_MAX_BYTES || '0' }}
+          SITE_CLAIM_BYTES_LANES: ${{ vars.SITE_CLAIM_BYTES_LANES || '' }}
+          SITE_CLAIM_BYTES_LANE: ${{ inputs.lane || '' }}
           # the already_on_main purge (tools/site_batch.sh --main-sync, shard 0's sweep): rounds per run and its time bound
           # (variables; defaults 60 and 1200 to clear the identical-blob backlog; 5 and 180 were the old defaults)
           SITE_PURGE_ROUNDS: ${{ vars.SITE_PURGE_ROUNDS || '60' }}
