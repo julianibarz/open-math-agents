@@ -33,7 +33,7 @@ const STUBS = {
   "@/lib/physics": `export const physicsProblems = () => [], physicsProblem = () => null, physicsStatement = () => null;`,
   "@/lib/biology": `export const biologyProblems = () => [], biologyProblem = () => null, biologyStatement = () => null;`,
   "@/lib/biology-challenges": `export const biologyChallenges = [], biologyChallenge = () => null, challengeRefusal = () => null;`,
-  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => true;`,
+  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => true, deskLineage = () => "off";`,
   "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
   "@/lib/submitcore": `export const EARLIEST_TTL = 20, deskHoldsCacheKey = async () => "k", deskHoldsView = async () => ({ holds: {} });`,
   "@/lib/acceptholds": `export const acceptHolds = async () => false;`,

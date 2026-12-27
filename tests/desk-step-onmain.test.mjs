@@ -20,7 +20,7 @@ const STUBS = {
   "@/lib/biology": `export const biologyProblems = [], biologyProblem = () => null, biologyStatement = () => "";`,
   "@/lib/biology-challenges": `export const biologyChallenges = [], biologyChallenge = () => null, challengeRefusal = () => null;`,
   "server-only": ``,
-  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => globalThis.__deskFailOpen === true;`,
+  "@/lib/submitenv": `export const submitStore = () => null, submitLive = async () => false, deskFailOpen = () => globalThis.__deskFailOpen === true, deskLineage = () => globalThis.__deskLineage ?? "off";`,
   // the site's queue (app/api/desk/next siteHeld): no store here, so never read (tests/desk-site-held.test.mjs reads it)
   "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
   "@/lib/submitcore": `export const EARLIEST_TTL = 20, deskHoldsCacheKey = async () => "k", deskHoldsView = async () => ({ holds: {} });`,
@@ -242,4 +242,113 @@ test("norepeat: without the lists (switched off or unreadable) the desk draws as
   const seen = new Set();
   for (let i = 0; i < 40; i++) seen.add((await ask("kind=step")).body.problem.id);
   assert.deepEqual([...seen].sort(), [STEP_A, STEP_B]);
+});
+
+// DESK_LINEAGE (26 Dec): a step under a solved ancestor (its reduction's problem, a step above it, or that one's twin)
+// has nothing left to prove; "on" never hands it out, by kind or by name (force=1 too); "off"/"count": as before.
+const lineage = async (mode, f) => {
+  const was = [globalThis.__deskLineage, state.solved, state.rows];
+  globalThis.__deskLineage = mode;
+  try { await f(); } finally { [globalThis.__deskLineage, state.solved, state.rows] = was; }
+};
+const DEEP = `${A}.R1.H1.R2.H1`;   // a step of a reduction of the step A.R1.H1
+const rows = () => Object.freeze([
+  Object.freeze([STEP_A, 5, 0, "x", "t", "g:1"]), Object.freeze([DEEP, 5, 0, "x", "t", "g:2"]), Object.freeze([STEP_B, 5, 0, "x", "t", "g:3"]),
+]);
+
+test("DESK_LINEAGE on: a step whose problem is solved is never drawn by kind; named it is 409 already_solved with the ancestor, force=1 too", async () => {
+  await lineage("on", async () => {
+    reset([]); state.solved = [{ problem_id: A }]; state.rows = rows();
+    for (let i = 0; i < 20; i++) {
+      const r = await ask("kind=step");
+      assert.equal(r.status, 200);
+      assert.equal(r.body.problem.id, STEP_B);
+    }
+    for (const q of [`problem=${STEP_A}`, `problem=${STEP_A}&force=1`, `problem=${DEEP}`]) {
+      const r = await ask(q);
+      assert.equal(r.status, 409, q);
+      assert.equal(r.body.error, "already_solved", q);
+      assert.equal(r.body.ancestor, A, q);
+      assert.equal(r.body.lease, undefined, q);
+    }
+  });
+});
+
+test("DESK_LINEAGE on: a step under a solved STEP (not the problem) is skipped too", async () => {
+  await lineage("on", async () => {
+    reset([]); state.solved = [{ problem_id: STEP_A }]; state.rows = rows();
+    const seen = new Set();
+    for (let i = 0; i < 20; i++) seen.add((await ask("kind=step")).body.problem.id);
+    assert.deepEqual([...seen], [STEP_B]);
+    assert.equal((await ask(`problem=${DEEP}`)).body.ancestor, STEP_A);
+  });
+});
+
+test("DESK_LINEAGE on: an ancestor proved on main that the solved list misses is found in the same read", async () => {
+  await lineage("on", async () => {
+    reset([`proofs/${STEP_A}.lean`]); state.solved = []; state.rows = rows();
+    const seen = new Set();
+    for (let i = 0; i < 20; i++) seen.add((await ask("kind=step")).body.problem.id);
+    assert.deepEqual([...seen], [STEP_B]);
+    for (const q of [`problem=${DEEP}`, `problem=${DEEP}&force=1`]) {
+      const n = await ask(q);
+      assert.deepEqual([n.status, n.body.error, n.body.ancestor, n.body.onMain], [409, "already_solved", STEP_A, true], q);
+    }
+    assert.equal((await ask(`problem=${STEP_B}&force=1`)).status, 200, "force=1 on a step with nothing proved above it: handed out");
+  });
+});
+
+test("DESK_LINEAGE off (unset) and count: as before, a step under a solved problem is still handed out", async () => {
+  for (const mode of [undefined, "count", "junk-not-a-mode"]) {
+    await lineage(mode, async () => {
+      reset([]); state.solved = [{ problem_id: A }]; state.rows = rows();
+      const seen = new Set();
+      for (let i = 0; i < 40; i++) seen.add((await ask("kind=step")).body.problem.id);
+      assert.ok(seen.has(STEP_A) || seen.has(DEEP), String(mode));
+      assert.equal((await ask(`problem=${STEP_A}`)).status, 200, String(mode));
+    });
+  }
+});
+
+test("stepAncestors: nearest first, problem ids have none", async () => {
+  const { stepAncestors } = await import("../lib/steps.ts");
+  assert.deepEqual(stepAncestors("X.y_1.R1.H2.R3.H1"), ["X.y_1.R1.H2", "X.y_1"]);
+  assert.deepEqual(stepAncestors("X.y_1.R12.H4"), ["X.y_1"]);
+  assert.deepEqual(stepAncestors("X.y_1"), []);
+  assert.deepEqual(stepAncestors("X.y_1.R1.H5"), []);
+});
+
+test("DESK_LINEAGE on: an ancestor's TWIN solved (data/twins.json) skips the step too", async () => {
+  const TW = "Green59.green_59.R1.H1";   // Green59.green_59 is listed as the twin of erdos-334
+  await lineage("on", async () => {
+    reset([]); state.solved = [{ problem_id: "erdos-334" }];
+    state.rows = Object.freeze([Object.freeze([TW, 5, 0, "x", "t", "g:4"]), Object.freeze([STEP_B, 5, 0, "x", "t", "g:3"])]);
+    const seen = new Set();
+    for (let i = 0; i < 20; i++) seen.add((await ask("kind=step")).body.problem.id);
+    assert.deepEqual([...seen], [STEP_B]);
+  });
+});
+
+test("DESK_LINEAGE on (r1 P1): a step skipped for an ancestor on main is never remembered as on main itself", async () => {
+  await lineage("on", async () => {
+    reset([`proofs/${STEP_A}.lean`]); state.solved = []; state.rows = rows();
+    for (let i = 0; i < 5; i++) assert.equal((await ask("kind=step")).body.problem.id, STEP_B);
+    const reads = state.reads;
+    for (let i = 0; i < 5; i++) assert.equal((await ask("kind=step")).body.problem.id, STEP_B);
+    assert.ok(state.reads - reads <= 5, "the ancestor known on main: its descendants skipped without reads of their own");
+  });
+  // the same isolate, the switch off: DEEP (its own file not on main) is still handed out: it was never remembered as on main
+  await lineage(undefined, async () => {
+    state.onMain = [`proofs/${STEP_A}.lean`]; state.solved = []; state.rows = rows();
+    const seen = new Set();
+    for (let i = 0; i < 30; i++) seen.add((await ask("kind=step")).body.problem.id);
+    assert.ok(seen.has(DEEP), [...seen].join());
+  });
+});
+
+test("DESK_LINEAGE on: a step id that names nothing under a solved problem is 404, not 409", async () => {
+  await lineage("on", async () => {
+    reset([]); state.solved = [{ problem_id: A }]; state.rows = rows();
+    assert.equal((await ask(`problem=${A}.R9.H4`)).status, 404);
+  });
 });

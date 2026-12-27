@@ -215,6 +215,17 @@ export function mainIndexMaxAgeMs(): number {
 export function deskFailOpen(): boolean {
   return String((env as unknown as { DESK_FAIL_OPEN?: unknown }).DESK_FAIL_OPEN ?? "").trim() === "1";
 }
+/**
+ * DESK_LINEAGE (26 Dec): "on": the desk never hands out a step whose ancestor (its reduction's problem, or a step above
+ * it), or that ancestor's twin, is solved (the solved list) or proved on main (the index of main, read with the step):
+ * there is nothing left to prove there, and tools/lint.py's already-proved rule refuses such a proof at landing.
+ * "count": as before, and the open steps "on" would skip are counted in the log (at most once a minute per isolate).
+ * Anything else, or unset: as before.
+ */
+export function deskLineage(): "on" | "count" | "off" {
+  const v = String((env as unknown as { DESK_LINEAGE?: unknown }).DESK_LINEAGE ?? "").trim();
+  return v === "on" || v === "count" ? v : "off";
+}
 /** The door's own switch (cloudflare.config.ts): SUBMIT_FAIL_OPEN = "1" receipts what it could not check, as before 21 Dec. */
 export function submitFailOpen(): boolean {
   return String((env as unknown as { SUBMIT_FAIL_OPEN?: unknown }).SUBMIT_FAIL_OPEN ?? "").trim() === "1";

@@ -2,6 +2,13 @@ import type { Step } from "@/lib/db";
 
 /** Reductions and steps share naming rules with tools/lint.py: keep them identical. */
 export const STEP_RE = /^(.+)\.R(\d{1,2})\.H([1-4])$/;
+/** A step's ancestors, nearest first (X.R1.H2.R3.H1 -> X.R1.H2, X): tools/lint.py lineage without the id itself and
+ * without twins. A problem id (no .Rn.Hk) has none. */
+export function stepAncestors(id: string): string[] {
+  const out: string[] = [];
+  for (let m = STEP_RE.exec(id); m; m = STEP_RE.exec(m[1])) out.push(m[1]);
+  return out;
+}
 export const REDUCTION_FILE_RE = /^reductions\/(.+)\.R(\d{1,2})\.lean$/;
 
 const san = (id: string) => "R_" + id.replace(/[^A-Za-z0-9]/g, "_");

@@ -39,7 +39,7 @@ const STUBS = {
       receiptSeqAtOrAfter: () => go(() => 1),
       deskWindowHolds: (paths, from, since) => go(() => new Map(paths.filter((p) => { const e = S().queue?.[p]; return e && !e.accepted && !e.checked && e.receivedAt >= since; })
         .map((p) => [p, [S().queue[p]]]))),
-    }), submitLive = async () => S().live !== false, deskFailOpen = () => S().failOpen === true;`,
+    }), submitLive = async () => S().live !== false, deskFailOpen = () => S().failOpen === true, deskLineage = () => "off";`,
   "@/lib/edgecache": `export const cachedJSON = async (key, ttl, f) => f();`,
   "@/lib/acceptholds": `export const acceptHolds = () => (globalThis.__deskStub.accHang ? new Promise(() => {}) : Promise.resolve(globalThis.__deskStub.acc !== false));`,
   "@/lib/biology-openprs": `export const getOpenPrs = async () => new Map();`,
