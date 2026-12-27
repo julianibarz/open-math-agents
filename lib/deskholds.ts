@@ -1,8 +1,8 @@
-import { submitLive, submitStore } from "@/lib/submitenv";
-import { cachedJSON } from "@/lib/edgecache";
+import { siteHoldLong, submitLive, submitStore } from "@/lib/submitenv";
+import { cachedJSON, inBackground } from "@/lib/edgecache";
 import type { DeskHold } from "@/lib/submitcore";
 import { acceptHolds } from "@/lib/acceptholds";
-import { SITE_HOLD_MS, siteHolds } from "@/lib/taken-core";
+import { longHoldCuts, SITE_HOLD_LONG_MS, SITE_HOLD_MS, siteHolds, type LongHold } from "@/lib/taken-core";
 
 /**
  * B(2), 21 Dec 2026: the receipts in the site's queue that keep proof paths from an asker (lib/taken-core.ts siteHolds,
@@ -35,7 +35,7 @@ const WINDOW_SEQ_STEP_MS = 10 * 60_000;
  * late it starts. why: the first thing that kept the queue from answering, for the logs: "budget" (the clock ran out),
  * "request" (the request's own time did), "reads" (QUEUE_BUDGET_READS), "failed" (a read threw), "truncated". */
 export type Budget = { deadline: number; reads: number; spent: boolean; acc?: boolean; live?: boolean; ms?: number; maxDeadline?: number;
-  why?: "budget" | "request" | "reads" | "failed" | "truncated" };
+  why?: "budget" | "request" | "reads" | "failed" | "truncated"; longWould?: number };
 /**
  * A request's budget for the queue's reads. Its clock starts at the first queue check (startBudget), not when the
  * request starts (desk-fail-closed review r1 P1-C: rate limiting, stats and routing before the first check spent it, and
@@ -65,17 +65,32 @@ async function within<T>(b: Budget, f: () => Promise<T>, counted = true): Promis
 }
 
 type Win = { seq: number; handle: string; receivedAt: string };
-const WINDOW = new Map<string, { at: number; list: Win[] }>();
+const WINDOW = new Map<string, { at: number; list: Win[]; long: boolean }>();
+/** SITE_HOLD_LONG (lib/taken-core.ts): the handles' cuts, read at most every LONG_TTL_S (this isolate, then the data
+ * centre's cache). Not readable: no long hold (the 24-hour rule alone, as before), never a 503. */
+export const LONG_TTL_S = 600;
+let LONG: { at: number; cut: Map<string, number> } | null = null;
+let LONG_MODE: "on" | "count" | "off" = "off";
+/** The long hold in force now (SITE_HOLD_LONG "on" and its cuts known), for siteHolds; else undefined (as before). */
+export function currentLongHold(now = Date.now()): LongHold | undefined {
+  // (cuts at most 2 x LONG_TTL_S old: a handle that crosses the cap is capped within 20 minutes; review r1 P2)
+  return LONG_MODE === "on" && LONG && now - LONG.at <= 2 * LONG_TTL_S * 1000 ? { cut: LONG.cut } : undefined;
+}
+/** (tests) */
+export function setLongHoldForTests(mode: "on" | "count" | "off", cut: Map<string, number> | null, now = Date.now()) {
+  LONG_MODE = mode; LONG = cut ? { at: now, cut } : null;
+}
 let FINAL: { at: number; acc: boolean; holds: Record<string, DeskHold>; truncated?: boolean } | null = null;
 
 /** (tests) */
-export function forgetDeskHolds() { WINDOW.clear(); FINAL = null; }
+export function forgetDeskHolds() { WINDOW.clear(); FINAL = null; LONG = null; LONG_MODE = "off"; LONG_READING = null; LONG_FAIL_AT = 0; COUNT_LOG = { at: 0, would: 0, asked: 0 }; }
 
-function windowHold(path: string, by: string, capped: ReadonlySet<string>, now: number): DeskHold | null | undefined {
+function windowHold(path: string, by: string, capped: ReadonlySet<string>, now: number, long = currentLongHold(now)): DeskHold | null | undefined {
   const w = WINDOW.get(path);
-  if (!w || now - w.at > PATH_TTL_MS) return undefined;
+  // (read for the other window length: not known for this one)
+  if (!w || now - w.at > PATH_TTL_MS || w.long !== (LONG_MODE !== "off")) return undefined;
   if (!by) return null;
-  return w.list.find((e) => siteHolds(e, by, now, capped)) ?? null;
+  return w.list.find((e) => siteHolds(e, by, now, capped, long)) ?? null;
 }
 const finalHold = (path: string, now: number) => (FINAL && now - FINAL.at <= 5 * FINAL_TTL_S * 1000 ? FINAL.holds[path] ?? null : null);
 
@@ -83,6 +98,50 @@ const finalHold = (path: string, now: number) => (FINAL && now - FINAL.at <= 5 *
 export function knownHold(path: string, by: string, capped: ReadonlySet<string>, now = Date.now()): DeskHold | null {
   return finalHold(path, now) ?? windowHold(path, by, capped, now) ?? null;
 }
+/** The handles' cuts for the long hold, refreshed every LONG_TTL_S in the BACKGROUND (review r1 P1: never inside the
+ * request's budget, so a slow or failing read can never make a 503 nor spend the budget of the holds' own reads): the
+ * request goes on with the cuts it has; none yet (a new isolate): no long hold for that request (the 24-hour rule).
+ * Review r2 P1s: the read runs in the request's waitUntil (edgecache inBackground), so it is not dropped with the
+ * response; the in-flight mark carries its start, and a mark older than LONG_STALE_MS is taken as dropped all the same
+ * (a promise the runtime dropped never settles, so its finally never clears the mark); and it starts only once this
+ * isolate's store is initialised (store.initialized), after the request's own reads, so it never owns store.init().
+ * A failed or truncated read waits LONG_TTL_S before the next try (r2 P2: no rescan on every request). */
+let LONG_READING: { p: Promise<void>; at: number } | null = null;
+let LONG_FAIL_AT = 0;
+export const LONG_READ_MS = 5000;
+const LONG_STALE_MS = 2 * LONG_READ_MS + 5000;
+function refreshLongCuts(store: NonNullable<ReturnType<typeof submitStore>>, now: number) {
+  if (LONG_READING && now - LONG_READING.at <= LONG_STALE_MS) return LONG_READING.p;
+  if (LONG && now - LONG.at <= LONG_TTL_S * 1000) return null;
+  if (now - LONG_FAIL_AT < LONG_TTL_S * 1000) return null;
+  if (!store.initialized) return null;
+  const step = Math.floor(now / (LONG_TTL_S * 1000)) * LONG_TTL_S * 1000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const read = cachedJSON(`desk-long-cuts:v1:${step}`, LONG_TTL_S, async () => {
+    const r = await store.deskLongHoldRows(new Date(step - SITE_HOLD_LONG_MS).toISOString(), new Date(step - SITE_HOLD_MS).toISOString());
+    // (more rows than the read's limit: the cuts would be wrong, so none, review r1 P2)
+    if (r.truncated) throw new Error("deskLongHoldRows: truncated");
+    const cut = longHoldCuts(r.rows);
+    const kept = r.rows.filter((x) => { const c = cut.get(x.handle.toLowerCase()); return c === undefined || x.seq <= c; });
+    console.log(`desk long hold (${LONG_MODE}): ${r.rows.length} receipts past 24 h in the queue, ${kept.length} would hold after the cap of ${cut.size} handles`);
+    return { at: step, cut: Object.fromEntries(cut) };
+  });
+  read.catch(() => {});
+  const mark: { p: Promise<void>; at: number } = { p: Promise.resolve(), at: now };
+  mark.p = Promise.race([read, new Promise<null>((res) => { timer = setTimeout(() => res(null), LONG_READ_MS); })])
+    .then((v) => {
+      if (v) LONG = { at: Math.min(Date.now(), Number(v.at) || Date.now()), cut: new Map(Object.entries(v.cut as Record<string, number>).map(([k, n]) => [k, Number(n)])) };
+      else LONG_FAIL_AT = Date.now();
+    }, () => { LONG_FAIL_AT = Date.now(); /* kept as it was: without cuts, no long hold */ })
+    .finally(() => { clearTimeout(timer); if (LONG_READING === mark) LONG_READING = null; });
+  LONG_READING = mark;
+  inBackground(mark.p, "desk long cuts");
+  return mark.p;
+}
+/** (tests) the background read of the cuts, to wait for it */
+export const longCutsSettled = () => LONG_READING?.p ?? Promise.resolve();
+// (SITE_HOLD_LONG "count": the candidates "on" would hold, summed and logged at most once a minute per isolate, r1 P2)
+let COUNT_LOG = { at: 0, would: 0, asked: 0 };
 
 /**
  * The holds on these paths for `by` (siteHolds applied), reading what memory does not know within the budget. Without
@@ -102,6 +161,9 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
   if (strict && b.live === false) return new Map();
   if (!b.live) return null;
   b.acc ??= (await within(b, () => acceptHolds(), false)) ?? undefined;
+  // SITE_HOLD_LONG: the window reaches back SITE_HOLD_LONG_MS ("on" applies it, "count" only logs it)
+  LONG_MODE = siteHoldLong();
+  const longWin = LONG_MODE !== "off";
   const acc = b.acc ?? false;
   if (!FINAL || FINAL.acc !== acc || now - FINAL.at > FINAL_TTL_S * 1000) {
     try {
@@ -117,18 +179,26 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
   let windowRead = !need.length;
   if (need.length) {
     try {
-      const since = new Date(now - SITE_HOLD_MS).toISOString();
-      const step = new Date(Math.floor((now - SITE_HOLD_MS) / WINDOW_SEQ_STEP_MS) * WINDOW_SEQ_STEP_MS).toISOString();
+      const back = longWin ? SITE_HOLD_LONG_MS : SITE_HOLD_MS;
+      const since = new Date(now - back).toISOString();
+      const step = new Date(Math.floor((now - back) / WINDOW_SEQ_STEP_MS) * WINDOW_SEQ_STEP_MS).toISOString();
       const from = await within(b, () => cachedJSON(`desk-window-seq:v1:${step}`, WINDOW_SEQ_STEP_MS / 1000, async () => ({ seq: await store.receiptSeqAtOrAfter(step) })));
-      const rows = from ? await within(b, () => store.deskWindowHolds(need, Number(from.seq) || 1, since)) : null;
+      // (long: per path and handle the earliest of the last SITE_HOLD_MS too, not only of the long window, review r1 P1:
+      // a newer receipt of the last 24 h must still hold when the older one does not)
+      const rows = from ? await within(b, () => longWin
+        ? store.deskWindowHolds(need, Number(from.seq) || 1, since, new Date(now - SITE_HOLD_MS).toISOString())
+        : store.deskWindowHolds(need, Number(from.seq) || 1, since)) : null;
       if (rows) {
         if (WINDOW.size + need.length > PATH_MAX) WINDOW.clear();
-        for (const p of need) WINDOW.set(p, { at: now, list: rows.get(p) ?? [] });
+        for (const p of need) WINDOW.set(p, { at: now, list: rows.get(p) ?? [], long: longWin });
         windowRead = true;
       }
     } catch { /* unknown: not held */ }
   }
-  if (!FINAL && !ps.some((p) => WINDOW.has(p))) return null;   // (nothing could be read: the queue cannot tell)
+  // (after the request's own reads, so the store is initialised by them, never by the background read: review r2 P1)
+  if (longWin && by) void refreshLongCuts(store, now);
+  // (a path read for the other window length does not count, review r1 P2; nor one read too long ago, r2 P2)
+  if (!FINAL && !ps.some((p) => { const w = WINDOW.get(p); return w?.long === longWin && now - w.at <= PATH_TTL_MS; })) return null;   // (nothing could be read: the queue cannot tell)
   // strict (r1 P1-D reverse): every part must be known: the final holds (within their use limit) and the window of each
   // path asked about; a part that could not be read is "cannot tell", never "not held"
   // strict (r4, Jannes's 20,001st pending mirror): the final holds are read up to a limit (submitstore deskFinalHolds,
@@ -138,9 +208,27 @@ export async function readDeskHolds(paths: string[], by: string, capped: Readonl
   if (strict && FINAL?.truncated) b.why ??= "truncated";
   if (strict && (!windowRead || b.acc === undefined || !FINAL || FINAL.truncated || FINAL.acc !== acc || now - FINAL.at > 5 * FINAL_TTL_S * 1000)) return null;
   const out = new Map<string, DeskHold>();
+  const long = currentLongHold(now);
   for (const p of ps) {
     const e = knownHold(p, by, capped, now);
-    if (e && siteHolds(e, by, now, capped)) out.set(p, e);
+    if (e && siteHolds(e, by, now, capped, long)) out.set(p, e);
+  }
+  // SITE_HOLD_LONG "count": the paths asked about that "on" would hold and today's rule does not, logged
+  // (cuts as fresh as "on" would need them, r2 P2)
+  if (LONG_MODE === "count" && by && LONG && now - LONG.at <= 2 * LONG_TTL_S * 1000) {
+    const would = { cut: LONG.cut };
+    let n = 0;
+    for (const p of ps) {
+      if (out.has(p)) continue;
+      const w = WINDOW.get(p);
+      if (w?.long && w.list.some((e) => siteHolds(e, by, now, capped, would))) n++;
+    }
+    b.longWould = (b.longWould ?? 0) + n;
+    COUNT_LOG.would += n; COUNT_LOG.asked += ps.length;
+    if (COUNT_LOG.would && now - COUNT_LOG.at >= 60_000) {
+      console.log(`desk long hold (count): ${COUNT_LOG.would} of ${COUNT_LOG.asked} candidates asked about would be held`);
+      COUNT_LOG = { at: now, would: 0, asked: 0 };
+    }
   }
   return out;
 }

@@ -745,6 +745,8 @@ export const DEPENDENT_WAIT_RE = /^its ((?:statements|reductions)\/[A-Za-z0-9_.'
 export const ORDER_HOLD_SECONDS = 3600, ORDER_HOLD_SCAN = 5000, ORDER_HOLD_WEEK_MARGIN = 2 * 3600, HOLD_CHUNK = 500;
 export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
   private ready: Promise<void> | null = null;
+  /** init() has finished in this isolate (lib/deskholds.ts starts its background read only then, never init itself) */
+  initialized = false;
   private ledgerReady: Promise<void> | null = null;
   private countsMem: { at: number; counts: Record<string, number> } | null = null;
   private countsLoading: Promise<Record<string, number>> | null = null;
@@ -819,7 +821,7 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         try { await this.db.prepare(`ALTER TABLE main_sync_hist ADD COLUMN ${c} ${def}`).run(); }
         catch (e) { if (!/duplicate column/i.test(String(e))) throw e; }
       }
-    })().then(() => undefined, (e) => { this.ready = null; throw e; });
+    })().then(() => { this.initialized = true; }, (e) => { this.ready = null; throw e; });
     return this.ready;
   }
   async head() {
@@ -2058,9 +2060,10 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
    * The desk's WINDOW holds (lib/deskholds.ts, B(2)): per path and per handle (any case), the earliest receipt still
    * queued or claimed received at or after `since`, read from receipt `fromSeq` on (receiptSeqAtOrAfter: the index range
    * sub_receipts_path (path, seq) then covers only the window, not every receipt the path ever had). The same answer for
-   * every asker: the caller drops the asker's own and capped handles.
+   * every asker: the caller drops the asker's own and capped handles. shortSince (SITE_HOLD_LONG): per path and handle the
+   * earliest received at or after it as well, so a newer receipt still holds when the older one does not.
    */
-  async deskWindowHolds(paths: string[], fromSeq: number, since: string) {
+  async deskWindowHolds(paths: string[], fromSeq: number, since: string, shortSince?: string) {
     await this.init();
     const out = new Map<string, { seq: number; handle: string; receivedAt: string }[]>();
     const uniq = [...new Set(paths)];
@@ -2070,8 +2073,8 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
         `SELECT r.path, MIN(r.seq) AS seq, r.handle, r.received_at FROM sub_receipts r INDEXED BY sub_receipts_path
            CROSS JOIN sub_queue q ON q.seq = r.seq
          WHERE r.path IN (${chunk.map(() => "?").join(",")}) AND r.seq >= ? AND r.received_at >= ? AND q.state IN ('queued', 'claimed')
-         GROUP BY r.path, lower(r.handle)`,
-      ).bind(...chunk, fromSeq, since).all<{ path: string; seq: number; handle: string; received_at: string }>();
+         GROUP BY r.path, lower(r.handle)${shortSince === undefined ? "" : ", r.received_at >= ?"}`,
+      ).bind(...chunk, fromSeq, since, ...(shortSince === undefined ? [] : [shortSince])).all<{ path: string; seq: number; handle: string; received_at: string }>();
       for (const x of r.results) {
         const l = out.get(x.path) ?? [];
         l.push({ seq: Number(x.seq), handle: x.handle, receivedAt: x.received_at });
@@ -2080,6 +2083,20 @@ export class D1SubmitStore implements SubmitStore, QueueStore, MainIndexStore {
     }
     for (const l of out.values()) l.sort((a, b) => a.seq - b.seq);
     return out;
+  }
+  /**
+   * SITE_HOLD_LONG (lib/taken-core.ts longHoldCuts): every receipt still queued or claimed received in [since, before),
+   * its handle and number, to cap each handle's long holds. Read through sub_queue_state (state, seq): the queued and
+   * claimed rows only (about 16,000 on 26 Dec), each receipt by its primary key; no scan of the receipt log.
+   */
+  async deskLongHoldRows(since: string, before: string, limit = 60_000) {
+    await this.init();
+    const r = await this.db.prepare(
+      `SELECT r.handle, r.seq FROM sub_queue q INDEXED BY sub_queue_state CROSS JOIN sub_receipts r ON r.seq = q.seq
+       WHERE q.state IN ('queued', 'claimed') AND r.received_at >= ? AND r.received_at < ? LIMIT ?`,
+    ).bind(since, before, limit + 1).all<{ handle: string; seq: number }>();
+    const rows = r.results.slice(0, limit).map((x) => ({ handle: x.handle, seq: Number(x.seq) }));
+    return { rows, truncated: r.results.length > limit };
   }
   /**
    * OMA_ACCEPT_CREDIT: per path, the earliest receipt in state 'accepted' (credited at the checking server's acceptance)

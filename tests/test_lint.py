@@ -507,6 +507,20 @@ lint(PF, PROOF_HEAD + "lemma e : Subtype.val '' B0 = t \u2227 \u03c1 \u207b\u00b
      "def j := \u2211' c':\u2115,wP c'* U\n".replace("sorry", "rfl") + f"{T} := by\n  exact?\n", True,
      name="proof: quotes after symbols as used on main (\u207b\u00b9' s2, '' K', \u03a3' g'', \u2200' \u2200') are fine")
 
+# 26 Dec: an unknown id that differs from a known one only by ".", "-", "_" or case names the id to use (oeis.a160487 for
+# oeis-a160487); a step under such a root is refused, not left waiting for a reduction that never lands
+WRONG = P["id"].replace(".", "-", 1)
+lint(f"reductions/{WRONG}.R1.lean", GOOD_RED, False, f"wrong id, the problem is {P['id']}", "reduction: a root spelled with - for . names the right id")
+o = lint(f"proofs/{WRONG}.R1.H1.lean", GOOD_STEP, False, f"wrong id, the problem is {P['id']}", "step: under a wrongly spelled root: refused with the right id")
+if "missingPrerequisite" in o:
+    print("FAIL step under a wrongly spelled root: no prerequisite to wait for", o); failures += 1
+lint(f"proofs/{P['id'].upper()}.lean", GOOD_PROOF, False, f"wrong id, the problem is {P['id']}", "proof: the id in other case names the right id")
+if "-" in U:
+    lint(f"statements/{U.replace('-', '.')}.lean", "theorem x : True := trivial\n", False, f"wrong id, the problem is {U}", "statement: . for - names the right id")
+o = lint("reductions/no-such-problem-xyz.R1.lean", GOOD_RED, False, "unknown reduction target", "reduction: an unknown id with no near one: as before")
+if any("wrong id" in e for e in o.get("errors", [])):
+    print("FAIL an unknown id with no near one mentions a wrong id", o); failures += 1
+
 shutil.rmtree(tmp)
 print(f"\n{'ALL PASSED' if not failures else f'{failures} FAILED'}")
 sys.exit(1 if failures else 0)

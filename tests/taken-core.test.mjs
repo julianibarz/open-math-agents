@@ -216,3 +216,29 @@ test("site queue, 21 Dec (B(2)): a receipt the checking server accepted and stil
     assert.match(v[k].hint, /passed the checking server/);
   }
 });
+
+test("SITE_HOLD_LONG (26 Dec): siteHolds past 24 h only with a long hold, within 7 days, and within its handle's cut", async () => {
+  const { siteHolds, longHoldCuts, SITE_HOLD_LONG_MS } = await import("../lib/taken-core.ts");
+  const H = 3600_000, e = (h, seq = 5, handle = "bob") => ({ seq, handle, receivedAt: iso(h * H) });
+  const none = { cut: new Map() };
+  assert.equal(siteHolds(e(23), "alice", NOW, new Set()), true);
+  assert.equal(siteHolds(e(25), "alice", NOW, new Set()), false);                      // (no long hold: as before)
+  assert.equal(siteHolds(e(25), "alice", NOW, new Set(), none), true);
+  assert.equal(siteHolds(e(6 * 24), "alice", NOW, new Set(), none), true);
+  assert.equal(siteHolds(e(SITE_HOLD_LONG_MS / H + 1), "alice", NOW, new Set(), none), false);
+  assert.equal(siteHolds(e(48, 5, "Alice"), "alice", NOW, new Set(), none), false);    // (the asker's own)
+  assert.equal(siteHolds(e(48), "alice", NOW, new Set(["bob"]), none), false);         // (a capped handle)
+  const rows = Array.from({ length: 21 }, (_, i) => ({ handle: i % 2 ? "Bob" : "bob", seq: 100 + i }));
+  const cut = longHoldCuts([...rows, { handle: "carol", seq: 1 }]);
+  assert.deepEqual([...cut], [["bob", 119]]);                                          // (20th oldest of 21; carol under the cap)
+  assert.equal(siteHolds(e(48, 119), "alice", NOW, new Set(), { cut }), true);
+  assert.equal(siteHolds(e(48, 120), "alice", NOW, new Set(), { cut }), false);
+  assert.equal(siteHolds(e(2, 120), "alice", NOW, new Set(), { cut }), true);         // (the last 24 h: the cut does not apply)
+  assert.equal(siteHolds({ handle: "bob", receivedAt: iso(48 * H) }, "alice", NOW, new Set(), { cut }), false);   // (no number: past the cut)
+});
+
+test("SITE_HOLD_LONG: takenView passes the long hold to siteHolds", () => {
+  const q = new Map([["proofs/erdos-9.lean", { seq: 5, handle: "bob", receivedAt: iso(48 * 3600_000) }]]);
+  assert.equal(takenView(["erdos-9"], "alice", new Map(), new Set(), "o/r", q, NOW, new Set())["erdos-9"], undefined);
+  assert.equal(takenView(["erdos-9"], "alice", new Map(), new Set(), "o/r", q, NOW, new Set(), { cut: new Map() })["erdos-9"]?.why, "site");
+});

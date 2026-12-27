@@ -1032,6 +1032,31 @@ if MODE:
     lint_merged_or_code()
 
 
+# ---- the same id spelled another way (26 Dec 2026) -----------------------------------------------
+# An unknown id that differs from a known one only by ".", "-", "_" or case (oeis.a160487 for oeis-a160487: 13 roots
+# and their dependents waited in the site's queue on 23 Dec for a statement that never comes) is the same problem under
+# a wrong id. It was already refused as unknown; the error now names the id to use, so the sender (and the queue) know
+# it will never be accepted under that spelling. Read only on that error path (the long tail is ~60,000 ids).
+_SEP_KEY = lambda i: re.sub(r"[._-]", "", i).lower()
+
+
+@lru_cache(maxsize=1)
+def _known_by_key():
+    known = {}
+    for i in (*PROBLEMS, *EXTRA, *long_tail_ids()):
+        known.setdefault(_SEP_KEY(i), set()).add(i)
+    return known
+
+
+def same_id_hint(pid):
+    """' (did you mean X? ...)' when pid is unknown and a known id differs from it only by '.', '-', '_' or case."""
+    near = sorted(_known_by_key().get(_SEP_KEY(pid), set()) - {pid})
+    if not near:
+        return ""
+    return (f": wrong id, the problem is {near[0]} (the ids differ only by '.', '-', '_' or case); "
+            f"send it again under {near[0]}, it is never accepted under {pid}")
+
+
 # ---- which kind of file ------------------------------------------------------------------------
 ms = re.fullmatch(r"statements/([A-Za-z0-9_.'\-]+)\.lean", rel)
 mp = re.fullmatch(r"proofs/([A-Za-z0-9_.'\-]+)\.lean", rel)
@@ -1041,7 +1066,7 @@ if ms:
     ftype = "statement"
     target = {"kind": "statement", "import": "Mathlib", "statement": "", "decl": None}
     if not correction_id(pid) and not is_extra(pid):
-        errors.append(f"{pid} is not a problem waiting for a statement")
+        errors.append(f"{pid} is not a problem waiting for a statement{same_id_hint(pid)}")
 elif mp:
     pid = mp.group(1)
     target = describe_target(pid)
@@ -1050,6 +1075,10 @@ elif mp:
         if is_extra(pid) or corrected_problem(pid):
             out["missingPrerequisite"] = f"statements/{pid}.lean"
             errors.append(f"{pid} has no Lean statement yet: send statements/{pid}.lean first (it must be reviewed and merged)")
+        elif (step := STEP_RE.fullmatch(pid)) and (root := re.match(r"(.+?)\.R\d{1,2}\.H[1-4]", pid)[1]) and \
+                root not in PROBLEMS and not is_extra(root) and not corrected_problem(root) and same_id_hint(root):
+            # (a step under a root spelled wrongly: its reduction can never land, so no prerequisite to wait for)
+            errors.append(f"unknown problem or step id {pid}: its problem {root} is not on the site{same_id_hint(root)}")
         elif step := STEP_RE.fullmatch(pid):
             parent_file = f"reductions/{step[1]}.R{step[2]}.lean"
             if os.path.exists(parent_file):
@@ -1058,7 +1087,7 @@ elif mp:
                 out["missingPrerequisite"] = parent_file
                 errors.append(f"a step needs its reduction merged first: wait for {parent_file} on main before filing {rel}")
         else:
-            errors.append(f"unknown problem or step id {pid}")
+            errors.append(f"unknown problem or step id {pid}{same_id_hint(pid)}")
 elif mr:
     pid = f"{mr.group(1)}.R{mr.group(2)}"
     ftype = "reduction"
@@ -1066,7 +1095,7 @@ elif mr:
     if not 1 <= int(mr.group(2)) <= 99:
         errors.append("reduction number must be 1..99")
     if target is None:
-        errors.append(f"unknown reduction target {mr.group(1)}")
+        errors.append(f"unknown reduction target {mr.group(1)}{same_id_hint(mr.group(1))}")
 else:
     print(json.dumps({"ok": False, "file": rel, "errors": ["file must be proofs/<id>.lean, reductions/<id>.R<n>.lean or statements/<id>.lean (letters, digits, _ . ' - only)"]}))
     sys.exit(1)

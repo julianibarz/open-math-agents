@@ -124,6 +124,8 @@ export async function pickOffMain<T extends { id: string }>(
   knownHeld?: (id: string) => boolean,
   until?: number,
   strict = false,
+  remember = true,   // (false: onMain answers for more than the ids' own files (app/api/desk/next stepsOnMain, DESK_LINEAGE): it
+                     // remembers what is really on main itself, and its answer is never taken as "these files are on main")
 ): Promise<T | null> {
   const skip = new Set<string>();
   let heldSeen = false;
@@ -140,7 +142,7 @@ export async function pickOffMain<T extends { id: string }>(
     let found: Set<string> | null;
     try { found = await onMain(drawn.map((c) => c.id)); } catch { found = null; }
     if (!found && strict) throw new DeskUnknown("main");
-    if (found) rememberOnMain(found);
+    if (found && remember) rememberOnMain(found);
     let free = found ? drawn.filter((c) => !found!.has(c.id)) : drawn;
     if (held && free.length) {
       let h: Set<string> | null;
@@ -180,7 +182,7 @@ export async function pickOffMain<T extends { id: string }>(
         : await read;
     } catch { found = null; }
     if (!found) { if (strict) throw new DeskUnknown("main"); return drawn[0]; }
-    rememberOnMain(found);
+    if (remember) rememberOnMain(found);
     // (strict: these candidates' holds are read too, as in the first rounds; unknown: no handout)
     let off = drawn.filter((c) => !found!.has(c.id));
     if (strict && held && off.length) {
