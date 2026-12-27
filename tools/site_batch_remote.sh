@@ -281,10 +281,14 @@ r_checked_early() {
 # the wait ends: what is accepted lands in the claim's last landing as usual, and those files go back to the queue,
 # keeping their place, tried again after SITE_CLAIM_TAIL_RETRY seconds (600), by when their prerequisite is usually on
 # main, so a later claim sends them in its first wave. Land mode only, never under SITE_SPLIT nor with a file to be
-# checked here. 0: end it (R_TAILN, the files given back); 1: go on
-R_TAILN=0
+# checked here. No file goes back for ever: one held by two claims or more before this one (the site's claims list,
+# this one aside, as first_try reads it) is checked to the end, so a file goes back early at most twice; how many reach
+# that limit is logged once a claim. A file whose check has passed never goes back: only files
+# with no verdict and nothing sent are given back, the accepted ones land. 0: end it (R_TAILN, the files given back);
+# 1: go on
+R_TAILN=0 R_TAILLIM_LOGGED=0
 r_tail_end() {
-  local max=${SITE_CLAIM_TAIL_MAX:-0} k pre j u=0 landed=0
+  local max=${SITE_CLAIM_TAIL_MAX:-0} k pre j u=0 landed=0 lim=0 nc c
   [[ $max =~ ^[0-9]{1,4}$ ]] && (( 10#$max > 0 )) || return 1
   [[ $r_acc == land && -z ${SPLIT:-} ]] || return 1
   for (( k = 0; k < N; k++ )); do [[ -n ${LANDED_AT[$k]:-} ]] && { landed=1; break; }; done
@@ -297,9 +301,15 @@ r_tail_end() {
     j=$(index_of "$pre") || return 1
     [[ $j != "$k" && -z ${LANDED_AT[$j]:-} ]] || return 1
     [[ ${VERDICT[$j]} == accepted || -z ${VERDICT[$j]} ]] || return 1
+    nc=0; for c in ${CLAIMS[$k]:-}; do [[ $c == "$CLAIM" ]] || nc=$(( nc + 1 )); done
+    (( nc <= 1 )) || lim=$(( lim + 1 ))
     u=$(( u + 1 ))
   done
   (( u >= 1 && u <= 10#$max )) || return 1
+  if (( lim )); then
+    (( R_TAILLIM_LOGGED )) || log "the claim's tail: $lim of $u files left were held by two claims or more before this one: the limit of two early returns, the claim checks them to the end"
+    R_TAILLIM_LOGGED=1; return 1
+  fi
   R_TAILN=$u
 }
 r_inflight() { local k n=0; for (( k = 0; k < N; k++ )); do [[ ${RSTATE[$k]:-} == sent && -z ${VERDICT[$k]} ]] && n=$(( n + 1 )); done; echo "$n"; }
@@ -1449,7 +1459,7 @@ remote_checks() {
   #                       keeping its place
   for (( ri = 0; ri < N; ri++ )); do
     [[ -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} && -z ${LOCAL[$ri]:-} ]] || continue
-    if [[ $why == tail && -z ${RSTATE[$ri]:-} ]]; then   # (r_tail_end: nothing in flight, each one waits for a link of this claim)
+    if [[ $why == tail && -z ${RSTATE[$ri]:-} && -z ${VERDICT[$ri]} ]]; then   # (r_tail_end: nothing in flight, each one waits for a link of this claim)
       tr=${SITE_CLAIM_TAIL_RETRY:-600}; [[ $tr =~ ^[0-9]{1,5}$ ]] || tr=600
       keep_place "$ri" "the claim ended early (SITE_CLAIM_TAIL_MAX): it waits for a prerequisite this claim lands: tried again" "$(( 10#$tr ))"
     elif [[ ${RSTATE[$ri]:-} == sent ]]; then
