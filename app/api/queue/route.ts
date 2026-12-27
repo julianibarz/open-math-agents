@@ -236,6 +236,9 @@ async function post(req: Request) {
       // fileWait (true or 1; the job's SITE_CLAIM_FILE_WAIT): a proof behind an earlier outstanding receipt of its path waits
       // on its own, its submission's other files are claimed (lib/submitstore.ts claim). Absent: as before
       const fileWait = claimFileWait(b.fileWait);
+      // prereqWait (true or 1; tools/site_batch.sh SITE_PREREQ_WAIT_HOLD): files deferred for a reduction not on main are
+      // held while the index still does not show it (lib/submitstore.ts holdPrereqWait); absent: as before
+      const prereqWait = b.prereqWait === true || b.prereqWait === 1;
       // openPrs: every open pull request, [batch] ones included, not rejected, from the merger's list (fresh: getPrList;
       // its `open`, published by /api/pending; none on a list from before it: nothing held), so files deferred behind
       // one still open are not claimed only to be deferred again (lib/submitstore.ts ORDER_HOLD_SECONDS). Less the
@@ -248,7 +251,7 @@ async function post(req: Request) {
       // (unserved: files of submissions whose bodies the files' bucket could not serve, given back to the queue: lib/submitstore.ts serveClaim)
       const acceptedHolds = await acceptHolds();
       const files = await store.claim(n, MAX_BYTES, b.claim, LEASE_SECONDS, now, new Date(cutoff).toISOString(),
-        { main, noLocal, needsLocalOnly, openPrs, ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(fileWait ? { fileWait: true } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; } }).catch((e: unknown) => {
+        { main, noLocal, needsLocalOnly, openPrs, ...(lane ? {} : { large: LARGE }), ...(newPaths ? { newPaths: true } : {}), ...(prereqWait ? { prereqWait: true } : {}), ...(fileWait ? { fileWait: true } : {}), ...(acceptedHolds ? { acceptedHolds } : {}), ...(lane ? { laneSkip: lane === "live" ? "live" as const : "shadow" as const, strictN: true } : {}), onReplay: () => { replay = true; }, onUnserved: (k) => { unserved += k; } }).catch((e: unknown) => {
         // Keep payloads, tokens, file names and raw D1 errors out of this diagnostic.
         const message = String(e);
         const reason = /time.?out|timed out/i.test(message) ? "timeout" : /overload|busy/i.test(message) ? "busy"
