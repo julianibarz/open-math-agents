@@ -36,6 +36,8 @@ const REAL = {
     "the push to main failed with this file alone, nothing else landing, since 2026-12-18T03:48:19Z, over 72 hours: rejected, so it holds no place; send it again",
     "a prerequisite of it on main is not the one the checking server checked it against: checked again (waited a week)", "a prerequisite of it reached main after this claim began (the checking server saw it): checked again (waited a week)"],
   memory: ["checker infrastructure: Lean ran out of memory (Lean exit 1)", "the checks failed 5 times: checker produced no verdict: out of memory (over 13G)"],
+  correction: ["lint: mo-1 has a twin in data/twins.json (mo-2): its statement is corrected by a maintainer, not here", "lint: first line must be exactly -- corrects: mo-1",
+    "lint: parent statements/mo-1.lean must exist on main", "lint: correction number must be 2 (highest existing edition plus one)", "lint: line 3: only the first -- corrects: header is allowed; no other header keys"],
   timeout: ["timeout: over 30 minutes", "timeout: checked alone, in a later batch than an earlier check that ran over its time limit, it ran over its time limit again; make it faster and send it again (timeout: over 30 minutes)",
     "lint: lint took more than 120 seconds on this file", "the checks failed 5 times: timeout: over 30 minutes"],
   stopped: ["the checks failed 5 times: does not compile (exit 137: killed)", "does not compile (exit 137: killed)", "does not compile (exit 2)"],

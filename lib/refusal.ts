@@ -80,6 +80,14 @@ const RULES: Rule[] = [
   { key: "no-report", fix: true, re: /^no axiom report for /, title: N("The final theorem could not be read"), say: N("The checker could not tell which axioms the final theorem uses."), next: N("Check the name and form of the final theorem, then send it again.") },
   { key: "headers", fix: true, re: /^replacement proof for \S+ must preserve existing\b/, title: N("The credit lines are missing"), say: N("A shorter proof must keep the credit and source lines of the one it replaces."), next: N("Copy those lines from the merged proof, then send it again.") },
 
+  // --- a corrected statement, statements/<id>-c<k>.lean (tools/lint.py correction rules) ---
+  { key: "correction", fix: true, re: /^(?:\S+ has a twin in data\/twins\.json |first line must be exactly -- corrects: |parent statements\/\S+ must exist on main|correction number must be \S+ |line \S+: only the first -- corrects: header)/,
+    title: N("A corrected statement is not set up right"), say: N("The first line must be -- corrects: and the name of the statement it corrects."), next: MESSAGE,
+    more: (_, all) => /^\S+ has a twin /.test(all) ? { say: N("This problem is listed twice, so only a maintainer corrects its statement."), next: N("Open a GitHub issue that says what to correct.") }
+      : /^parent /.test(all) ? { say: N("The statement it corrects is not merged."), next: N("Name a merged statement, then send it again.") }
+      : /^correction number /.test(all) ? { say: N("Its number must be one more than the highest correction so far."), next: N("Rename the file as the message says, then send it again.") }
+      : /^line /.test(all) ? { say: N("Only the first line may be a -- corrects: line."), next: N("Remove the other header lines, then send it again.") } : null },
+
   // --- which file, and how it is written (tools/lint.py: only its first error is read) ---
   { key: "one-file", fix: true, re: /^a pull request must add exactly one file /, title: N("Not one single file"), say: N("A pull request can hold one file only: a proof, a reduction or a statement."), next: N("Take everything else out of the pull request.") },
   { key: "path", fix: true, re: /^the one change must be a new file |^not a submission(?: path|: only new files)|^file must be proofs\//, title: N("The file has the wrong name or place"), say: N("It must be in the right folder and carry the name of its problem."), next: N("Rename it, then send it again.") },

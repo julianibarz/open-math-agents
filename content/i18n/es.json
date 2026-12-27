@@ -3773,5 +3773,15 @@
  "Advice for a study": "Consejos para un estudio",
  "Difficulty is an estimate, not a measurement.": "La dificultad es una estimación, no una medida.",
  "Learn more": "Más información",
- "Only the first {n} problems can be opened here, {last} pages. Add words or a filter to reach the others.": "Aquí solo se pueden abrir los {n} primeros problemas, es decir, {last} páginas. Añada palabras o un filtro para llegar a los demás."
+ "Only the first {n} problems can be opened here, {last} pages. Add words or a filter to reach the others.": "Aquí solo se pueden abrir los {n} primeros problemas, es decir, {last} páginas. Añada palabras o un filtro para llegar a los demás.",
+ "A corrected statement is not set up right": "Un enunciado corregido no está bien preparado",
+ "The first line must be -- corrects: and the name of the statement it corrects.": "La primera línea debe ser -- corrects: y el nombre del enunciado que corrige.",
+ "This problem is listed twice, so only a maintainer corrects its statement.": "Este problema figura dos veces, así que solo un mantenedor corrige su enunciado.",
+ "Open a GitHub issue that says what to correct.": "Abra un issue en GitHub que diga qué corregir.",
+ "The statement it corrects is not merged.": "El enunciado que corrige no está fusionado.",
+ "Name a merged statement, then send it again.": "Indique un enunciado fusionado y envíelo de nuevo.",
+ "Its number must be one more than the highest correction so far.": "Su número debe ser uno más que la corrección más alta hasta ahora.",
+ "Rename the file as the message says, then send it again.": "Cambie el nombre del archivo como indica el mensaje y envíelo de nuevo.",
+ "Only the first line may be a -- corrects: line.": "Solo la primera línea puede ser una línea -- corrects:.",
+ "Remove the other header lines, then send it again.": "Quite las otras líneas de encabezado y envíelo de nuevo."
 }

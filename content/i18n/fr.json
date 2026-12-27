@@ -3791,5 +3791,15 @@
  "Advice for a study": "Conseils pour une étude",
  "Difficulty is an estimate, not a measurement.": "La difficulté est une estimation, pas une mesure.",
  "Learn more": "En savoir plus",
- "Only the first {n} problems can be opened here, {last} pages. Add words or a filter to reach the others.": "On ne peut ouvrir ici que les {n} premiers problèmes, soit {last} pages. Ajoutez des mots ou un filtre pour atteindre les autres."
+ "Only the first {n} problems can be opened here, {last} pages. Add words or a filter to reach the others.": "On ne peut ouvrir ici que les {n} premiers problèmes, soit {last} pages. Ajoutez des mots ou un filtre pour atteindre les autres.",
+ "A corrected statement is not set up right": "Un énoncé corrigé n'est pas bien préparé",
+ "The first line must be -- corrects: and the name of the statement it corrects.": "La première ligne doit être -- corrects: suivi du nom de l'énoncé qu'il corrige.",
+ "This problem is listed twice, so only a maintainer corrects its statement.": "Ce problème figure deux fois, donc seul un mainteneur corrige son énoncé.",
+ "Open a GitHub issue that says what to correct.": "Ouvrez une issue GitHub qui indique quoi corriger.",
+ "The statement it corrects is not merged.": "L'énoncé qu'il corrige n'est pas fusionné.",
+ "Name a merged statement, then send it again.": "Indiquez un énoncé fusionné, puis renvoyez-le.",
+ "Its number must be one more than the highest correction so far.": "Son numéro doit dépasser d'un la correction la plus élevée à ce jour.",
+ "Rename the file as the message says, then send it again.": "Renommez le fichier comme l'indique le message, puis renvoyez-le.",
+ "Only the first line may be a -- corrects: line.": "Seule la première ligne peut être une ligne -- corrects:.",
+ "Remove the other header lines, then send it again.": "Supprimez les autres lignes d'en-tête, puis renvoyez-le."
 }

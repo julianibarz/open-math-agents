@@ -3701,5 +3701,15 @@
  "Advice for a study": "अध्ययन के लिए सुझाव",
  "Difficulty is an estimate, not a measurement.": "कठिनाई एक अनुमान है, माप नहीं।",
  "Learn more": "और जानें",
- "Only the first {n} problems can be opened here, {last} pages. Add words or a filter to reach the others.": "यहाँ केवल पहले {n} प्रश्न खोले जा सकते हैं, यानी {last} पेज। बाकी तक पहुँचने के लिए शब्द या फ़िल्टर जोड़ें।"
+ "Only the first {n} problems can be opened here, {last} pages. Add words or a filter to reach the others.": "यहाँ केवल पहले {n} प्रश्न खोले जा सकते हैं, यानी {last} पेज। बाकी तक पहुँचने के लिए शब्द या फ़िल्टर जोड़ें।",
+ "A corrected statement is not set up right": "सुधारा गया कथन ठीक से तैयार नहीं है",
+ "The first line must be -- corrects: and the name of the statement it corrects.": "पहली पंक्ति -- corrects: और जिस कथन को यह सुधारता है उसका नाम होनी चाहिए।",
+ "This problem is listed twice, so only a maintainer corrects its statement.": "यह प्रश्न दो बार सूचीबद्ध है, इसलिए इसका कथन केवल कोई मेंटेनर सुधारता है।",
+ "Open a GitHub issue that says what to correct.": "GitHub पर एक issue खोलें जो बताए कि क्या सुधारना है।",
+ "The statement it corrects is not merged.": "जिस कथन को यह सुधारता है वह मर्ज नहीं हुआ है।",
+ "Name a merged statement, then send it again.": "किसी मर्ज हुए कथन का नाम दें, फिर इसे दोबारा भेजें।",
+ "Its number must be one more than the highest correction so far.": "इसकी संख्या अब तक के सबसे बड़े सुधार से एक अधिक होनी चाहिए।",
+ "Rename the file as the message says, then send it again.": "संदेश के अनुसार फ़ाइल का नाम बदलें, फिर इसे दोबारा भेजें।",
+ "Only the first line may be a -- corrects: line.": "केवल पहली पंक्ति -- corrects: पंक्ति हो सकती है।",
+ "Remove the other header lines, then send it again.": "बाकी हेडर पंक्तियाँ हटाएँ, फिर इसे दोबारा भेजें।"
 }

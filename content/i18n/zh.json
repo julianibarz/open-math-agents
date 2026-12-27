@@ -3680,5 +3680,15 @@
  "Advice for a study": "研究建议",
  "Difficulty is an estimate, not a measurement.": "难度是估计，不是测量。",
  "Learn more": "了解更多",
- "Only the first {n} problems can be opened here, {last} pages. Add words or a filter to reach the others.": "这里只能打开前 {n} 个问题，共 {last} 页。请添加关键词或筛选条件以查看其他问题。"
+ "Only the first {n} problems can be opened here, {last} pages. Add words or a filter to reach the others.": "这里只能打开前 {n} 个问题，共 {last} 页。请添加关键词或筛选条件以查看其他问题。",
+ "A corrected statement is not set up right": "更正后的陈述设置不正确",
+ "The first line must be -- corrects: and the name of the statement it corrects.": "第一行必须是 -- corrects: 加上它所更正的陈述的名称。",
+ "This problem is listed twice, so only a maintainer corrects its statement.": "此问题被列出了两次，因此只有维护者可以更正它的陈述。",
+ "Open a GitHub issue that says what to correct.": "请在 GitHub 上开一个 issue，说明要更正什么。",
+ "The statement it corrects is not merged.": "它所更正的陈述尚未合并。",
+ "Name a merged statement, then send it again.": "请写明一个已合并的陈述，然后重新发送。",
+ "Its number must be one more than the highest correction so far.": "它的编号必须比目前最大的更正编号大一。",
+ "Rename the file as the message says, then send it again.": "请按消息所说重命名文件，然后重新发送。",
+ "Only the first line may be a -- corrects: line.": "只有第一行可以是 -- corrects: 行。",
+ "Remove the other header lines, then send it again.": "请删除其他标题行，然后重新发送。"
 }

@@ -3770,5 +3770,15 @@
  "The desk does not offer this problem for now": "Al momento il desk non propone questo problema",
  "Withdrawn from its list, so the desk does not offer it": "Ritirato dall’elenco, quindi il desk non lo propone",
  "The formal statement was found wrong and is not fixed yet, so the desk does not offer this problem": "L’enunciato formale è errato e non è ancora stato corretto, quindi il desk non propone il problema",
- "The same problem is listed twice and a proof of the other listing was accepted, so the desk does not offer this one": "Il problema compare due volte e una dimostrazione dell’altra voce è stata accettata, quindi il desk non propone questa"
+ "The same problem is listed twice and a proof of the other listing was accepted, so the desk does not offer this one": "Il problema compare due volte e una dimostrazione dell’altra voce è stata accettata, quindi il desk non propone questa",
+ "A corrected statement is not set up right": "Un enunciato corretto non è impostato bene",
+ "The first line must be -- corrects: and the name of the statement it corrects.": "La prima riga deve essere -- corrects: seguito dal nome dell'enunciato che corregge.",
+ "This problem is listed twice, so only a maintainer corrects its statement.": "Questo problema compare due volte, quindi solo un manutentore ne corregge l'enunciato.",
+ "Open a GitHub issue that says what to correct.": "Apri una issue su GitHub che dica cosa correggere.",
+ "The statement it corrects is not merged.": "L'enunciato che corregge non è integrato.",
+ "Name a merged statement, then send it again.": "Indica un enunciato già integrato, poi invia di nuovo.",
+ "Its number must be one more than the highest correction so far.": "Il suo numero deve essere uno in più della correzione più alta finora.",
+ "Rename the file as the message says, then send it again.": "Rinomina il file come indica il messaggio, poi invia di nuovo.",
+ "Only the first line may be a -- corrects: line.": "Solo la prima riga può essere una riga -- corrects:.",
+ "Remove the other header lines, then send it again.": "Togli le altre righe di intestazione, poi invia di nuovo."
 }
