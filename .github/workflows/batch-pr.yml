@@ -1197,6 +1197,8 @@ jobs:
           # (tools/site_batch_remote.sh r_tail_end; 0: off); SITE_CLAIM_TAIL_RETRY: seconds before they are tried again (600)
           SITE_CLAIM_TAIL_MAX: ${{ vars.SITE_CLAIM_TAIL_MAX || '0' }}
           SITE_CLAIM_TAIL_RETRY: ${{ vars.SITE_CLAIM_TAIL_RETRY || '600' }}
+          # 1: the tail also counts files whose prerequisite this claim landed, before their round is sent (r_tail_end early)
+          SITE_CLAIM_TAIL_EARLY: ${{ vars.SITE_CLAIM_TAIL_EARLY || '0' }}
           # the lanes it applies to ("2", "site-2,site-4" or "1 2"; empty: every run, the loop's shards too), and this run's lane
           SITE_CLAIM_TAIL_LANES: ${{ vars.SITE_CLAIM_TAIL_LANES || '' }}
           SITE_CLAIM_TAIL_LANE: ${{ inputs.lane || '' }}

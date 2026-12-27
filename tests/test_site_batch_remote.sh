@@ -476,6 +476,27 @@ for v in "SITE_CLAIM_TAIL_MAX=0" "SITE_CLAIM_TAIL_MAX=x" "SITE_CLAIM_TAIL_MAX=99
   [[ $(reported 179) == landed* ]] || fail "6g $v: the ladder did not land whole: $(reported 179)"
   ! grep -q "the claim's tail" "$fx/err" || fail "6g $v: ended early"
 done
+# (SITE_CLAIM_TAIL_EARLY=1: once the statement's wave landed, the reduction, sendable now, and the proof go back before
+# another round is sent: the reduction retried after 60 s (its prerequisite on main), the proof after the retry;
+# neither sent. Without it, or with a max below the two files left: the reduction is sent as before)
+setup
+printf '%s\n' "177/sJ statements/c10.lean alice s-c10" "178/sJ reductions/c10.R1.lean alice r-c10" "179/sJ proofs/c10.R1.H1.lean alice p-c10" | claim
+SITE_CLAIM_TAIL_EARLY=1 SITE_CLAIM_TAIL_MAX=2 SITE_CLAIM_TAIL_RETRY=600 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=3600 SITE_WAVE_MIN_SECONDS=3600 SITE_DEPWAIT_MIN_SECONDS=5 run || fail "6g early: $(tail -5 "$fx/err")"
+[[ $(reported 177) == landed* ]] || fail "6g early: the statement: $(reported 177)"
+[[ $(reported 178) == "defer the claim ended after its landing (SITE_CLAIM_TAIL_EARLY)"* ]] || fail "6g early: the reduction: $(reported 178)"
+[[ $(reported 179) == "defer the claim ended early (SITE_CLAIM_TAIL_MAX)"* ]] || fail "6g early: the proof: $(reported 179)"
+grep -q "the claim's tail: 2 files left (1 of them sendable now" "$fx/err" || fail "6g early: no tail line: $(grep -i tail "$fx/err" | head -3)"
+! grep -qE "c10.R1(.H1)?.lean" "$MOCK_LF/posts.log" 2>/dev/null || fail "6g early: the reduction or the proof was sent"
+ra=$(jq -r 'select(.seq == 178) | .retryAt // empty' "$MOCK_SITE/reports.log" | tail -1); ra=$(date -u -d "$ra" +%s 2>/dev/null || echo 0)
+(( ra - $(date +%s) <= 70 )) || fail "6g early: the reduction's retryAt $(( ra - $(date +%s) )) s from now (want 60)"
+for v in "SITE_CLAIM_TAIL_EARLY=0 SITE_CLAIM_TAIL_MAX=2" "SITE_CLAIM_TAIL_EARLY=1 SITE_CLAIM_TAIL_MAX=1"; do
+  setup
+  printf '%s\n' "177/sJ statements/c10.lean alice s-c10" "178/sJ reductions/c10.R1.lean alice r-c10" "179/sJ proofs/c10.R1.H1.lean alice p-c10" | claim
+  read -r -a ev <<< "$v"
+  env "${ev[@]}" SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=3600 SITE_WAVE_MIN_SECONDS=3600 SITE_DEPWAIT_MIN_SECONDS=5 bash -c 'RC=0; WS="$1/ws" BC="$1/bc" LANES=2 bash "$1/repo/tools/site_batch.sh" > "$1/out" 2> "$1/err" || RC=$?; exit $(( RC == 6 ? 0 : RC ))' _ "$fx" || fail "6g $v: $(tail -5 "$fx/err")"
+  [[ $(reported 178) == landed* ]] || fail "6g $v: the reduction was not sent and landed: $(reported 178)"
+  ! grep -q "SITE_CLAIM_TAIL_EARLY), those files go back" "$fx/err" || fail "6g $v: ended before the reduction's round"
+done
 # (no file goes back for ever: the proof was in two claims before this one; the claim checks it to the end, and says so)
 setup
 printf '%s\n' "177/sJ statements/c10.lean alice s-c10" "178/sJ reductions/c10.R1.lean alice r-c10" "179/sJ proofs/c10.R1.H1.lean alice p-c10" | claim
