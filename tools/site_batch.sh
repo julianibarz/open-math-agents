@@ -4318,7 +4318,7 @@ fi
 # early return skipped it): pushes whose answers were lost looked for on main, the keeps of files refused alone, and
 # every accepted file not pushed back to the queue, keeping its place. Run again, it changes nothing
 land_finish() {
-  (( LR_REJ == 0 )) || log "already-proved recheck at the push: $LR_REJ files of this claim refused on the main they were pushed onto"
+  (( ${LR_REJ:-0} == 0 )) || log "already-proved recheck at the push: ${LR_REJ:-0} files of this claim refused on the main they were pushed onto"
   (( has_accepted )) || return 0
   # the last pushes may have landed with their answers lost, and no fetch since: main once more
   if (( ${#TRIED_C[@]} )) && lu_fetch 2>/dev/null; then

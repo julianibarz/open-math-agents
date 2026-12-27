@@ -31,8 +31,11 @@ batch = (root / 'tools/site_batch.sh').read_text()
 start = batch.index('    # (.github/publisher-lanes on main, read again before every push')
 end = batch.index('    # only what this claim still holds may land', start)
 (out / 'route.sh').write_text('for turn in 1; do\n' + batch[start:end] + '\ndone\n')
-for name in ['lane_stopped', 'land_finish', 'keep_place', 'reserve_landed']:
+for name in ['lane_stopped', 'land_finish', 'keep_place', 'reserve_landed', 'land_recheck_on', 'land_recheck', 'lr_failed']:
     (out / (name + '.sh')).write_text(re.search(r'^' + name + r'\(\) \{.*?^}', batch, re.M | re.S)[0] + '\n')
+# (the already-proved recheck's switch blob and counters, as the script sets them before its functions: off here, no
+# .github/site-land-recheck on this main)
+(out / 'recheck.sh').write_text(re.search(r'^LAND_RECHECK_ON=[0-9a-f]{40}$', batch, re.M)[0] + '\n' + re.search(r'^LR_FAILS=0; LR_REJ=0; LR_WHY=""$', batch, re.M)[0] + '\n')
 start = batch.index('    rt=0; retip || rt=$?')
 end = batch.index('    if lu_over; then   # (cut at the time kept:', start)
 push = batch[start:end]
@@ -207,7 +210,7 @@ landing() (
   worker_control "$ON" "$ON"; SITE_GATE_DIRECT=1 worker
   [[ $(cat "$fx/pre.result") == '0 time' ]] || return 1
   source "$here/tools/batch_lib.sh"
-  for fn in lane_stopped land_finish keep_place reserve_landed; do source "$fx/$fn.sh"; done
+  for fn in lane_stopped land_finish keep_place reserve_landed land_recheck_on land_recheck lr_failed recheck; do source "$fx/$fn.sh"; done
   WS=$fx/origin; ROOT=$WS; BC=$fx/landing; G=(git -C "$WS"); auth=()
   mkdir -p "$BC"; : > "$fx/push.calls"
   LIVE=$(git -C "$WS" rev-parse HEAD)
