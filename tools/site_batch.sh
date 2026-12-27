@@ -123,13 +123,12 @@ token() {  # [$1: seconds at most, 30]
 }
 [[ $SPLIT == work ]] || token > /dev/null || die "no OIDC token: the site would refuse the job"
 # A fresh token for every call: GitHub's tokens last minutes, and a claim's checks can take an hour.
-# lane_listed <list> <lane>: 0 when the list (numbers or names, commas or blanks: "2", "site-2,site-4", "1 2") names
-# this run's lane ("site-N", the workflow's inputs.lane), or is "all"; empty, any other lane, or none: 1 (an empty list
-# is no run, so the variable alone never turns it on everywhere, review r1)
+# lane_listed <list> <lane>: 0 when the list names exactly one lane ("2" or "site-2") and it is this run's ("site-N",
+# the workflow's inputs.lane); empty, more than one, any other lane, or none: 1 (one big claim at a time at most, so the
+# site's isolate holds one, review r2 P1; an empty list is no run, review r1)
 lane_listed() {
   local l me=$2; local -a ls=(); read -ra ls <<< "${1//,/ }"
-  (( ${#ls[@]} )) || return 1
-  [[ ${#ls[@]} == 1 && ${ls[0]} == all ]] && return 0
+  (( ${#ls[@]} == 1 )) || return 1
   [[ $me =~ ^site-([0-9]{1,2})$ ]] || return 1; me=${BASH_REMATCH[1]}
   for l in "${ls[@]}"; do l=${l#site-}; [[ $l =~ ^[0-9]{1,2}$ ]] && (( 10#$l == 10#$me )) && return 0; done
   return 1
@@ -2149,13 +2148,13 @@ claim_req() {  # $1: the claim's bytes to ask (maxBytes), 0: none (the site's de
    + (if $mb > 0 then {maxBytes: $mb} else {} end)'
 }
 # SITE_CLAIM_MAX_BYTES (27 Dec; variable; unset, 0 or 8,000,000 and under: not asked, the site's 8 MB as before): the
-# claim's bytes asked of the site, at most 16,000,000 (lib/submitstore.ts claimMaxBytes; 26 Dec: every lane claim
+# claim's bytes asked of the site, at most 12,000,000 (lib/submitstore.ts claimMaxBytes; 26 Dec: every lane claim
 # checked stopped at 8.00 MB with 57 to 174 files), on the runs SITE_CLAIM_BYTES_LANES names (lane_listed), never in a
 # split claim. Asked once (QA_TRIES=1): a failure (the answer lost, the site out of memory) gives back what that claim
 # took (claim_giveback) and claims again with a fresh id at the site's default, so nothing stays leased for nothing
 CB=${SITE_CLAIM_MAX_BYTES:-0}
 if [[ -z $SPLIT && $CB =~ ^[0-9]{1,9}$ ]] && (( 10#$CB > 8000000 )) && lane_listed "${SITE_CLAIM_BYTES_LANES:-}" "${SITE_CLAIM_BYTES_LANE:-}"; then
-  CB=$(( 10#$CB > 16000000 ? 16000000 : 10#$CB ))
+  CB=$(( 10#$CB > 12000000 ? 12000000 : 10#$CB ))
 else CB=0; fi
 if (( CB )) && ans=$(QA_TRIES=1 QA_MARK="$BC/claim.retried" queue_api "$(claim_req "$CB")"); then
   log "claim $CLAIM: up to $CB bytes asked (SITE_CLAIM_MAX_BYTES)$(jq -r 'if (.maxBytes | type) == "number" then "" else ": the site does not know it (an older site), its default applies" end' <<< "$ans" 2> /dev/null)"

@@ -323,9 +323,11 @@ export const KEEP_MAX_HOURS = 96;
  * A claim's bytes, asked by the job (the queue's claim, maxBytes; the lanes' SITE_CLAIM_MAX_BYTES, tools/site_batch.sh):
  * more than the default and at most CLAIM_MAX_BYTES_CEIL is taken as asked, anything else is the default (as before).
  * 26 Dec: all six lane claims checked stopped at 8.00 MB with 57 to 174 files, the claimable files ~25 KB each. The
- * answer carries the files' bodies, so a larger claim is a larger answer in the isolate's 128 MB: one lane first.
+ * answer carries the files' bodies, so a larger claim is a larger answer in the isolate's 128 MB: one lane only (the job
+ * names exactly one, tools/site_batch.sh lane_listed), and at most 12 MB (review r2 P1: Lean text with symbols is held
+ * two bytes a character; tests/submit.test.mjs CLAIM_BYTES_MEMORY measures it).
  */
-export const CLAIM_MAX_BYTES_CEIL = 16_000_000;
+export const CLAIM_MAX_BYTES_CEIL = 12_000_000;
 export const claimMaxBytes = (v: unknown, dflt: number): number =>
   typeof v === "number" && Number.isSafeInteger(v) && v > dflt && v <= CLAIM_MAX_BYTES_CEIL ? v : dflt;
 export type ClaimStop = { why: "files" | "bytes" | "no-progress" | "rounds" | "alone" | "empty"; files: number; n: number; bytes: number; maxBytes: number; rounds: number };

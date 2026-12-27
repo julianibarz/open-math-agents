@@ -223,7 +223,7 @@ class H(BaseHTTPRequestHandler):
             mb = b.get("maxBytes")
             if isinstance(mb, int) and mb > 8000000 and os.path.exists(os.path.join(D, "bigfail")):
                 os.remove(os.path.join(D, "bigfail")); return self.send(500, {"error": "mock_out_of_memory"})
-            if isinstance(mb, int) and 8000000 < mb <= 16000000: nl["maxBytes"] = mb
+            if isinstance(mb, int) and 8000000 < mb <= 12000000: nl["maxBytes"] = mb
             if files: nl["stop"] = {"why": "bytes", "files": len(files), "n": int(b.get("n") or 1), "bytes": sum(len(x.get("content", "")) for x in files),
                                     "maxBytes": nl.get("maxBytes", 8000000), "rounds": 2}
             return self.send(200, {"live": True, "claim": b.get("claim"), "files": files, **nl})

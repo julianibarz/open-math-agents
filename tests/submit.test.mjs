@@ -4067,10 +4067,10 @@ test("a failed first selection can retry the same claim id; a completed id canno
 });
 test("the queue: a claim's bytes as asked (claimMaxBytes), and why each claim stopped (onStop)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   // claimMaxBytes: only more than the default and at most the ceiling; anything else the default
-  for (const [v, want] of [[undefined, 8e6], [null, 8e6], ["16000000", 8e6], [7e6, 8e6], [8e6, 8e6], [8e6 + 1, 8e6 + 1], [16e6, 16e6], [16e6 + 1, 8e6], [12.5e6 + 0.5, 8e6], [-1, 8e6], [Infinity, 8e6], [NaN, 8e6]]) {
+  for (const [v, want] of [[undefined, 8e6], [null, 8e6], ["16000000", 8e6], [7e6, 8e6], [8e6, 8e6], [8e6 + 1, 8e6 + 1], [12e6, 12e6], [12e6 + 1, 8e6], [16e6, 8e6], [10.5e6 + 0.5, 8e6], [-1, 8e6], [Infinity, 8e6], [NaN, 8e6]]) {
     assert.equal(claimMaxBytes(v, 8e6), want, String(v));
   }
-  assert.equal(CLAIM_MAX_BYTES_CEIL, 16e6);
+  assert.equal(CLAIM_MAX_BYTES_CEIL, 12e6);
   assert.deepEqual([claimStopWhy(0, 200, 0, 8e6, false, true), claimStopWhy(5, 200, 1, 8e6, true, false), claimStopWhy(200, 200, 1, 8e6, false, true),
     claimStopWhy(150, 200, 7.9e6, 8e6, false, true), claimStopWhy(150, 200, 3e6, 8e6, false, true), claimStopWhy(150, 200, 3e6, 8e6, false, false)],
   ["empty", "alone", "files", "bytes", "no-progress", "rounds"]);
@@ -4098,16 +4098,17 @@ test("the queue: a claim's bytes as asked (claimMaxBytes), and why each claim st
   assert.deepEqual(again, []);
   db.close();
 });
-// CLAIM_BYTES_MEMORY=1 (not in CI: about 100 MB of bodies): what six 16 MB claims at once cost in this process's heap, the
+// CLAIM_BYTES_MEMORY=1 (not in CI: about 100 MB of bodies; CLAIM_BYTES_UNICODE=1: ASCII bodies with one math symbol each,
+// so V8 holds each two bytes a character, Lean text's worst case: twice its UTF-8 bytes): what one, two and six 12 MB claims at once cost in this process's heap, the
 // store's rows and the answers' JSON together, against one 8 MB claim (a Worker's isolate has 128 MB in all; this is
 // Node's heap, a guide, not the isolate's own count)
-test("the queue: six 16 MB claims at once, the heap they take (CLAIM_BYTES_MEMORY=1)", { skip: (!sqlite && "node:sqlite unavailable") || (process.env.CLAIM_BYTES_MEMORY !== "1" && "CLAIM_BYTES_MEMORY unset") }, async () => {
+test("the queue: 12 MB claims at once, the heap they take (CLAIM_BYTES_MEMORY=1)", { skip: (!sqlite && "node:sqlite unavailable") || (process.env.CLAIM_BYTES_MEMORY !== "1" && "CLAIM_BYTES_MEMORY unset") }, async () => {
   const t0 = new Date(), db = new sqlite.DatabaseSync(":memory:"), s = new D1SubmitStore(d1(db));
   const keys = [["alice", ED], ["bob", OTHER]];
   // 100 KB files, 8 a submission (26 Dec: the claims that stopped at 8 MB held 57 to 174 files, ~46 to 140 KB each; at
   // ~25 KB, the claimable files' mean, 200 files are 5 MB and the bytes never bind): 6 x 16 MB = 96 MB, 140 submissions
   for (let i = 0; i < 70; i++) for (const [h, k] of keys) {
-    const files = Object.fromEntries(Array.from({ length: 8 }, (_, j) => [`proofs/${h}-m${i}-${j}.lean`, `${h} ${i} ${j} `.padEnd(100_000, "x")]));
+    const files = Object.fromEntries(Array.from({ length: 8 }, (_, j) => [`proofs/${h}-m${i}-${j}.lean`, (process.env.CLAIM_BYTES_UNICODE === "1" ? `\u2200 ${h} ${i} ${j} ` : `${h} ${i} ${j} `).padEnd(process.env.CLAIM_BYTES_UNICODE === "1" ? 99_998 : 100_000, "x")]));
     // (a submission each 20 minutes back from now: within the door's hourly and daily limits)
     const at = new Date(t0.getTime() - (70 - i) * 1_200_000);
     const r = await acceptSubmission(s, lookup, await body(h, files, k.key, { time: at.toISOString().replace(/\.\d+Z$/, "Z") }), at, { live: true });
@@ -4120,12 +4121,13 @@ test("the queue: six 16 MB claims at once, the heap they take (CLAIM_BYTES_MEMOR
     return { out, mb: Math.round((peak - before) / 1e5) / 10 };
   };
   const one = await heap(async () => JSON.stringify({ files: await s.claim(200, 8e6, "claimmem0001", 3600, t0, FAR) }));
-  const single = await heap(async () => JSON.stringify({ files: await s.claim(200, 16e6, "claimmem0002", 3600, t0, FAR) }));
-  const six = await heap(async () => (await Promise.all(Array.from({ length: 6 }, (_, i) => s.claim(200, 16e6, `claimmem1${i}00`, 3600, t0, FAR)
+  const single = await heap(async () => JSON.stringify({ files: await s.claim(200, 12e6, "claimmem0002", 3600, t0, FAR) }));
+  const many = (k, tag) => heap(async () => (await Promise.all(Array.from({ length: k }, (_, i) => s.claim(200, 12e6, `claimmem${tag}${i}00`, 3600, t0, FAR)
     .then((files) => JSON.stringify({ files }))))));
+  const two = await many(2, "2"), six = await many(6, "6");
   const sizes = six.out.map((j) => j.length);
-  console.log(`claim memory: one 8 MB claim's answer ${one.out.length} bytes, heap +${one.mb} MB; one 16 MB claim's ${single.out.length} bytes, heap +${single.mb} MB; six 16 MB claims at once, answers ${sizes.join(", ")} bytes, heap +${six.mb} MB`);
-  assert.ok(sizes.every((n) => n <= 16e6 * 1.2), String(sizes));
+  console.log(`claim memory${process.env.CLAIM_BYTES_UNICODE === "1" ? " (symbols)" : ""}: one 8 MB claim's answer ${one.out.length} chars, heap +${one.mb} MB; one 12 MB claim's ${single.out.length} chars, heap +${single.mb} MB; two 12 MB claims at once, heap +${two.mb} MB; six, answers ${sizes.join(", ")} chars, heap +${six.mb} MB`);
+  assert.ok(sizes.every((n) => n <= 12e6 * 1.2), String(sizes));
   db.close();
 });
 test("the queue: large files take at most their share of a claim's bytes while others wait (app/api/queue/route.ts LARGE)", { skip: !sqlite && "node:sqlite unavailable" }, async () => {

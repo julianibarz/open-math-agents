@@ -443,12 +443,12 @@ fi
 # official verdict) in the phase flow, a proof with its statement in the claim is checked here only.
 if want 6h; then
 # (6h) SITE_CLAIM_MAX_BYTES (27 Dec: every lane claim checked stopped at the site's 8 MB with 57 to 174 files): on a lane
-# SITE_CLAIM_BYTES_LANES names, the claim asks maxBytes (at most 16,000,000) and logs why the site's claim stopped; on
+# SITE_CLAIM_BYTES_LANES names, the claim asks maxBytes (at most 12,000,000) and logs why the site's claim stopped; on
 # another lane, or unset, nothing is asked. A claim that asked it and failed (the site out of memory after taking its
 # files) is asked once only, given back whole (each receipt deferred, keeping its place, retried at once), and claimed
 # again with a fresh id at the site's default; nothing stays leased
 asked() { jq -r 'select(.action == "claim") | (.maxBytes // 0)' "$MOCK_SITE/requests.log" 2>/dev/null | tr '\n' ' '; }
-for v in "SITE_CLAIM_BYTES_LANES=2 SITE_CLAIM_BYTES_LANE=site-2|16000000" "SITE_CLAIM_BYTES_LANES=site-1,site-3 SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES= SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES=all SITE_CLAIM_BYTES_LANE=|16000000" "SITE_CLAIM_BYTES_LANES=, SITE_CLAIM_BYTES_LANE=site-2|0"; do
+for v in "SITE_CLAIM_BYTES_LANES=2 SITE_CLAIM_BYTES_LANE=site-2|12000000" "SITE_CLAIM_BYTES_LANES=site-1,site-3 SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES= SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES=all SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES=site-2,site-3 SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES=, SITE_CLAIM_BYTES_LANE=site-2|0"; do
   setup
   printf '%s\n' "190/sL statements/c12.lean alice s-c12" | claim
   read -r -a ev <<< "${v%|*}"
@@ -461,12 +461,12 @@ done
 setup
 printf '%s\n' "190/sL statements/c12.lean alice s-c12" "191/sL proofs/c12.lean alice p-c12" | claim
 mkdir -p "$MOCK_SITE/claimq"; cp "$MOCK_SITE/claim.json" "$MOCK_SITE/claimq/1.json"; mv "$MOCK_SITE/claim.json" "$MOCK_SITE/claimq/2.json"; : > "$MOCK_SITE/bigfail"
-SITE_CLAIM_BYTES_LANES=all SITE_CLAIM_MAX_BYTES=16000000 SITE_REMOTE_ACCEPT=land run || fail "6h fail: $(tail -5 "$fx/err")"
-[[ $(asked) == "16000000 0 " ]] || fail "6h fail: claims asked '$(asked)' (want one of 16 MB, then the default)"
+SITE_CLAIM_BYTES_LANES=2 SITE_CLAIM_BYTES_LANE=site-2 SITE_CLAIM_MAX_BYTES=12000000 SITE_REMOTE_ACCEPT=land run || fail "6h fail: $(tail -5 "$fx/err")"
+[[ $(asked) == "12000000 0 " ]] || fail "6h fail: claims asked '$(asked)' (want one of 12 MB, then the default)"
 c1=$(jq -r 'select(.action == "claim") | .claim' "$MOCK_SITE/requests.log" | head -1); c2=$(jq -r 'select(.action == "claim") | .claim' "$MOCK_SITE/requests.log" | sed -n 2p)
 [[ -n $c1 && -n $c2 && $c1 != "$c2" ]] || fail "6h fail: the second claim reused the id ($c1 / $c2)"
 for s in 190 191; do
-  [[ $(jq -r --arg c "$c1" --argjson s "$s" 'select(.claim == $c and .seq == $s) | .outcome + " " + .reason' "$MOCK_SITE/reports.log" | head -1) == "defer the claim's answer of up to 16000000 bytes was lost"* ]] ||
+  [[ $(jq -r --arg c "$c1" --argjson s "$s" 'select(.claim == $c and .seq == $s) | .outcome + " " + .reason' "$MOCK_SITE/reports.log" | head -1) == "defer the claim's answer of up to 12000000 bytes was lost"* ]] ||
     fail "6h fail: receipt $s not given back by $c1: $(jq -c --argjson s "$s" 'select(.seq == $s)' "$MOCK_SITE/reports.log")"
 done
 [[ $(reported 190) == landed* && $(reported 191) == landed* ]] || fail "6h fail: the second claim did not land them: $(reported 190) / $(reported 191)"
@@ -481,11 +481,11 @@ lt=$(mktemp -d); sed -n '/^lease_this() {/,/^}/p' "$fx/repo/tools/site_batch.sh"
   lease_this '{"action":"renew","claim":"c2"}' || exit 13
   : > "$BC/claim.switch"; lease_this '{"action":"renew","claim":"c2"}' && exit 14
   exit 0 ) || fail "6h lease_this: case $?"
-# lane_listed: empty or blanks only is no run; "all" is every run
+# lane_listed: exactly one lane, this run's; empty, blanks only, "all" or two lanes: no run
 sed -n '/^lane_listed() {/,/^}/p' "$fx/repo/tools/site_batch.sh" > "$lt/l.sh"
 ( source "$lt/l.sh"
-  lane_listed "" site-2 && exit 21; lane_listed " , " site-2 && exit 22; lane_listed all "" || exit 23
-  lane_listed "1 2" site-2 || exit 24; lane_listed site-3 site-2 && exit 25; lane_listed "all,2" site-3 && exit 26
+  lane_listed "" site-2 && exit 21; lane_listed " , " site-2 && exit 22; lane_listed all site-2 && exit 23
+  lane_listed "1 2" site-2 && exit 24; lane_listed site-3 site-2 && exit 25; lane_listed " site-2 ," site-2 || exit 26; lane_listed 2 "" && exit 27
   exit 0 ) || fail "6h lane_listed: case $?"
 rm -rf "$lt"
 fi
