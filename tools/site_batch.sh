@@ -2282,6 +2282,8 @@ START=$("${G[@]}" rev-parse ${BATCH_MAIN_REF:-refs/batch/main})
 results() {  # the report: landed / defer / rejected / fault for every file (not reported in a wave already); $1 "wave":
   # only the files landed or rejected so far
   local i out=""
+  # (SITE_CLAIM_TAIL_MAX: the files the claim gave back early follow a prerequisite that did not land, r_tail_follow)
+  [[ -n ${1:-} ]] || ! declare -F r_tail_follow > /dev/null || r_tail_follow
   for (( i = 0; i < N; i++ )); do
     [[ -z ${REPORTED[$i]:-} ]] || continue
     if [[ ${1:-} == wave ]]; then

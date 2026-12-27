@@ -454,6 +454,20 @@ for v in "SITE_CLAIM_TAIL_MAX=2" "SITE_CLAIM_TAIL_MAX=1"; do
   [[ $(reported 179) == "defer the claim ended early (SITE_CLAIM_TAIL_MAX)"* ]] || fail "6g $v: the proof: $(reported 179)"
   grep -q "the claim's tail: 1 files wait only for a prerequisite of this claim to land" "$fx/err" || fail "6g $v: no tail line: $(grep -i tail "$fx/err" | head -3)"
   ! grep -q "c10.R1.H1" "$MOCK_LF/posts.log" 2>/dev/null || fail "6g $v: the proof was sent"
+  ra=$(jq -r 'select(.seq == 179) | .retryAt // empty' "$MOCK_SITE/reports.log" | tail -1); ra=$(date -u -d "$ra" +%s 2>/dev/null || echo 0)
+  (( ra - $(date +%s) >= 30 && ra - $(date +%s) <= 130 )) || fail "6g $v: retryAt $(( ra - $(date +%s) )) s from now (want SITE_CLAIM_TAIL_RETRY, 120)"
+done
+# (a file held by one claim before this one still goes back early: the limit is two)
+setup
+printf '%s\n' "177/sJ statements/c10.lean alice s-c10" "178/sJ reductions/c10.R1.lean alice r-c10" "179/sJ proofs/c10.R1.H1.lean alice p-c10" | claim
+jq 'map(if .seq == 179 then . + {claims: ["c-old-1"]} else . end)' "$MOCK_SITE/claim.json" > "$fx/cj" && mv "$fx/cj" "$MOCK_SITE/claim.json"
+SITE_CLAIM_TAIL_MAX=2 SITE_REMOTE_ACCEPT=land BATCH_WAVE_SECONDS=3600 SITE_WAVE_MIN_SECONDS=3600 SITE_DEPWAIT_MIN_SECONDS=5 run || fail "6g one before: $(tail -5 "$fx/err")"
+[[ $(reported 179) == "defer the claim ended early"* ]] || fail "6g one before: $(reported 179)"
+# (the lane selector alone, r_tail_lane: commas or blanks, names or numbers; "2" is not site-12; junk and no lane: off)
+eval "$(sed -n '/^r_tail_lane() {/,/^}/p' "$here/tools/site_batch_remote.sh")"
+for c in "2|site-2|0" "site-4,site-2|site-2|0" "1 2|site-2|0" "1 2|site-12|1" "2|site-12|1" "0 2|site-0|0" "site-1 site-2|site-2|0" "x,y|site-2|1" "2|2|1" "2||1" "|site-5|0" " , |site-5|0"; do
+  IFS='|' read -r w l want <<< "$c"; SITE_CLAIM_TAIL_LANES=$w SITE_CLAIM_TAIL_LANE=$l r_tail_lane; got=$?
+  (( got == want )) || fail "6g r_tail_lane: lanes '$w', lane '$l': $got (want $want)"
 done
 for v in "SITE_CLAIM_TAIL_MAX=0" "SITE_CLAIM_TAIL_MAX=x" "SITE_CLAIM_TAIL_MAX=99999" "SITE_CLAIM_TAIL_UNSET=1"; do
   setup

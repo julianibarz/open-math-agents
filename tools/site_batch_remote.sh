@@ -286,24 +286,41 @@ r_checked_early() {
 # that limit is logged once a claim. A file whose check has passed never goes back: only files
 # with no verdict and nothing sent are given back, the accepted ones land. 0: end it (R_TAILN, the files given back);
 # 1: go on
-# SITE_CLAIM_TAIL_LANES: the lanes it applies to, comma-separated numbers or names ("2", "site-2,site-4"); unset or
-# empty: every lane. SITE_CLAIM_TAIL_LANE is this lane's name (the workflow's inputs.lane, "site-2"); not a lane, or not
-# listed: off. 0: on for this lane
+# SITE_CLAIM_TAIL_LANES: the lanes it applies to, numbers or names separated by commas or spaces ("2", "site-2,site-4",
+# "1 2"); unset or empty (blanks and commas only): every run that reaches the checks, the loop's shards too. Not empty:
+# only the run whose SITE_CLAIM_TAIL_LANE (the workflow's inputs.lane) is "site-N" with N listed; any other: off.
+# 0: on for this run
 r_tail_lane() {
   local want=${SITE_CLAIM_TAIL_LANES:-} me=${SITE_CLAIM_TAIL_LANE:-} l
-  want=${want//[[:space:]]/}; [[ -n $want ]] || return 0
-  me=${me#site-}; [[ $me =~ ^[0-9]{1,2}$ ]] || return 1
-  local -a ls=(); IFS=, read -ra ls <<< "$want"
+  local -a ls=(); read -ra ls <<< "${want//,/ }"
+  (( ${#ls[@]} )) || return 0
+  [[ $me =~ ^site-([0-9]{1,2})$ ]] || return 1; me=${BASH_REMATCH[1]}
   for l in "${ls[@]}"; do l=${l#site-}; [[ $l =~ ^[0-9]{1,2}$ ]] && (( 10#$l == 10#$me )) && return 0; done
   return 1
 }
-R_TAILN=0 R_TAILLIM_LOGGED=0
+R_TAILN=0 R_TAILLIM_LOGGED=0 R_TAILIDX=()
+# r_tail_follow (the claim's final report, results): a file given back by r_tail_end whose prerequisite did not land
+# after all (deferred, refused or rejected at the landing) is not tried before it: its retry is the prerequisite's own
+# (its deferral's), else 2 h, and its reason says so (review r1 P2: else it came back first and failed for want of it)
+r_tail_follow() {
+  local i pre j t
+  for i in "${R_TAILIDX[@]}"; do
+    [[ ${VERDICT[$i]} == defer && -z ${LANDED_AT[$i]:-} ]] || continue
+    pre=$(prerequisite_of "${PATHS[$i]}") || continue
+    j=$(index_of "$pre") || continue
+    [[ -z ${LANDED_AT[$j]:-} ]] || continue
+    t=$(( $(date +%s) + 7200 )); [[ ${VERDICT[$j]} == defer && ${RETRY[$j]:-} =~ ^[0-9]+$ ]] && t=${RETRY[$j]}
+    (( t > ${RETRY[$i]:-0} )) && RETRY[$i]=$t
+    REASON[$i]="the claim ended early (SITE_CLAIM_TAIL_MAX), and its prerequisite $pre did not land: tried again after it"
+  done
+}
 r_tail_end() {
   local max=${SITE_CLAIM_TAIL_MAX:-0} k pre j u=0 landed=0 lim=0 nc c
   [[ $max =~ ^[0-9]{1,4}$ ]] && (( 10#$max > 0 )) || return 1
   r_tail_lane || return 1
   [[ $r_acc == land && -z ${SPLIT:-} ]] || return 1
-  for (( k = 0; k < N; k++ )); do [[ -n ${LANDED_AT[$k]:-} ]] && { landed=1; break; }; done
+  # (a push of this claim's own: not a receipt found "landed earlier" by another claim, which sets LANDED_AT too)
+  (( ${any_landed:-0} )) && landed=1
   (( landed )) || return 1
   for (( k = 0; k < N; k++ )); do
     [[ -z ${LOCAL[$k]:-} ]] || return 1
@@ -1471,9 +1488,10 @@ remote_checks() {
   #                       keeping its place
   for (( ri = 0; ri < N; ri++ )); do
     [[ -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} && -z ${LOCAL[$ri]:-} ]] || continue
-    if [[ $why == tail && -z ${RSTATE[$ri]:-} && -z ${VERDICT[$ri]} ]]; then   # (r_tail_end: nothing in flight, each one waits for a link of this claim)
-      tr=${SITE_CLAIM_TAIL_RETRY:-600}; [[ $tr =~ ^[0-9]{1,5}$ ]] || tr=600
+    if [[ $why == tail && -z ${RSTATE[$ri]:-} ]]; then   # (r_tail_end: nothing in flight, each one waits for a link of this claim)
+      tr=${SITE_CLAIM_TAIL_RETRY:-600}; [[ $tr =~ ^[0-9]{1,5}$ ]] || tr=600; (( 10#$tr >= 60 )) || tr=60
       keep_place "$ri" "the claim ended early (SITE_CLAIM_TAIL_MAX): it waits for a prerequisite this claim lands: tried again" "$(( 10#$tr ))"
+      R_TAILIDX+=("$ri")
     elif [[ ${RSTATE[$ri]:-} == sent ]]; then
       if [[ $r_acc == check && $why != deadline && $why != stop ]]; then r_local "$ri" "no verdict from the checking server within ${r_wait}s"
       elif [[ $why == lost || $why == wait ]]; then infra+=("$ri")
