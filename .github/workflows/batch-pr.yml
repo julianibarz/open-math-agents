@@ -179,7 +179,8 @@ jobs:
       # SITE_NO_LOCAL_LANES (27 Dec; variable; empty: none, as before): the site lanes it names ("1 2 3", "site-1,site-2")
       # run as SITE_NO_LOCAL_LEAN=1 on a GitHub-hosted runner too, so a file to be checked with Lean on a runner never
       # holds them: it goes back with needsLocal and their claims ask noLocal, leaving it to a lane not named. Only when
-      # the checking server is in land mode: otherwise the lane runs as before (a warning, never a stopped lane).
+      # the checking server is in land mode, and never the SITE_AX_LANE lane: otherwise the lane runs as before (a
+      # warning, never a stopped lane). Its work directory is made with sudo, as on any GitHub-hosted runner.
       - name: Lean on this runner (SITE_NO_LOCAL_LEAN)
         id: nolocal
         env:
@@ -193,6 +194,7 @@ jobs:
           CHECKS_HERE: ${{ (inputs.pr || inputs.dry_run) && '1' || '' }}
           NL_LANES: ${{ vars.SITE_NO_LOCAL_LANES || '' }}
           NL_LANE: ${{ inputs.lane || '' }}
+          NL_AX: ${{ vars.SITE_AX_LANE || '' }}
         run: |
           oma=0; [[ ${OMA_NO_LOCAL_CHECKS:-0} == 0 ]] || oma=1   # (the runner's own environment; anything but 0 or unset: on)
           # (the variable as the switches: anything but empty or 0 turns it on, true and yes included; an unknown kind of
@@ -202,7 +204,9 @@ jobs:
           if (( ! var )) && [[ -n $NL_LANES && $NL_LANE =~ ^site-([0-9]{1,2})$ && -z $CHECKS_HERE ]]; then
             me=${BASH_REMATCH[1]}; named=0
             for l in ${NL_LANES//,/ }; do l=${l#site-}; [[ $l =~ ^[0-9]{1,2}$ ]] && (( 10#$l == 10#$me )) && named=1; done
-            if (( named )) && [[ $WAVES == 1 && ( $ACCEPT == land || $oma == 1 ) && $SECOND_TRY != 0 && -n $URL && -n $KEYS ]]; then
+            if (( named )) && [[ -n $NL_AX && $NL_LANE == "$NL_AX" ]]; then
+              echo "::warning title=batch-pr::SITE_NO_LOCAL_LANES names $NL_LANE, the lane of the new checking server (SITE_AX_LANE): not for that lane, it runs as before"
+            elif (( named )) && [[ $WAVES == 1 && ( $ACCEPT == land || $oma == 1 ) && $SECOND_TRY != 0 && -n $URL && -n $KEYS ]]; then
               var=1; echo "SITE_NO_LOCAL_LANES names $NL_LANE: no Lean on this runner for this lane; files to be checked on a runner are left to the other lanes"
             elif (( named )); then
               echo "::warning title=batch-pr::SITE_NO_LOCAL_LANES names $NL_LANE but the checking server is not in land mode (SITE_REMOTE_WAVES=1, SITE_REMOTE_ACCEPT=land, its URL and keys, SITE_SECOND_TRY not 0): the lane runs as before"
@@ -285,8 +289,10 @@ jobs:
         if: ${{ env.OMA_MIRROR_URL != '' }}
         env:
           NOLOCAL: ${{ steps.nolocal.outputs.nolocal }}
+          KIND: ${{ runner.environment }}
         run: |
-          if [[ $NOLOCAL == 1 ]]; then
+          # (no sudo on the rented runners; a GitHub-hosted one, a SITE_NO_LOCAL_LANES lane included, has it and needs it)
+          if [[ $NOLOCAL == 1 && $KIND != github-hosted ]]; then
             mkdir -p /mnt/oma
           else
             sudo mkdir -p /mnt/oma && sudo chown "$(id -u):$(id -g)" /mnt/oma
@@ -772,7 +778,13 @@ jobs:
       - name: Work directory
         env:
           NOLOCAL: ${{ steps.nolocal.outputs.nolocal }}
+          KIND: ${{ runner.environment }}
         run: |
+          # (a GitHub-hosted runner under SITE_NO_LOCAL_LANES: /mnt is root's there, so made with sudo as before; no sandbox)
+          if [[ $NOLOCAL == 1 && $KIND == github-hosted ]]; then
+            sudo mkdir -p /mnt/oma && sudo chown "$(id -u):$(id -g)" /mnt/oma && mkdir -p "$BC" || exit 1
+            echo "SITE_NO_LOCAL_LEAN=1 (SITE_NO_LOCAL_LANES): no sandbox set up (no Lean on this runner)"; exit 0
+          fi
           if [[ $NOLOCAL == 1 ]]; then
             mkdir -p /mnt/oma "$BC" && [[ -w /mnt/oma ]] || { echo "::error title=batch-pr::SITE_NO_LOCAL_LEAN=1: /mnt/oma is not writable by $(id -un) on this runner (no sudo here)"; exit 1; }
             echo "SITE_NO_LOCAL_LEAN=1: no sandbox set up (no Lean on this runner)"; exit 0
