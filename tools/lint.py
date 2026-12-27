@@ -1030,7 +1030,7 @@ elif mp:
         elif (step := STEP_RE.fullmatch(pid)) and (root := re.match(r"(.+?)\.R\d{1,2}\.H[1-4]", pid)[1]) and \
                 root not in PROBLEMS and not is_extra(root) and same_id_hint(root):
             # (a step under a root spelled wrongly: its reduction can never land, so no prerequisite to wait for)
-            errors.append(f"unknown problem {root} of the step {pid}{same_id_hint(root)}")
+            errors.append(f"unknown problem or step id {pid}: its problem {root} is not on the site{same_id_hint(root)}")
         elif step := STEP_RE.fullmatch(pid):
             parent_file = f"reductions/{step[1]}.R{step[2]}.lean"
             if os.path.exists(parent_file):
