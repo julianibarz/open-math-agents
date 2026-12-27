@@ -274,6 +274,34 @@ r_checked_early() {
   r_early=1; ovl_mark "$SITE_CHECKED_FILE"
   log "the lane's overlap: nothing on the checking server, $u files wait only for a prerequisite of this claim to land, $(r_unlanded) accepted to land: its checks are over for the lane (its next claim may start)"
 }
+# r_tail_end: SITE_CLAIM_TAIL_MAX=N (27 Dec; unset or 0: off, as before): end the claim early. Once a wave of this claim
+# has landed, nothing is on the server, and at most N files are left undecided, every one of them only waiting for a
+# prerequisite of this claim to land (a ladder's tail: a round of 2 files each 20-40 min, 26 Dec 20:48-22:44Z: 1 h 35
+# for the last 22 of 174 files, while the lane's next claim, overlap or not, could not land before this one ended),
+# the wait ends: what is accepted lands in the claim's last landing as usual, and those files go back to the queue,
+# keeping their place, tried again after SITE_CLAIM_TAIL_RETRY seconds (600), by when their prerequisite is usually on
+# main, so a later claim sends them in its first wave. Land mode only, never under SITE_SPLIT nor with a file to be
+# checked here. 0: end it (R_TAILN, the files given back); 1: go on
+R_TAILN=0
+r_tail_end() {
+  local max=${SITE_CLAIM_TAIL_MAX:-0} k pre j u=0 landed=0
+  [[ $max =~ ^[0-9]{1,4}$ ]] && (( 10#$max > 0 )) || return 1
+  [[ $r_acc == land && -z ${SPLIT:-} ]] || return 1
+  for (( k = 0; k < N; k++ )); do [[ -n ${LANDED_AT[$k]:-} ]] && { landed=1; break; }; done
+  (( landed )) || return 1
+  for (( k = 0; k < N; k++ )); do
+    [[ -z ${LOCAL[$k]:-} ]] || return 1
+    [[ -z ${VERDICT[$k]} && -z ${WAIT[$k]:-} ]] || continue
+    [[ -z ${RSTATE[$k]:-} ]] || return 1
+    pre=$(prerequisite_of "${PATHS[$k]}") || return 1
+    j=$(index_of "$pre") || return 1
+    [[ $j != "$k" && -z ${LANDED_AT[$j]:-} ]] || return 1
+    [[ ${VERDICT[$j]} == accepted || -z ${VERDICT[$j]} ]] || return 1
+    u=$(( u + 1 ))
+  done
+  (( u >= 1 && u <= 10#$max )) || return 1
+  R_TAILN=$u
+}
 r_inflight() { local k n=0; for (( k = 0; k < N; k++ )); do [[ ${RSTATE[$k]:-} == sent && -z ${VERDICT[$k]} ]] && n=$(( n + 1 )); done; echo "$n"; }
 r_unlanded() { local k n=0; for (( k = 0; k < N; k++ )); do [[ ${VERDICT[$k]} == accepted && -z ${LANDED_AT[$k]:-} ]] && n=$(( n + 1 )); done; echo "$n"; }
 r_back() {  # $1 reason, then indexes: back to the queue, keeping their place, no try used
@@ -1320,7 +1348,7 @@ r_presend() {
 }
 
 remote_checks() {
-  local ri todo start now n unl why="" rs infra=() unsent=() cut=() resv=0 due held sb grp rsb rss syncb=() ovw
+  local ri todo start now n unl why="" rs infra=() unsent=() cut=() resv=0 due held sb grp rsb rss syncb=() ovw tr
   r_presend || return 0
   r_params
   r_round=0; start=$(date +%s); r_silent=0; r_last_wave=$start; r_until=$(( start + r_wait ))
@@ -1376,6 +1404,8 @@ remote_checks() {
     fi
     (( ${#held[@]} )) && rs=3   # (files held for a sync: the wait goes on until they are due)
     n=$(r_inflight); unl=$(r_unlanded); now=$(date +%s)
+    # (SITE_CLAIM_TAIL_MAX: the claim's tail goes back instead of waiting its ladder rounds out, r_tail_end)
+    if (( n == 0 && rs != 3 )) && r_tail_end; then why=tail; log "the claim's tail: $R_TAILN files wait only for a prerequisite of this claim to land, $unl accepted to land: the claim ends early (SITE_CLAIM_TAIL_MAX ${SITE_CLAIM_TAIL_MAX}), those files go back"; break; fi
     # (resv: no wave within 30 s of the wait's end, and none lands past it (land_until): the time kept for the checks
     # here is never spent on pushes; what was accepted lands after those checks)
     # (SITE_SPLIT=work, the rented runner: no wave, nothing lands there; its accepted files go to the land job, result.json)
@@ -1419,7 +1449,10 @@ remote_checks() {
   #                       keeping its place
   for (( ri = 0; ri < N; ri++ )); do
     [[ -z ${VERDICT[$ri]} && -z ${WAIT[$ri]:-} && -z ${LOCAL[$ri]:-} ]] || continue
-    if [[ ${RSTATE[$ri]:-} == sent ]]; then
+    if [[ $why == tail && -z ${RSTATE[$ri]:-} ]]; then   # (r_tail_end: nothing in flight, each one waits for a link of this claim)
+      tr=${SITE_CLAIM_TAIL_RETRY:-600}; [[ $tr =~ ^[0-9]{1,5}$ ]] || tr=600
+      keep_place "$ri" "the claim ended early (SITE_CLAIM_TAIL_MAX): it waits for a prerequisite this claim lands: tried again" "$(( 10#$tr ))"
+    elif [[ ${RSTATE[$ri]:-} == sent ]]; then
       if [[ $r_acc == check && $why != deadline && $why != stop ]]; then r_local "$ri" "no verdict from the checking server within ${r_wait}s"
       elif [[ $why == lost || $why == wait ]]; then infra+=("$ri")
       else keep_place "$ri" "no verdict from the checking server in this run: tried again"; fi

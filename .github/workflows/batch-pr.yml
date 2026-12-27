@@ -1193,6 +1193,10 @@ jobs:
           SITE_HEADS_READ_SECONDS: ${{ vars.SITE_HEADS_READ_SECONDS || '300' }}
           # a proof behind an earlier receipt of its path waits on its own; its submission's other files are claimed (tools/site_batch.sh)
           SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}
+          # a claim's ladder tail of at most this many files goes back once a wave landed, instead of waiting its rounds out
+          # (tools/site_batch_remote.sh r_tail_end; 0: off); SITE_CLAIM_TAIL_RETRY: seconds before they are tried again (600)
+          SITE_CLAIM_TAIL_MAX: ${{ vars.SITE_CLAIM_TAIL_MAX || '0' }}
+          SITE_CLAIM_TAIL_RETRY: ${{ vars.SITE_CLAIM_TAIL_RETRY || '600' }}
           # the already_on_main purge (tools/site_batch.sh --main-sync, shard 0's sweep): rounds per run and its time bound
           # (variables; defaults 60 and 1200 to clear the identical-blob backlog; 5 and 180 were the old defaults)
           SITE_PURGE_ROUNDS: ${{ vars.SITE_PURGE_ROUNDS || '60' }}
@@ -1980,6 +1984,8 @@ jobs:
           LEANFAST_SECRET: ${{ secrets.LEANFAST_SECRET }}
           SITE_REMOTE_WAVES: ${{ vars.SITE_REMOTE_WAVES || '0' }}
           SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}   # (as the batch job's)
+          SITE_CLAIM_TAIL_MAX: ${{ vars.SITE_CLAIM_TAIL_MAX || '0' }}   # (as the batch job's)
+          SITE_CLAIM_TAIL_RETRY: ${{ vars.SITE_CLAIM_TAIL_RETRY || '600' }}
           # the decision store, for the credit this job sends itself (a claim with no work for the checking server, or
           # one whose receipts all landed earlier, is credited here): a landing that carries the sole publisher's
           # Published-by line is the publisher's only by the store's word (tools/batch_lib.sh publisher_landing), and
