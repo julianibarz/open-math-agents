@@ -1194,7 +1194,7 @@ jobs:
           # a proof behind an earlier receipt of its path waits on its own; its submission's other files are claimed (tools/site_batch.sh)
           SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}
           # a claim's bytes asked of the site, over its 8 MB up to 16 MB (tools/site_batch.sh; unset or 0: its default), on
-          # the lanes SITE_CLAIM_BYTES_LANES names ("2", "site-2,site-4" or "1 2"; empty: every run), and this run's lane
+          # the lanes SITE_CLAIM_BYTES_LANES names ("2", "site-2,site-4" or "1 2"; "all": every run; empty: none), and this run's lane
           SITE_CLAIM_MAX_BYTES: ${{ vars.SITE_CLAIM_MAX_BYTES || '0' }}
           SITE_CLAIM_BYTES_LANES: ${{ vars.SITE_CLAIM_BYTES_LANES || '' }}
           SITE_CLAIM_BYTES_LANE: ${{ inputs.lane || '' }}

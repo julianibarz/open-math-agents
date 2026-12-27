@@ -123,14 +123,26 @@ token() {  # [$1: seconds at most, 30]
 }
 [[ $SPLIT == work ]] || token > /dev/null || die "no OIDC token: the site would refuse the job"
 # A fresh token for every call: GitHub's tokens last minutes, and a claim's checks can take an hour.
-# lane_listed <list> <lane>: 0 when the list (numbers or names, commas or blanks: "2", "site-2,site-4", "1 2") is empty,
-# or names this run's lane ("site-N", the workflow's inputs.lane); any other lane, or none: 1
+# lane_listed <list> <lane>: 0 when the list (numbers or names, commas or blanks: "2", "site-2,site-4", "1 2") names
+# this run's lane ("site-N", the workflow's inputs.lane), or is "all"; empty, any other lane, or none: 1 (an empty list
+# is no run, so the variable alone never turns it on everywhere, review r1)
 lane_listed() {
   local l me=$2; local -a ls=(); read -ra ls <<< "${1//,/ }"
-  (( ${#ls[@]} )) || return 0
+  (( ${#ls[@]} )) || return 1
+  [[ ${#ls[@]} == 1 && ${ls[0]} == all ]] && return 0
   [[ $me =~ ^site-([0-9]{1,2})$ ]] || return 1; me=${BASH_REMATCH[1]}
   for l in "${ls[@]}"; do l=${l#site-}; [[ $l =~ ^[0-9]{1,2}$ ]] && (( 10#$l == 10#$me )) && return 0; done
   return 1
+}
+# lease_this <request>: 0 when a renewal's answer speaks for this run's claim: no claim being replaced ($BC/claim.switch,
+# a byte-capped claim whose answer was lost being given back) and, once written, the claim id in $BC/claim.id
+lease_this() {
+  local c id
+  [[ ! -e $BC/claim.switch ]] || return 1
+  [[ -e $BC/claim.id ]] || return 0
+  c=$(jq -r '.claim // empty | strings' <<< "$1" 2> /dev/null) || return 1
+  id=$(head -c 100 "$BC/claim.id" 2> /dev/null) || return 1
+  [[ -n $c && $c == "$id" ]]
 }
 # claim_giveback <claim id> <reason>: a claim whose answer never came: what the site says it holds (its renewal, with
 # detail: each receipt and its stored needsLocal) is reported deferred, keeping its place (no try spent: the site's
@@ -184,7 +196,9 @@ queue_api() {  # $1: a JSON object (the action and its fields); prints the answe
         (( t == 1 )) || [[ -z ${QA_MARK:-} ]] || : > "$QA_MARK" || { log "the claim's retry mark could not be written ($QA_MARK)"; rm -f "$ao"; return 1; }
         # (a renewal that holds files: the lease runs at least LEASE_S from this try's start (lease_until))
         # (one that holds nothing: the lease is gone, hold_until 0 from then on: no report held for an empty claim)
-        if [[ $act == renew ]] && jq -e '.held | length > 0' "$ao" > /dev/null 2>&1; then
+        # (lease_this: only a renewal of this run's claim, never one given back (SITE_CLAIM_MAX_BYTES), review r1 P1)
+        if [[ $act == renew ]] && ! lease_this "$1"; then :
+        elif [[ $act == renew ]] && jq -e '.held | length > 0' "$ao" > /dev/null 2>&1; then
           { echo "$ts" > "$BC/lease.ok.$BASHPID" && mv -f "$BC/lease.ok.$BASHPID" "$BC/lease.ok"; } 2> /dev/null || true
         elif [[ $act == renew ]] && jq -e '.held | length == 0' "$ao" > /dev/null 2>&1; then
           : > "$BC/lease.gone" 2> /dev/null || true
@@ -2057,7 +2071,10 @@ if (( REMOTE )); then
     log "the checking server has room for $room files: claiming up to $claim_n"
   fi
 fi
-rm -f "$BC/renewal.stop" "$BC/remote.batches" "$BC/remote.done" "$BC/remote.pending" "$BC/lease.ok" "$BC/lease.gone"
+rm -f "$BC/renewal.stop" "$BC/remote.batches" "$BC/remote.done" "$BC/remote.pending" "$BC/lease.ok" "$BC/lease.gone" "$BC/claim.switch"
+# (the claim the renewal loops renew: read at each renewal, since a byte-capped claim whose answer was lost is replaced
+# by a fresh one (SITE_CLAIM_MAX_BYTES, review r1 P1); none while $BC/claim.switch is there)
+printf '%s\n' "$CLAIM" > "$BC/claim.id" || die "the claim id could not be written ($BC/claim.id)"
 # (remote: the claim's batches on the checking server still open are cancelled on any exit, die and signals included)
 # (the renewal loops stopped first, so none races the cancels; r_exit then cancels with a budget of its own)
 if [[ $SPLIT == claim ]]; then trap split_claim_trap EXIT
@@ -2067,7 +2084,9 @@ if (( ! REMOTE )); then
     while kill -0 "$main_pid" 2>/dev/null; do
       command sleep "$renew_every" & s=$!; wait "$s"   # (the program: never a shell function named sleep)
       kill -0 "$main_pid" 2>/dev/null && [[ ! -e $BC/renewal.stop ]] || break
-      queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
+      [[ ! -e $BC/claim.switch ]] || continue
+      c=$(head -c 100 "$BC/claim.id" 2> /dev/null) && [[ -n $c ]] || c=$CLAIM
+      queue_api "$(jq -nc --arg c "$c" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
     done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
 else
 # (remote: two loops, neither waiting for the other: the site's claim every renew_every, as in the loop above (a slow
@@ -2080,7 +2099,9 @@ else
     while kill -0 "$main_pid" 2>/dev/null; do
       command sleep "$renew_every" & s=$!; wait "$s"
       kill -0 "$main_pid" 2>/dev/null && [[ ! -e $BC/renewal.stop ]] || break
-      queue_api "$(jq -nc --arg c "$CLAIM" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
+      [[ ! -e $BC/claim.switch ]] || continue
+      c=$(head -c 100 "$BC/claim.id" 2> /dev/null) && [[ -n $c ]] || c=$CLAIM
+      queue_api "$(jq -nc --arg c "$c" '{action: "renew", claim: $c}')" > /dev/null 2>&1 || true
     done ) > /dev/null 2>&1 & echo $! > "$BC/renewal.pid" )
 ( main_pid=$$; ( trap 'kill "$s" 2>/dev/null; exit 0' TERM
     due=$(( $(date +%s) + r_lease / 3 ))
@@ -2140,12 +2161,15 @@ if (( CB )) && ans=$(QA_TRIES=1 QA_MARK="$BC/claim.retried" queue_api "$(claim_r
   log "claim $CLAIM: up to $CB bytes asked (SITE_CLAIM_MAX_BYTES)$(jq -r 'if (.maxBytes | type) == "number" then "" else ": the site does not know it (an older site), its default applies" end' <<< "$ans" 2> /dev/null)"
 elif (( CB )); then
   log "claim $CLAIM of up to $CB bytes failed (SITE_CLAIM_MAX_BYTES): what it took goes back, then a claim of the site's default bytes"
+  # (claim.switch: the renewal loops pause and no renewal's answer sets the lease while the claim is replaced: the
+  # give-back's and the loops' renewals of the old id never mark the new claim's lease kept or gone, review r1 P1)
+  : > "$BC/claim.switch" || die "the claim switch mark could not be written ($BC/claim.switch)"
   claim_giveback "$CLAIM" "the claim's answer of up to $CB bytes was lost (SITE_CLAIM_MAX_BYTES): given back, tried again" ||
     log "claim $CLAIM: not given back: its files return to the queue when its lease ends"
-  rm -f "$BC/lease.ok" "$BC/lease.gone"   # (the give-back's renewal is that claim's, never the next one's lease)
   CLAIM="c$(date -u +%Y%m%d%H%M%S)$RANDOM$RANDOM"
+  printf '%s\n' "$CLAIM" > "$BC/claim.id" || die "the claim id could not be written ($BC/claim.id)"
   [[ -z ${SITE_OUTBOX_LIVE_FILE:-} ]] || printf '%s\n' "$CLAIM" > "$SITE_OUTBOX_LIVE_FILE" || die "the lane's live-claim file could not be written ($SITE_OUTBOX_LIVE_FILE)"
-  rm -f "$BC/claim.retried"
+  rm -f "$BC/claim.retried" "$BC/lease.ok" "$BC/lease.gone" "$BC/claim.switch"
   ans=$(QA_MARK="$BC/claim.retried" queue_api "$(claim_req 0)") || die "cannot claim from the site's queue"
 else
   ans=$(QA_MARK="$BC/claim.retried" queue_api "$(claim_req 0)") || die "cannot claim from the site's queue"

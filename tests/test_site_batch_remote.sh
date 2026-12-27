@@ -448,7 +448,7 @@ if want 6h; then
 # files) is asked once only, given back whole (each receipt deferred, keeping its place, retried at once), and claimed
 # again with a fresh id at the site's default; nothing stays leased
 asked() { jq -r 'select(.action == "claim") | (.maxBytes // 0)' "$MOCK_SITE/requests.log" 2>/dev/null | tr '\n' ' '; }
-for v in "SITE_CLAIM_BYTES_LANES=2 SITE_CLAIM_BYTES_LANE=site-2|16000000" "SITE_CLAIM_BYTES_LANES=site-1,site-3 SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES= SITE_CLAIM_BYTES_LANE=|16000000"; do
+for v in "SITE_CLAIM_BYTES_LANES=2 SITE_CLAIM_BYTES_LANE=site-2|16000000" "SITE_CLAIM_BYTES_LANES=site-1,site-3 SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES= SITE_CLAIM_BYTES_LANE=site-2|0" "SITE_CLAIM_BYTES_LANES=all SITE_CLAIM_BYTES_LANE=|16000000" "SITE_CLAIM_BYTES_LANES=, SITE_CLAIM_BYTES_LANE=site-2|0"; do
   setup
   printf '%s\n' "190/sL statements/c12.lean alice s-c12" | claim
   read -r -a ev <<< "${v%|*}"
@@ -461,7 +461,7 @@ done
 setup
 printf '%s\n' "190/sL statements/c12.lean alice s-c12" "191/sL proofs/c12.lean alice p-c12" | claim
 mkdir -p "$MOCK_SITE/claimq"; cp "$MOCK_SITE/claim.json" "$MOCK_SITE/claimq/1.json"; mv "$MOCK_SITE/claim.json" "$MOCK_SITE/claimq/2.json"; : > "$MOCK_SITE/bigfail"
-SITE_CLAIM_MAX_BYTES=16000000 SITE_REMOTE_ACCEPT=land run || fail "6h fail: $(tail -5 "$fx/err")"
+SITE_CLAIM_BYTES_LANES=all SITE_CLAIM_MAX_BYTES=16000000 SITE_REMOTE_ACCEPT=land run || fail "6h fail: $(tail -5 "$fx/err")"
 [[ $(asked) == "16000000 0 " ]] || fail "6h fail: claims asked '$(asked)' (want one of 16 MB, then the default)"
 c1=$(jq -r 'select(.action == "claim") | .claim' "$MOCK_SITE/requests.log" | head -1); c2=$(jq -r 'select(.action == "claim") | .claim' "$MOCK_SITE/requests.log" | sed -n 2p)
 [[ -n $c1 && -n $c2 && $c1 != "$c2" ]] || fail "6h fail: the second claim reused the id ($c1 / $c2)"
@@ -470,6 +470,24 @@ for s in 190 191; do
     fail "6h fail: receipt $s not given back by $c1: $(jq -c --argjson s "$s" 'select(.seq == $s)' "$MOCK_SITE/reports.log")"
 done
 [[ $(reported 190) == landed* && $(reported 191) == landed* ]] || fail "6h fail: the second claim did not land them: $(reported 190) / $(reported 191)"
+# (the renewal loops read the claim from $BC/claim.id: the fresh claim's, the switch mark gone, review r1 P1)
+[[ $(cat "$fx/bc/claim.id" 2> /dev/null) == "$c2" && ! -e $fx/bc/claim.switch ]] || fail "6h fail: claim.id '$(cat "$fx/bc/claim.id" 2> /dev/null)' (want $c2), switch mark $(ls "$fx/bc" | grep -c claim.switch)"
+# lease_this: a renewal's answer sets the lease only for this run's claim, never while one is replaced
+lt=$(mktemp -d); sed -n '/^lease_this() {/,/^}/p' "$fx/repo/tools/site_batch.sh" > "$lt/f.sh"
+( BC=$lt; source "$lt/f.sh"
+  lease_this '{"action":"renew","claim":"c1"}' || exit 11            # (no claim.id yet: as before)
+  echo c2 > "$BC/claim.id"
+  lease_this '{"action":"renew","claim":"c1"}' && exit 12            # (the claim given back)
+  lease_this '{"action":"renew","claim":"c2"}' || exit 13
+  : > "$BC/claim.switch"; lease_this '{"action":"renew","claim":"c2"}' && exit 14
+  exit 0 ) || fail "6h lease_this: case $?"
+# lane_listed: empty or blanks only is no run; "all" is every run
+sed -n '/^lane_listed() {/,/^}/p' "$fx/repo/tools/site_batch.sh" > "$lt/l.sh"
+( source "$lt/l.sh"
+  lane_listed "" site-2 && exit 21; lane_listed " , " site-2 && exit 22; lane_listed all "" || exit 23
+  lane_listed "1 2" site-2 || exit 24; lane_listed site-3 site-2 && exit 25; lane_listed "all,2" site-3 && exit 26
+  exit 0 ) || fail "6h lane_listed: case $?"
+rm -rf "$lt"
 fi
 if want 7; then
 setup
