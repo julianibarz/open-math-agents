@@ -1197,6 +1197,9 @@ jobs:
           # (tools/site_batch_remote.sh r_tail_end; 0: off); SITE_CLAIM_TAIL_RETRY: seconds before they are tried again (600)
           SITE_CLAIM_TAIL_MAX: ${{ vars.SITE_CLAIM_TAIL_MAX || '0' }}
           SITE_CLAIM_TAIL_RETRY: ${{ vars.SITE_CLAIM_TAIL_RETRY || '600' }}
+          # the lanes it applies to ("2" or "site-2,site-4"; empty: every lane), and this lane's name
+          SITE_CLAIM_TAIL_LANES: ${{ vars.SITE_CLAIM_TAIL_LANES || '' }}
+          SITE_CLAIM_TAIL_LANE: ${{ inputs.lane || '' }}
           # the already_on_main purge (tools/site_batch.sh --main-sync, shard 0's sweep): rounds per run and its time bound
           # (variables; defaults 60 and 1200 to clear the identical-blob backlog; 5 and 180 were the old defaults)
           SITE_PURGE_ROUNDS: ${{ vars.SITE_PURGE_ROUNDS || '60' }}
@@ -1986,6 +1989,8 @@ jobs:
           SITE_CLAIM_FILE_WAIT: ${{ vars.SITE_CLAIM_FILE_WAIT || '0' }}   # (as the batch job's)
           SITE_CLAIM_TAIL_MAX: ${{ vars.SITE_CLAIM_TAIL_MAX || '0' }}   # (as the batch job's)
           SITE_CLAIM_TAIL_RETRY: ${{ vars.SITE_CLAIM_TAIL_RETRY || '600' }}
+          SITE_CLAIM_TAIL_LANES: ${{ vars.SITE_CLAIM_TAIL_LANES || '' }}
+          SITE_CLAIM_TAIL_LANE: ${{ inputs.lane || '' }}
           # the decision store, for the credit this job sends itself (a claim with no work for the checking server, or
           # one whose receipts all landed earlier, is credited here): a landing that carries the sole publisher's
           # Published-by line is the publisher's only by the store's word (tools/batch_lib.sh publisher_landing), and

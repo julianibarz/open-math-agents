@@ -286,10 +286,22 @@ r_checked_early() {
 # that limit is logged once a claim. A file whose check has passed never goes back: only files
 # with no verdict and nothing sent are given back, the accepted ones land. 0: end it (R_TAILN, the files given back);
 # 1: go on
+# SITE_CLAIM_TAIL_LANES: the lanes it applies to, comma-separated numbers or names ("2", "site-2,site-4"); unset or
+# empty: every lane. SITE_CLAIM_TAIL_LANE is this lane's name (the workflow's inputs.lane, "site-2"); not a lane, or not
+# listed: off. 0: on for this lane
+r_tail_lane() {
+  local want=${SITE_CLAIM_TAIL_LANES:-} me=${SITE_CLAIM_TAIL_LANE:-} l
+  want=${want//[[:space:]]/}; [[ -n $want ]] || return 0
+  me=${me#site-}; [[ $me =~ ^[0-9]{1,2}$ ]] || return 1
+  local -a ls=(); IFS=, read -ra ls <<< "$want"
+  for l in "${ls[@]}"; do l=${l#site-}; [[ $l =~ ^[0-9]{1,2}$ ]] && (( 10#$l == 10#$me )) && return 0; done
+  return 1
+}
 R_TAILN=0 R_TAILLIM_LOGGED=0
 r_tail_end() {
   local max=${SITE_CLAIM_TAIL_MAX:-0} k pre j u=0 landed=0 lim=0 nc c
   [[ $max =~ ^[0-9]{1,4}$ ]] && (( 10#$max > 0 )) || return 1
+  r_tail_lane || return 1
   [[ $r_acc == land && -z ${SPLIT:-} ]] || return 1
   for (( k = 0; k < N; k++ )); do [[ -n ${LANDED_AT[$k]:-} ]] && { landed=1; break; }; done
   (( landed )) || return 1
